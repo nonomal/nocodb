@@ -2,7 +2,19 @@ import { defaultOffscreen2DContext, isBoxHovered, renderMultiLineText, renderTag
 
 export const EmailCellRenderer: CellRenderer = {
   render: (ctx, props) => {
-    const { value, x, y, width, height, selected, pv, padding, textColor = '#4a5268', setCursor } = props
+    const {
+      value,
+      x,
+      y,
+      width,
+      height,
+      selected,
+      pv,
+      padding,
+      textColor = themeV4Colors.gray['600'],
+      getColor,
+      setCursor,
+    } = props
 
     const text = value?.toString() ?? ''
 
@@ -13,7 +25,7 @@ export const EmailCellRenderer: CellRenderer = {
       }
     }
 
-    const isValidEmail = text && validateEmail(text)
+    const isValidEmail = !!getEmailHref(text)
 
     if (props.tag?.renderAsTag) {
       return renderTagLabel(ctx, { ...props, text })
@@ -24,7 +36,7 @@ export const EmailCellRenderer: CellRenderer = {
         text,
         maxWidth: width - padding * 2,
         fontFamily: `${pv ? 600 : 500} 13px Inter`,
-        fillStyle: (isValidEmail && selected) || pv ? '#3366FF' : textColor,
+        fillStyle: (isValidEmail && selected) || pv ? getColor(themeV4Colors.brand['500']) : getColor(textColor),
         underline: isValidEmail,
         height,
       })
@@ -65,8 +77,8 @@ export const EmailCellRenderer: CellRenderer = {
 
     const text = value?.toString() ?? ''
 
-    const isValid = text && validateEmail(text)
-    if (!isValid) return false
+    const href = getEmailHref(text)
+    if (!href) return false
 
     const pv = column.pv
     const ctx = defaultOffscreen2DContext
@@ -82,7 +94,7 @@ export const EmailCellRenderer: CellRenderer = {
     })
 
     if (isBoxHovered({ x, y, width: xOffset - x, height: yOffset - y }, mousePosition)) {
-      window.open(`mailto:${text}`, '_blank')
+      window.open(href, '_blank')
       return true
     }
     return false

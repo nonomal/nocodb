@@ -28,8 +28,12 @@ const { tooltipText } = storeToRefs(store)
   @apply bg-gray-800 text-white;
 }
 
+[theme='dark'] .tooltip-dark {
+  background-color: var(--nc-bg-tooltip);
+}
+
 .tooltip-light {
-  @apply bg-gray-200 text-gray-800;
+  @apply bg-nc-bg-gray-medium text-nc-content-gray;
 }
 
 .tooltip-enter-active,

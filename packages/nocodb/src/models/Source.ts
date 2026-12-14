@@ -1,8 +1,15 @@
-import { UITypes } from 'nocodb-sdk';
+import { Logger } from '@nestjs/common';
+import {
+  dataSourceClientOf,
+  IntegrationsType,
+  isDataSourceAuthClient,
+  knexConfigFromSqlAuthConfig,
+  UITypes,
+} from 'nocodb-sdk';
 import { v4 as uuidv4 } from 'uuid';
 import type { DriverClient } from '~/utils/nc-config';
 import type { BoolType, SourceType } from 'nocodb-sdk';
-import type { NcContext } from '~/interface/config';
+import { NcContext } from '~/interface/config';
 import { Base, Model, SyncSource } from '~/models';
 import NocoCache from '~/cache/NocoCache';
 import {
@@ -10,27 +17,58 @@ import {
   CacheGetType,
   CacheScope,
   MetaTable,
+  RootScopes,
 } from '~/utils/globals';
 import Noco from '~/Noco';
 import { extractProps } from '~/helpers/extractProps';
 import { NcError } from '~/helpers/catchError';
 import NcConnectionMgrv2 from '~/utils/common/NcConnectionMgrv2';
+import { dropSearchSchema } from '~/db/search/searchIndexSchema';
 import {
   parseMetaProp,
   prepareForDb,
   prepareForResponse,
   stringifyMetaProp,
 } from '~/utils/modelUtils';
-import { JobsRedis } from '~/modules/jobs/redis/jobs-redis';
-import { InstanceCommands } from '~/interface/Jobs';
 import View from '~/models/View';
 import {
   decryptPropIfRequired,
   deepMerge,
   encryptPropIfRequired,
   isEncryptionRequired,
-  partialExtract,
 } from '~/utils';
+import { NcCache } from '~/decorators/nc-cache.decorator';
+import {
+  getModelContext,
+  setModelContext,
+  throwMissingContext,
+} from '~/helpers/modelContext';
+
+/**
+ * Columns an update may set. `is_meta` / `is_local` are deliberately absent:
+ * they decide whether a source resolves its connection from NocoDB's internal
+ * config, and therefore whether the delete guard applies. Both are settled by
+ * `Base.insert` at base creation and must never change afterwards — GHSA-982h
+ * closed the request path, this closes the model for every other caller.
+ */
+export const SOURCE_UPDATE_PROPS = [
+  'alias',
+  'config',
+  'type',
+  'inflection_column',
+  'inflection_table',
+  'order',
+  'enabled',
+  'meta',
+  'deleted',
+  'fk_sql_executor_id',
+  'is_schema_readonly',
+  'is_data_readonly',
+  'fk_integration_id',
+  'is_encrypted',
+];
+
+const logger = new Logger('Source');
 
 export default class Source implements SourceType {
   id?: string;
@@ -52,18 +90,36 @@ export default class Source implements SourceType {
   fk_integration_id?: string;
   integration_config?: string;
   integration_title?: string;
+  integration_type?: string;
+  integration_sub_type?: string;
+  integration_meta?: unknown;
   is_encrypted?: boolean;
+  deleted?: boolean;
 
   // Ephemeral properties
   upgraderMode?: boolean;
   upgraderQueries?: string[] = [];
 
+  get context(): NcContext {
+    const ctx = getModelContext(this);
+    if (ctx) return ctx;
+    if (this.fk_workspace_id && this.base_id) {
+      return {
+        workspace_id: this.fk_workspace_id,
+        base_id: this.base_id,
+      } as NcContext;
+    }
+    throwMissingContext('Source');
+  }
+
   constructor(source: Partial<SourceType>) {
     Object.assign(this, source);
   }
 
-  protected static castType(source: Source): Source {
-    return source && new Source(source);
+  protected static castType(source: Source, context?: NcContext): Source {
+    const instance = source && new Source(source);
+    if (instance && context) setModelContext(instance, context);
+    return instance;
   }
 
   protected static encryptConfigIfRequired(obj: Record<string, unknown>) {
@@ -82,8 +138,10 @@ export default class Source implements SourceType {
     },
     ncMeta = Noco.ncMeta,
   ) {
+    // `id` is deliberately absent — metaInsert2 generates it. A caller-chosen
+    // id can collide with a source in another base, and the connection cache
+    // then hands over that base's live DB connection.
     const insertObj = extractProps(source, [
-      'id',
       'alias',
       'config',
       'type',
@@ -120,6 +178,7 @@ export default class Source implements SourceType {
     const returnBase = await this.get(context, id, false, ncMeta);
 
     await NocoCache.appendToList(
+      context,
       CacheScope.SOURCE,
       [source.baseId],
       `${CacheScope.SOURCE}:${id}`,
@@ -143,24 +202,7 @@ export default class Source implements SourceType {
 
     if (!oldSource) NcError.sourceNotFound(sourceId);
 
-    const updateObj = extractProps(source, [
-      'alias',
-      'config',
-      'type',
-      'is_meta',
-      'is_local',
-      'inflection_column',
-      'inflection_table',
-      'order',
-      'enabled',
-      'meta',
-      'deleted',
-      'fk_sql_executor_id',
-      'is_schema_readonly',
-      'is_data_readonly',
-      'fk_integration_id',
-      'is_encrypted',
-    ]);
+    const updateObj = extractProps(source, SOURCE_UPDATE_PROPS);
 
     if (updateObj.config) {
       this.encryptConfigIfRequired(updateObj);
@@ -214,6 +256,7 @@ export default class Source implements SourceType {
     );
 
     await NocoCache.update(
+      context,
       `${CacheScope.SOURCE}:${sourceId}`,
       prepareForResponse(updateObj),
     );
@@ -223,10 +266,12 @@ export default class Source implements SourceType {
       console.error(e);
     });
 
-    if (JobsRedis.available) {
-      await JobsRedis.emitWorkerCommand(InstanceCommands.RELEASE, sourceId);
-      await JobsRedis.emitPrimaryCommand(InstanceCommands.RELEASE, sourceId);
-    }
+    // Bump Redis version so other servers invalidate on next read.
+    // Don't destroy the local connection — Source.update() is also called
+    // for metadata-only changes (readonly flags, alias, order) where the
+    // connection config hasn't changed. Callers that change connection config
+    // (integrations service, sourceCleanup) call resetSource() directly.
+    await NcConnectionMgrv2.bumpSourceVersion(oldSource);
 
     return await this.get(context, oldSource.id, false, ncMeta);
   }
@@ -236,7 +281,7 @@ export default class Source implements SourceType {
     args: { baseId: string; includeDeleted?: boolean },
     ncMeta = Noco.ncMeta,
   ): Promise<Source[]> {
-    const cachedList = await NocoCache.getList(CacheScope.SOURCE, [
+    const cachedList = await NocoCache.getList(context, CacheScope.SOURCE, [
       args.baseId,
     ]);
     let { list: sourceDataList } = cachedList;
@@ -266,7 +311,12 @@ export default class Source implements SourceType {
         source.meta = parseMetaProp(source, 'meta');
       }
 
-      await NocoCache.setList(CacheScope.SOURCE, [args.baseId], sourceDataList);
+      await NocoCache.setList(
+        context,
+        CacheScope.SOURCE,
+        [args.baseId],
+        sourceDataList,
+      );
     }
 
     sourceDataList.sort(
@@ -274,10 +324,13 @@ export default class Source implements SourceType {
     );
 
     return sourceDataList?.map((sourceData) => {
-      return this.castType(sourceData);
+      return this.castType(sourceData, context);
     });
   }
 
+  @NcCache({
+    key: (args) => `${args[1]}:${args[2] ? 'f' : ''}`,
+  })
   static async get(
     context: NcContext,
     id: string,
@@ -287,6 +340,7 @@ export default class Source implements SourceType {
     let sourceData =
       id &&
       (await NocoCache.get(
+        context,
         `${CacheScope.SOURCE}:${id}`,
         CacheGetType.TYPE_OBJECT,
       ));
@@ -313,9 +367,11 @@ export default class Source implements SourceType {
         sourceData.meta = parseMetaProp(sourceData, 'meta');
       }
 
-      await NocoCache.set(`${CacheScope.SOURCE}:${id}`, sourceData);
+      await NocoCache.set(context, `${CacheScope.SOURCE}:${id}`, sourceData);
     }
-    return this.castType(sourceData);
+    // A `force` lookup caches a soft-deleted row under the same key.
+    if (sourceData?.deleted && !force) return null;
+    return this.castType(sourceData, context);
   }
 
   public async getConnectionConfig(): Promise<any> {
@@ -338,6 +394,70 @@ export default class Source implements SourceType {
 
     return config;
   }
+
+  // MSSQL's tedious driver strictly requires typed connection options:
+  //   port — must be a number (jdbcToXcConfig / UI form pass strings).
+  //   encrypt — strict boolean check (`typeof === 'boolean'`); string
+  //     "true" silently treated as falsy (or ignored on the secure path).
+  //   trustServerCertificate — strict boolean; tedious THROWS TypeError
+  //     for non-boolean.
+  //
+  // Persisted form values are strings (other dialects tolerate them).
+  // getConfig() is the one method every connection path funnels through —
+  // CE + EE getConnectionConfig and getSourceConfig all call it — so
+  // normalize here, guarded to mssql only.
+  protected normalizeMssqlConfig(config: any): any {
+    if (config?.client !== 'mssql') return config;
+    const conn = config.connection;
+    if (!conn || typeof conn !== 'object') return config;
+
+    // Numeric options
+    const numericKeys = ['port', 'connectTimeout', 'requestTimeout'];
+    const coerceNum = (target: any, k: string) => {
+      if (typeof target[k] === 'string' && target[k].trim() !== '') {
+        const n = Number(target[k]);
+        if (Number.isFinite(n)) target[k] = n;
+      }
+    };
+    for (const k of numericKeys) {
+      coerceNum(conn, k);
+      if (conn.options) coerceNum(conn.options, k);
+    }
+
+    // Boolean options — tedious does a strict typeof check (and throws
+    // for non-boolean `trustServerCertificate`). Coerce the canonical
+    // 'true'/'false' strings; leave anything else (e.g. encrypt='strict'
+    // — a third valid value) alone for tedious to validate.
+    const booleanKeys = [
+      'encrypt',
+      'trustServerCertificate',
+      'enableArithAbort',
+      'readOnlyIntent',
+      'abortTransactionOnError',
+    ];
+    const coerceBool = (target: any, k: string) => {
+      if (typeof target[k] !== 'string') return;
+      const v = target[k].trim().toLowerCase();
+      if (v === 'true') target[k] = true;
+      else if (v === 'false') target[k] = false;
+    };
+    for (const k of booleanKeys) {
+      coerceBool(conn, k);
+      if (conn.options) coerceBool(conn.options, k);
+    }
+
+    // tedious negotiates a 4 KB TDS packet by default, so large result sets
+    // fragment into many small packets. Request a bigger packet (SQL Server
+    // negotiates down if it can't honor it) so grid pages transfer in fewer
+    // round-trips. Only set a default — never override an explicit value.
+    conn.options = conn.options ?? {};
+    if (conn.options.packetSize == null && conn.packetSize == null) {
+      conn.options.packetSize = 16384;
+    }
+
+    return config;
+  }
+
   public getConfig(skipIntegrationConfig = false): any {
     if (this.is_meta) {
       const metaConfig = Noco.getConfig()?.meta?.db;
@@ -353,27 +473,59 @@ export default class Source implements SourceType {
     });
 
     if (skipIntegrationConfig) {
-      return config;
+      return this.normalizeMssqlConfig(config);
     }
 
     if (!this.integration_config) {
-      return config;
+      return this.normalizeMssqlConfig(config);
     }
 
-    const integrationConfig = decryptPropIfRequired({
+    let integrationConfig = decryptPropIfRequired({
       data: this,
       prop: 'integration_config',
     });
+    // A combined app connection stores the flat auth shape. Convert it whole
+    // (by the row's type, not its shape) so knex keys in it never reach the
+    // driver past the checks, which read the converted config.
+    const isAuthConfig = this.integration_type
+      ? this.integration_type === IntegrationsType.Auth
+      : !integrationConfig?.client;
+    if (isAuthConfig && isDataSourceAuthClient(this.type)) {
+      // Sources cached before these fields were joined lack them; base create now refuses unflagged rows.
+      if (
+        this.integration_sub_type !== undefined &&
+        dataSourceClientOf({
+          type: this.integration_type,
+          sub_type: this.integration_sub_type,
+          meta: this.integration_meta,
+        }) !== this.type
+      ) {
+        NcError.badRequest('This connection cannot be used as a data source');
+      }
+      integrationConfig = knexConfigFromSqlAuthConfig(
+        this.type,
+        integrationConfig,
+      );
+    }
     // merge integration config with source config
     // override integration config with source config if exists
     // only override database and searchPath
-    let mergedConfig = deepMerge(
-      integrationConfig,
-      partialExtract(config || {}, [
-        ['connection', 'database'],
-        ['searchPath'],
-      ]),
-    );
+    //
+    // IMPORTANT: apply ONLY keys the source config actually defines. The old
+    // `partialExtract(config, [['connection','database'],['searchPath']])`
+    // emitted the requested keys even when absent (as `undefined`), and
+    // `deepMerge` then overwrote the integration's real `searchPath` /
+    // `connection.database` with `undefined` — erasing the integration's
+    // configured schema so the source silently bound to `public`. Only a
+    // source-level value that is actually set should override the integration.
+    const sourceOverride: Record<string, any> = {};
+    if (config?.searchPath !== undefined) {
+      sourceOverride.searchPath = config.searchPath;
+    }
+    if (config?.connection?.database !== undefined) {
+      sourceOverride.connection = { database: config.connection.database };
+    }
+    let mergedConfig = deepMerge(integrationConfig, sourceOverride);
 
     // if searchPath is not array/string or if an empty array, remove it
     if (
@@ -384,46 +536,82 @@ export default class Source implements SourceType {
       mergedConfig = { ...mergedConfig, searchPath: undefined };
     }
 
-    return mergedConfig;
+    return this.normalizeMssqlConfig(mergedConfig);
   }
 
   public getSourceConfig(): any {
     return this.getConfig(true);
   }
 
-  getProject(context: NcContext, ncMeta = Noco.ncMeta): Promise<Base> {
-    return Base.get(context, this.base_id, ncMeta);
+  getProject(ncMeta = Noco.ncMeta): Promise<Base> {
+    return Base.get(this.context, this.base_id, ncMeta);
   }
 
   async sourceCleanup(_ncMeta = Noco.ncMeta) {
-    await NcConnectionMgrv2.deleteAwait(this);
+    if (this.isMeta() && /^(pg|postgres)/.test(this.type ?? '')) {
+      try {
+        await dropSearchSchema(await NcConnectionMgrv2.get(this), this.base_id);
+      } catch (e) {
+        logger.warn(`Search index cleanup failed for ${this.base_id}: ${e}`);
+      }
+    }
+    await NcConnectionMgrv2.releaseSource(this);
+    // Not a static import: ProjectMgrv2 → KnexMigratorv2 → Base cycles back into the models.
+    const { default: ProjectMgrv2 } = await import(
+      '~/db/sql-mgr/v2/ProjectMgrv2'
+    );
+    ProjectMgrv2.evict(this.base_id);
+  }
 
-    if (JobsRedis.available) {
-      await JobsRedis.emitWorkerCommand(InstanceCommands.RELEASE, this.id);
-      await JobsRedis.emitPrimaryCommand(InstanceCommands.RELEASE, this.id);
+  /**
+   * A base must keep its own source, and must never be left with none. The
+   * rationale for each arm is inline below.
+   */
+  protected assertDeletable(sources: Source[], force?: boolean) {
+    if (force) return;
+
+    // Deliberately NOT skipped for an already soft-deleted source: `deleted` is
+    // settable, so an early return here would let a caller soft-delete a base's
+    // own source and then hard-delete it past this guard. A cascade that has to
+    // remove it passes `force`.
+
+    // Checked first: on a single-source base the positional arm below would also
+    // match, and "only source" is the accurate reason. Only live siblings count —
+    // a soft-deleted row left in a cached list must not make this look like it is
+    // not the last source.
+    if (!sources.some((source) => source.id !== this.id && !source.deleted)) {
+      NcError.get(this.context).badRequest(
+        'Cannot delete the only source of a base',
+      );
+    }
+
+    // Flags AND position: neither is reliable alone. A base's own source can
+    // carry neither flag, and `order` does not always put it first — so keep both
+    // arms rather than trade one failure mode for the other.
+    if (this.isMeta() || sources[0]?.id === this.id) {
+      NcError.get(this.context).badRequest(
+        "Cannot delete a base's default source",
+      );
     }
   }
 
-  async delete(
-    context: NcContext,
-    ncMeta = Noco.ncMeta,
-    { force }: { force?: boolean } = {},
-  ) {
+  async delete(ncMeta = Noco.ncMeta, { force }: { force?: boolean } = {}) {
+    const context = this.context;
+
     const sources = await Source.list(
       context,
       { baseId: this.base_id },
       ncMeta,
     );
 
-    if ((sources[0].id === this.id || this.isMeta()) && !force) {
-      NcError.badRequest('Cannot delete first source');
-    }
+    this.assertDeletable(sources, force);
 
     const models = await Model.list(
       context,
       {
         source_id: this.id,
         base_id: this.base_id,
+        includeDeleted: true,
       },
       ncMeta,
     );
@@ -437,7 +625,7 @@ export default class Source implements SourceType {
     };
 
     for (const model of models) {
-      for (const col of await model.getColumns(context, ncMeta)) {
+      for (const col of await model.getColumns(ncMeta, undefined, true, true)) {
         let colOptionTableName = null;
         let cacheScopeName = null;
         switch (col.uidt) {
@@ -475,13 +663,14 @@ export default class Source implements SourceType {
         },
       );
       await NocoCache.deepDel(
+        context,
         `${relCol.cacheScopeName}:${relCol.col.id}`,
         CacheDelDirection.CHILD_TO_PARENT,
       );
     }
 
     for (const model of models) {
-      await model.delete(context, ncMeta, true);
+      await model.delete(ncMeta, true);
     }
 
     const syncSources = await SyncSource.list(
@@ -504,6 +693,7 @@ export default class Source implements SourceType {
     );
 
     await NocoCache.deepDel(
+      context,
       `${CacheScope.SOURCE}:${this.id}`,
       CacheDelDirection.CHILD_TO_PARENT,
     );
@@ -511,38 +701,40 @@ export default class Source implements SourceType {
     return res;
   }
 
-  async softDelete(
-    context: NcContext,
-    ncMeta = Noco.ncMeta,
-    { force }: { force?: boolean } = {},
-  ) {
+  async softDelete(ncMeta = Noco.ncMeta, { force }: { force?: boolean } = {}) {
+    const context = this.context;
+
     const sources = await Source.list(
       context,
       { baseId: this.base_id },
       ncMeta,
     );
 
-    if ((sources[0].id === this.id || this.isMeta()) && !force) {
-      NcError.badRequest('Cannot delete first base');
-    }
+    this.assertDeletable(sources, force);
 
     await Source.update(context, this.id, { deleted: true }, ncMeta);
 
+    // Release the Knex connection pool so it doesn't leak memory
+    await this.sourceCleanup(ncMeta);
+
     await NocoCache.deepDel(
+      context,
       `${CacheScope.SOURCE}:${this.id}`,
       CacheDelDirection.CHILD_TO_PARENT,
     );
   }
 
-  async getModels(context: NcContext, ncMeta = Noco.ncMeta) {
+  async getModels(ncMeta = Noco.ncMeta) {
     return await Model.list(
-      context,
+      this.context,
       { base_id: this.base_id, source_id: this.id },
       ncMeta,
     );
   }
 
-  async shareErd(context: NcContext, ncMeta = Noco.ncMeta) {
+  async shareErd(ncMeta = Noco.ncMeta) {
+    const context = this.context;
+
     if (!this.erd_uuid) {
       const uuid = uuidv4();
       this.erd_uuid = uuid;
@@ -558,14 +750,16 @@ export default class Source implements SourceType {
         this.id,
       );
 
-      await NocoCache.update(`${CacheScope.SOURCE}:${this.id}`, {
+      await NocoCache.update(context, `${CacheScope.SOURCE}:${this.id}`, {
         erd_uuid: this.erd_uuid,
       });
     }
     return this;
   }
 
-  async disableShareErd(context: NcContext, ncMeta = Noco.ncMeta) {
+  async disableShareErd(ncMeta = Noco.ncMeta) {
+    const context = this.context;
+
     if (this.erd_uuid) {
       this.erd_uuid = null;
 
@@ -580,7 +774,7 @@ export default class Source implements SourceType {
         this.id,
       );
 
-      await NocoCache.update(`${CacheScope.SOURCE}:${this.id}`, {
+      await NocoCache.update(context, `${CacheScope.SOURCE}:${this.id}`, {
         erd_uuid: this.erd_uuid,
       });
     }
@@ -598,10 +792,74 @@ export default class Source implements SourceType {
     }
   }
 
+  /**
+   * Reverse lookup: the sources referencing an integration — a THIN,
+   * response-safe projection (id, alias, base_id, project title only), used by
+   * the integration read (`includeSources`, feeds the delete-confirmation
+   * dialog), the integration delete/soft-delete cascades, and user-deletion
+   * collection. Lives here because "which sources point at X" is a Source
+   * concern; only Database integrations are ever referenced, so other types
+   * yield []. Workspace scoping applies whenever the context carries a real
+   * workspace id (EE) and is skipped for CE/BYPASS contexts.
+   */
+  static async listByIntegration(
+    context: Omit<NcContext, 'base_id'>,
+    integrationId: string,
+    { force = false }: { force?: boolean } = {},
+    ncMeta = Noco.ncMeta,
+  ): Promise<Source[]> {
+    const qb = ncMeta.knex(MetaTable.SOURCES);
+
+    qb.select(`${MetaTable.SOURCES}.id`)
+      .select(`${MetaTable.SOURCES}.alias`)
+      .select(`${MetaTable.PROJECT}.title as project_title`)
+      .select(`${MetaTable.SOURCES}.base_id`)
+      .select(`${MetaTable.SOURCES}.fk_workspace_id`)
+      .select(`${MetaTable.SOURCES}.deleted`)
+      .innerJoin(
+        MetaTable.PROJECT,
+        `${MetaTable.SOURCES}.base_id`,
+        `${MetaTable.PROJECT}.id`,
+      )
+      .where(`${MetaTable.SOURCES}.fk_integration_id`, integrationId);
+
+    if (
+      context.workspace_id &&
+      context.workspace_id !== RootScopes.BYPASS &&
+      context.workspace_id !== RootScopes.FULL_BYPASS
+    ) {
+      qb.where(`${MetaTable.SOURCES}.fk_workspace_id`, context.workspace_id);
+    }
+
+    if (!force) {
+      qb.where((whereQb) => {
+        whereQb
+          .where(`${MetaTable.SOURCES}.deleted`, false)
+          .orWhereNull(`${MetaTable.SOURCES}.deleted`);
+      }).where((whereQb) => {
+        whereQb
+          .where(`${MetaTable.PROJECT}.deleted`, false)
+          .orWhereNull(`${MetaTable.PROJECT}.deleted`);
+      });
+    }
+
+    const sources = await qb;
+
+    return sources.map((src) =>
+      this.castType(src, {
+        workspace_id: src.fk_workspace_id,
+        base_id: src.base_id,
+      } as NcContext),
+    );
+  }
+
   protected static extendQb(qb: any, _context: NcContext) {
     qb.select(
       `${MetaTable.INTEGRATIONS}.config as integration_config`,
       `${MetaTable.INTEGRATIONS}.title as integration_title`,
+      `${MetaTable.INTEGRATIONS}.type as integration_type`,
+      `${MetaTable.INTEGRATIONS}.sub_type as integration_sub_type`,
+      `${MetaTable.INTEGRATIONS}.meta as integration_meta`,
     ).leftJoin(
       MetaTable.INTEGRATIONS,
       `${MetaTable.SOURCES}.fk_integration_id`,
@@ -617,7 +875,7 @@ export default class Source implements SourceType {
     // get models
     const models = await Model.list(
       context,
-      { source_id: sourceId, base_id: context.base_id },
+      { source_id: sourceId, base_id: context.base_id, includeDeleted: true },
       ncMeta,
     );
 

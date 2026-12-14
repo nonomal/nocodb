@@ -1,4 +1,6 @@
 <script setup lang="ts">
+import { AirtableImportIssueKind } from 'nocodb-sdk'
+import type { AirtableImportReport } from 'nocodb-sdk'
 import { JobStatus } from '#imports'
 
 const {
@@ -20,9 +22,7 @@ const emit = defineEmits(['update:modelValue', 'back'])
 
 const { $api } = useNuxtApp()
 
-const baseURL = $api.instance.defaults.baseURL
-
-const { $state, $poller } = useNuxtApp()
+const { $poller } = useNuxtApp()
 
 const workspace = useWorkspace()
 
@@ -50,6 +50,42 @@ const goBack = ref(false)
 
 const listeningForUpdates = ref(false)
 
+const hasWarning = ref(false)
+
+// What did not come across as-is, returned by the import job.
+const importReport = ref<AirtableImportReport | null>(null)
+
+const reportCounts = computed(() => {
+  const counts = importReport.value?.counts
+  if (!counts) return null
+  const total = Object.values(counts).reduce((a, b) => a + b, 0)
+  return total ? counts : null
+})
+
+function csvCell(value: unknown) {
+  const text = value === null || value === undefined ? '' : String(value)
+  return /[",\n\r]/.test(text) ? `"${text.replace(/"/g, '""')}"` : text
+}
+
+function downloadReport() {
+  const report = importReport.value
+  if (!report) return
+
+  const header = ['kind', 'category', 'table', 'view', 'field', 'airtable_type', 'reason']
+  const rows = report.issues.map((issue) =>
+    [issue.kind, issue.category, issue.table, issue.view, issue.field, issue.airtable_type, issue.reason].map(csvCell).join(','),
+  )
+  const text = [header.join(','), ...rows].join('\n')
+
+  const element = document.createElement('a')
+  element.setAttribute('href', `data:text/csv;charset=utf-8,${encodeURIComponent(text)}`)
+  element.setAttribute('download', 'airtable-import-report.csv')
+  element.style.display = 'none'
+  document.body.appendChild(element)
+  element.click()
+  document.body.removeChild(element)
+}
+
 const syncSource = ref({
   id: '',
   type: 'Airtable',
@@ -75,17 +111,23 @@ const syncSource = ref({
 
 const sourceSelectorRef = ref()
 
-const customSourceId = computed(() => {
-  return sourceSelectorRef.value?.customSourceId || sourceId
-})
+const sourceIdRef = ref(sourceId)
 
 const onLog = (data: { message: string }) => {
   progressRef.value?.pushProgress(data.message, 'progress')
   lastProgress.value = { msg: data.message, status: 'progress' }
+
+  if (data.message.startsWith('WARNING: ')) {
+    hasWarning.value = true
+  }
 }
 
 const onStatus = async (status: JobStatus, data?: any) => {
   lastProgress.value = { msg: data?.message, status }
+
+  if (status === JobStatus.COMPLETED || status === JobStatus.FAILED) {
+    importReport.value = data?.result?.report ?? null
+  }
 
   if (status === JobStatus.COMPLETED) {
     showGoToDashboardButton.value = true
@@ -104,8 +146,8 @@ const onStatus = async (status: JobStatus, data?: any) => {
   }
 }
 
+// the token is only needed for shared bases; the backend rejects a base link without one
 const validators = computed(() => ({
-  'details.apiKey': [fieldRequiredValidator()],
   'details.syncSourceUrlOrId': [fieldRequiredValidator()],
 }))
 
@@ -119,10 +161,7 @@ const useForm = Form.useForm
 const { validateInfos } = useForm(syncSource, validators)
 
 const disableImportButton = computed(
-  () =>
-    !syncSource.value.details.apiKey ||
-    !syncSource.value.details.syncSourceUrlOrId ||
-    sourceSelectorRef.value?.selectedSource?.ncItemDisabled,
+  () => !syncSource.value.details.syncSourceUrlOrId || sourceSelectorRef.value?.selectedSource?.ncItemDisabled,
 )
 
 const isLoading = ref(false)
@@ -138,19 +177,25 @@ async function createOrUpdate() {
     const { id, ...payload } = syncSource.value
 
     if (id !== '') {
-      await $fetch(`/api/v1/db/meta/syncs/${id}`, {
-        baseURL,
-        method: 'PATCH',
-        headers: { 'xc-auth': $state.token.value as string },
-        body: payload,
-      })
+      await $api.internal.postOperation(
+        activeWorkspace.value!.id,
+        baseId,
+        {
+          operation: 'syncSourceUpdate',
+          syncId: id,
+        },
+        payload,
+      )
     } else {
-      syncSource.value = await $fetch(`/api/v1/db/meta/projects/${baseId}/syncs/${customSourceId.value}`, {
-        baseURL,
-        method: 'POST',
-        headers: { 'xc-auth': $state.token.value as string },
-        body: payload,
-      })
+      syncSource.value = await $api.internal.postOperation(
+        activeWorkspace.value!.id,
+        baseId,
+        {
+          operation: 'syncSourceCreate',
+          sourceId: sourceIdRef.value,
+        },
+        payload,
+      )
     }
   } catch (e: any) {
     message.error(await extractSdkResponseErrorMsg(e))
@@ -207,10 +252,9 @@ async function listenForUpdates(id?: string) {
 }
 
 async function loadSyncSrc() {
-  const data: any = await $fetch(`/api/v1/db/meta/projects/${baseId}/syncs/${customSourceId.value}`, {
-    baseURL,
-    method: 'GET',
-    headers: { 'xc-auth': $state.token.value as string },
+  const data: any = await $api.internal.getOperation(activeWorkspace.value!.id, baseId, {
+    operation: 'syncSourceList',
+    sourceId: sourceIdRef.value,
   })
 
   const { list: srcs } = data
@@ -248,12 +292,17 @@ async function loadSyncSrc() {
 }
 
 async function sync() {
+  importReport.value = null
   try {
-    const jobData: any = await $fetch(`/api/v1/db/meta/syncs/${syncSource.value.id}/trigger`, {
-      baseURL,
-      method: 'POST',
-      headers: { 'xc-auth': $state.token.value as string },
-    })
+    const jobData: any = await $api.internal.postOperation(
+      activeWorkspace.value!.id,
+      baseId,
+      {
+        operation: 'atImportTrigger',
+        syncId: syncSource.value.id,
+      },
+      {},
+    )
     listeningForUpdates.value = false
     listenForUpdates(jobData.id)
   } catch (e: any) {
@@ -295,6 +344,8 @@ onMounted(async () => {
     listenForUpdates()
   }
   await loadSyncSrc()
+
+  await focusModalWrap('nc-modal-airtable-import')
 })
 
 const isInProgress = computed(() => {
@@ -335,7 +386,7 @@ const collapseKey = ref('')
           target="_blank"
           rel="noopener"
         >
-          Docs
+          {{ $t('title.docs') }}
         </a>
       </template>
 
@@ -346,7 +397,7 @@ const collapseKey = ref('')
         </nc-button>
         <NcButton v-if="!isInProgress" icon-only type="text" size="xs" @click.stop="dialogShow = false">
           <template #icon>
-            <GeneralIcon icon="close" class="text-gray-600" />
+            <GeneralIcon icon="close" class="text-nc-content-gray-subtle2" />
           </template>
         </NcButton>
       </div>
@@ -375,20 +426,21 @@ const collapseKey = ref('')
 
           <a-input-password
             v-model:value="syncSource.details.apiKey"
-            placeholder="Enter your Airtable Personal Access Token"
+            :placeholder="$t('placeholder.airtablePersonalAccessToken')"
             class="!rounded-lg mt-2 nc-input-api-key nc-input-shadow !text-nc-content-gray"
           >
             <template #iconRender="isVisible">
               <GeneralIcon :icon="!isVisible ? 'ncEye' : 'ncEyeOff'" />
             </template>
           </a-input-password>
+          <div class="text-nc-content-gray-muted text-xs mt-1">{{ $t('labels.airtableTokenViewHint') }}</div>
         </a-form-item>
 
         <a-form-item v-bind="validateInfos['details.syncSourceUrlOrId']" class="!my-5">
-          <label class="text-nc-content-gray text-sm"> {{ `${$t('labels.sharedBase')} ID/URL` }} </label>
+          <label class="text-nc-content-gray text-sm"> {{ $t('labels.airtableSharedLink') }} </label>
           <a-input
             v-model:value="syncSource.details.syncSourceUrlOrId"
-            placeholder="Paste the Base URL or Base ID from Airtable"
+            :placeholder="$t('placeholder.airtableBaseUrlOrId')"
             class="!rounded-lg !mt-2 nc-input-shared-base nc-input-shadow !text-nc-content-gray"
           />
         </a-form-item>
@@ -396,8 +448,8 @@ const collapseKey = ref('')
         <div class="my-5">
           <NcListSourceSelector
             ref="sourceSelectorRef"
+            v-model:source-id="sourceIdRef"
             :base-id="baseId"
-            :source-id="sourceId"
             :show-source-selector="showSourceSelector"
             force-layout="vertical"
           />
@@ -473,15 +525,51 @@ const collapseKey = ref('')
             :description="$t('msg.error.anErrorOccuredWhileAirtableBaseImport')"
           />
         </template>
-        <div v-else class="flex items-center gap-3">
-          <GeneralIcon icon="checkFill" class="text-white w-4 h-4" />
-          <span> {{ $t('msg.airtableImportSuccess') }} </span>
+        <div v-else class="flex flex-col gap-3">
+          <div class="flex items-center gap-3">
+            <GeneralIcon icon="checkFill" class="text-white w-4 h-4" />
+            <span> {{ $t('msg.airtableImportSuccess') }} </span>
+          </div>
+          <div v-if="hasWarning" class="text-yellow-500">{{ $t('msg.airtableImportWarning') }}</div>
         </div>
       </div>
 
+      <div
+        v-if="!isInProgress && reportCounts"
+        class="flex items-center justify-between gap-3 mt-3 text-sm text-nc-content-gray-subtle"
+      >
+        <div class="flex flex-col gap-1">
+          <span>
+            {{
+              $t('msg.airtableImportReportSummary', {
+                skipped: reportCounts[AirtableImportIssueKind.SKIPPED],
+                approximated: reportCounts[AirtableImportIssueKind.APPROXIMATED],
+                failed: reportCounts[AirtableImportIssueKind.FAILED],
+              })
+            }}
+          </span>
+          <span v-if="importReport?.truncated" class="text-xs">
+            {{
+              $t('msg.airtableImportReportTruncated', {
+                shown: importReport.issues.length,
+                total: importReport.issues.length + importReport.truncated,
+              })
+            }}
+          </span>
+        </div>
+        <NcButton size="small" type="secondary" class="flex-none" @click="downloadReport">
+          <div class="flex items-center gap-2">
+            <GeneralIcon icon="download" />
+            {{ $t('labels.downloadReport') }}
+          </div>
+        </NcButton>
+      </div>
+
       <div v-if="!isInProgress" class="text-right mt-5">
-        <nc-button v-if="lastProgress?.status === JobStatus.FAILED" size="small" @click="step = 1"> Retry import </nc-button>
-        <nc-button v-else size="small" @click="dialogShow = false"> Go to base </nc-button>
+        <nc-button v-if="lastProgress?.status === JobStatus.FAILED" size="small" @click="step = 1">
+          {{ $t('labels.retryImport') }}
+        </nc-button>
+        <nc-button v-else size="small" @click="dialogShow = false"> {{ $t('labels.goToBase') }} </nc-button>
       </div>
     </div>
 
@@ -491,6 +579,7 @@ const collapseKey = ref('')
           key="back"
           type="text"
           size="small"
+          class="-ml-1.75"
           @click="
             () => {
               dialogShow = false

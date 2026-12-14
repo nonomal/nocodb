@@ -11,17 +11,19 @@ export const useScriptExecutor = createSharedComposable(() => {
 
   const stopExecution = (_args?: string) => {}
 
+  const cancelExecution = (_executionId: string) => {}
+
   const eventBus = useEventBus<SmartsheetScriptActions>(EventBusEnum.SmartsheetScript)
 
   return {
     runScript,
     stopExecution,
+    cancelExecution,
     eventBus,
     isRunning,
     isFinished,
     activeExecutions,
     libCode,
     fieldIDRowMapping,
-    eventBus,
   }
 })

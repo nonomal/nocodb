@@ -1,18 +1,34 @@
 import type { ColumnType, SelectOptionType, SelectOptionsType } from 'nocodb-sdk'
 
-export type LocalSelectOptionType = SelectOptionType & { value?: string }
+export type LocalSelectOptionType = SelectOptionType & { value?: string; bgColor?: string; textColor?: string }
 
 export type SelectInputOptionType = { label: string; value: string } & SelectOptionType
 
-export const getOptions = (column: ColumnType, isEditColumn: boolean, isForm: boolean) => {
+export const getOptions = (
+  column: ColumnType,
+  isEditColumn: boolean,
+  isForm: boolean,
+  isDark: boolean,
+  getColor: GetColorType,
+) => {
   if (column && column?.colOptions) {
     const opts = column.colOptions
       ? (column.colOptions as SelectOptionsType).options.filter((el: SelectOptionType) => el.title !== '') || []
       : []
 
-    for (const op of opts.filter((el: SelectOptionType) => el.order === null)) {
-      op.title = op.title?.replace(/^'/, '').replace(/'$/, '')
+    for (const op of opts) {
+      // malformed colOptions can carry non-string titles (e.g. numbers) — normalize
+      // so downstream optionsMap keys and lookups always operate on strings
+      if (!ncIsString(op.title) && !ncIsNullOrUndefined(op.title)) {
+        op.title = String(op.title)
+      }
+
+      if (op.order === null && ncIsString(op.title)) {
+        op.title = op.title.replace(/^'/, '').replace(/'$/, '')
+      }
     }
+
+    const isColorCodeEnabled = parseProp(column.meta)?.isColorCodeEnabled !== false
 
     let order = 1
 
@@ -42,10 +58,17 @@ export const getOptions = (column: ColumnType, isEditColumn: boolean, isForm: bo
           ...o,
           value: o.title,
           order: o.id && limitOptionsById[o.id] ? limitOptionsById[o.id]?.order : order++,
+          bgColor: getSelectTypeFieldOptionBgColor({ color: o.color, isDark, getColor, isColorCodeEnabled }),
+          textColor: getSelectTypeFieldOptionTextColor({ color: o.color, isDark, getColor, isColorCodeEnabled }),
         }))
         .sort((a, b) => a.order - b.order)
     } else {
-      return opts.map((o: SelectOptionType) => ({ ...o, value: o.title }))
+      return opts.map((o: SelectOptionType) => ({
+        ...o,
+        value: o.title,
+        bgColor: getSelectTypeFieldOptionBgColor({ color: o.color, isDark, getColor, isColorCodeEnabled }),
+        textColor: getSelectTypeFieldOptionTextColor({ color: o.color, isDark, getColor, isColorCodeEnabled }),
+      }))
     }
   }
   return []

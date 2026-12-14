@@ -1,6 +1,15 @@
 <script lang="ts" setup>
 import InfiniteLoading from 'v3-infinite-loading'
 
+interface Props {
+  /** Interface surfaces: the record-peek envelope (440x520) instead of 520x620. */
+  compact?: boolean
+}
+
+const props = withDefaults(defineProps<Props>(), {
+  compact: false,
+})
+
 const emits = defineEmits(['close'])
 
 const notificationStore = useNotification()
@@ -20,27 +29,30 @@ const { unreadNotifications, readNotifications, readPageInfo, unreadPageInfo, no
   <div
     ref="container"
     style="box-shadow: 0px -12px 16px -4px rgba(0, 0, 0, 0.1), 0px -4px 6px -2px rgba(0, 0, 0, 0.06)"
-    :style="!isMobileMode ? 'width: min(80svw, 520px);' : ''"
+    :style="!isMobileMode ? `width: min(80svw, ${props.compact ? 440 : 520}px);` : ''"
     :class="{
-      'max-h-[70vh] h-[620px]': !isMobileMode,
-      'h-[100svh] w-[100svw]': isMobileMode,
+      'max-h-[70vh]': !isMobileMode,
+      'h-[620px]': !isMobileMode && !props.compact,
+      'h-[520px]': !isMobileMode && props.compact,
+      'nc-h-screen nc-w-screen': isMobileMode,
+      '!rounded-lg': !isMobileMode,
     }"
-    class="!rounded-lg pt-4"
+    class="pt-4"
   >
     <div class="space-y-3">
       <div class="flex px-6 justify-between items-center">
-        <span class="text-md font-bold text-gray-800" @click.stop> {{ $t('general.notification') }}s </span>
+        <span class="text-md font-bold text-nc-content-gray" @click.stop> {{ $t('general.notification') }}s </span>
 
         <NcButton v-if="isMobileMode" size="small" type="secondary" @click="emits('close')">
-          <GeneralIcon icon="close" class="text-gray-700" />
+          <GeneralIcon icon="close" class="text-nc-content-gray-subtle" />
         </NcButton>
       </div>
       <div
         v-if="notificationTab !== 'read'"
         :class="{
-          'text-gray-400': !unreadNotifications?.length,
+          'text-nc-content-gray-disabled': !unreadNotifications?.length,
         }"
-        class="cursor-pointer right-5 pointer-events-auto top-12.5 z-2 absolute text-[13px] text-gray-600 font-weight-semibold"
+        class="cursor-pointer right-5 pointer-events-auto top-12.5 z-2 absolute text-[13px] text-nc-content-gray-subtle2 font-weight-semibold"
         @click.stop="markAllAsRead"
       >
         {{ $t('activity.markAllAsRead') }}
@@ -66,10 +78,10 @@ const { unreadNotifications, readNotifications, readPageInfo, unreadPageInfo, no
           >
             <template v-if="!unreadNotifications?.length">
               <div class="text-sm !text-gray-500">{{ $t('msg.noNewNotifications') }}</div>
-              <GeneralIcon icon="inbox" class="!text-40px !text-gray-500" />
+              <GeneralIcon icon="inbox" class="!text-40px !text-nc-content-gray-muted" />
             </template>
             <template v-else>
-              <NotificationItem v-for="item in unreadNotifications" :key="item.id" :item="item" />
+              <NotificationItem v-for="item in unreadNotifications" :key="item.id" :item="item" @close="emits('close')" />
 
               <InfiniteLoading
                 v-if="unreadNotifications && unreadPageInfo && unreadPageInfo.totalRows > unreadNotifications.length"
@@ -99,11 +111,11 @@ const { unreadNotifications, readNotifications, readPageInfo, unreadPageInfo, no
             }"
           >
             <template v-if="!readNotifications?.length">
-              <div class="text-sm text-gray-500">{{ $t('msg.noNewNotifications') }}</div>
-              <GeneralIcon icon="inbox" class="!text-40px text-gray-500" />
+              <div class="text-sm text-nc-content-gray-muted">{{ $t('msg.noNewNotifications') }}</div>
+              <GeneralIcon icon="inbox" class="!text-40px text-nc-content-gray-muted" />
             </template>
             <template v-else>
-              <NotificationItem v-for="item in readNotifications" :key="item.id" :item="item" />
+              <NotificationItem v-for="item in readNotifications" :key="item.id" :item="item" @close="emits('close')" />
 
               <InfiniteLoading
                 v-if="readNotifications && readPageInfo && readPageInfo.totalRows > readNotifications.length"

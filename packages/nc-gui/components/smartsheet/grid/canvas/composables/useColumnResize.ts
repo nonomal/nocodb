@@ -1,30 +1,34 @@
 import { type ColumnType, UITypes } from 'nocodb-sdk'
 import { parseCellWidth } from '../utils/cell'
 
+export const RESIZE_HANDLE_WIDTH = 8
+
 export function useColumnResize(
   canvasRef: Ref<HTMLCanvasElement | undefined>,
   columns: ComputedRef<CanvasGridColumn[]>,
   colSlice: Ref<{ start: number; end: number }>,
   scrollLeft: Ref<number>,
-  onResize?: (columnId: string, width: number) => void,
+  isViewOperationsAllowed: ComputedRef<boolean>,
+  onResize?: (columnId: string, width: number, leftX: number) => void,
   onResizeEnd?: (columnId: string, width: number) => void,
 ) {
-  const RESIZE_HANDLE_WIDTH = 8
   const isResizing = ref(false)
   const activeColumn = ref<{
     id: string
     initialWidth: number
     startX: number
+    // canvas x of the column's left edge at drag start — used to position the
+    // resize guideline marker (right edge = leftX + newWidth).
+    leftX: number
   } | null>(null)
 
   const mousePosition = ref<{ x: number; y: number } | null>(null)
   const isLocked = inject(IsLockedInj, ref(false))
 
-  const resizeableColumn = computed(() => {
-    if (!mousePosition.value) {
-      return null
-    }
+  let resizeRafId: number | null = null
 
+  // the column whose right-edge resize handle is at canvas x, if any
+  const findResizeHandleColumn = (x: number) => {
     const fixedCols = columns.value.filter((col) => col.fixed)
     let currentX = 0
 
@@ -32,7 +36,7 @@ export function useColumnResize(
       const width = parseCellWidth(column.width)
       const nextX = currentX + width
 
-      if (Math.abs(mousePosition.value.x - nextX) <= RESIZE_HANDLE_WIDTH / 2) {
+      if (Math.abs(x - nextX) <= RESIZE_HANDLE_WIDTH / 2) {
         if (!column.uidt) return null
 
         return { id: column.id, width, x: currentX }
@@ -52,14 +56,16 @@ export function useColumnResize(
       const width = parseCellWidth(column.width)
       const nextX = currentX + width
 
-      if (Math.abs(mousePosition.value.x - nextX) <= RESIZE_HANDLE_WIDTH / 2) {
+      if (Math.abs(x - nextX) <= RESIZE_HANDLE_WIDTH / 2) {
         return { id: column.id, width, x: currentX }
       }
       currentX = nextX
     }
 
     return null
-  })
+  }
+
+  const resizeableColumn = computed(() => (mousePosition.value ? findResizeHandleColumn(mousePosition.value.x) : null))
 
   const handleMouseMove = (e: MouseEvent) => {
     try {
@@ -72,10 +78,19 @@ export function useColumnResize(
       }
 
       if (isResizing.value && activeColumn.value) {
-        const delta = mousePosition.value.x - activeColumn.value.startX
-        const newWidth = Math.max(50, activeColumn.value.initialWidth + delta)
+        // Throttle resize callbacks to one per animation frame to avoid
+        // triggering heavy columns recomputation on every mousemove event.
+        if (resizeRafId !== null) return
 
-        onResize?.(activeColumn.value.id, newWidth)
+        resizeRafId = requestAnimationFrame(() => {
+          resizeRafId = null
+          if (!isResizing.value || !activeColumn.value || !mousePosition.value) return
+
+          const delta = mousePosition.value.x - activeColumn.value.startX
+          const newWidth = Math.max(50, activeColumn.value.initialWidth + delta)
+
+          onResize?.(activeColumn.value.id, newWidth, activeColumn.value.leftX)
+        })
       }
     } catch (error) {
       console.error('Error in handleMouseMove:', error)
@@ -84,6 +99,11 @@ export function useColumnResize(
   }
 
   function cleanupResize() {
+    if (resizeRafId !== null) {
+      cancelAnimationFrame(resizeRafId)
+      resizeRafId = null
+    }
+
     isResizing.value = false
     activeColumn.value = null
     mousePosition.value = null
@@ -94,7 +114,7 @@ export function useColumnResize(
 
   const handleMouseDown = (e: MouseEvent) => {
     const rect = canvasRef.value?.getBoundingClientRect()
-    if (!rect || isLocked.value) return
+    if (!rect || isLocked.value || !isViewOperationsAllowed.value) return
 
     mousePosition.value = {
       x: e.clientX - rect.left,
@@ -112,6 +132,7 @@ export function useColumnResize(
       id: column.id,
       initialWidth: column.width,
       startX: mousePosition.value?.x || 0,
+      leftX: column.x,
     }
 
     window.addEventListener('mousemove', handleMouseMove)
@@ -137,12 +158,17 @@ export function useColumnResize(
     isResizing,
     activeColumn,
     resizeableColumn,
+    findResizeHandleColumn,
     handleMouseMove,
     handleMouseDown,
     RESIZE_HANDLE_WIDTH,
     cleanupResize,
   }
 }
+
+// header right side: dropdown chevron + right padding
+export const AUTO_FIT_HEADER_PADDING = 24
+export const AUTO_FIT_MAX_WIDTH = 500
 
 // Column width constraints
 export const columnWidthLimit = {

@@ -1,24 +1,41 @@
 import {
+  CommonAggregations,
   PermissionEntity,
   PermissionKey,
   UITypes,
+  computeAggregation,
   isAIPromptCol,
   isLinksOrLTAR,
   isOrderCol,
   isReadonlyVirtualColumn,
   isSystemColumn,
   isVirtualCol,
+  ncHasProperties,
 } from 'nocodb-sdk'
-import type { ButtonType, ColumnType, FormulaType, TableType, UserType, ViewType } from 'nocodb-sdk'
+import type {
+  ButtonType,
+  ColumnType,
+  FormulaType,
+  GridType,
+  LinkToAnotherRecordType,
+  TableType,
+  UserType,
+  ViewType,
+} from 'nocodb-sdk'
 import type { WritableComputedRef } from '@vue/reactivity'
 import { SpriteLoader } from '../loaders/SpriteLoader'
 import { ImageWindowLoader } from '../loaders/ImageLoader'
+import { MarkdownLoader } from '../loaders/markdownLoader'
 import { getSingleMultiselectColOptions, getUserColOptions, parseCellWidth } from '../utils/cell'
-import { clearRowColouringCache, clearTextCache } from '../utils/canvas'
+import { getColumnReorderUpdates } from '../utils/headerUtils'
+import { extractUserKeys } from '../../../../cell/User/utils'
+import { clearTextCache, getAbstractType, selectOptionBgColorCache, selectOptionTextColorCache } from '../utils/canvas'
 import {
   CELL_BOTTOM_BORDER_IN_PX,
   COLUMN_HEADER_HEIGHT_IN_PX,
   EDIT_INTERACTABLE,
+  FROZEN_AREA_MAX_WIDTH_RATIO,
+  MOBILE_ROW_META_COLUMN_WIDTH,
   ROW_COLOR_BORDER_WIDTH,
   ROW_META_COLUMN_WIDTH,
 } from '../utils/constants'
@@ -27,19 +44,30 @@ import { useGridCellHandler } from '../cells'
 import { TableMetaLoader } from '../loaders/TableMetaLoader'
 import type { CanvasGridColumn } from '../../../../../lib/types'
 import { CanvasElement } from '../utils/CanvasElement'
-import { calculateGroupRowTop, isGroupExpanded } from '../utils/groupby'
+import { calculateGroupRowTop, findGroupByPath, isGroupExpanded } from '../utils/groupby'
+import { type GroupMoveBlockReason, getGroupLevelBlockReason, resolveGroupMove } from '../utils/groupMove'
 import { BaseRoleLoader } from '../loaders/BaseRoleLoader'
+import { isAutoFitSupported, measureAutoFitCell } from '../utils/autoFit'
 import { useDataFetch } from './useDataFetch'
 import { useCanvasRender } from './useCanvasRender'
+import { useFreezeDivider } from './useFreezeDivider'
 import { useColumnReorder } from './useColumnReorder'
-import { normalizeWidth, useColumnResize } from './useColumnResize'
+import {
+  AUTO_FIT_HEADER_PADDING,
+  AUTO_FIT_MAX_WIDTH,
+  RESIZE_HANDLE_WIDTH,
+  normalizeWidth,
+  useColumnResize,
+} from './useColumnResize'
 import { useKeyboardNavigation } from './useKeyboardNavigation'
 import { useMouseSelection } from './useMouseSelection'
 import { useFillHandler } from './useFillHandler'
-import { useRowReorder } from './useRowReOrder'
-import { useCopyPaste } from './useCopyPaste'
+import { type RowDropTarget, useRowReorder } from './useRowReOrder'
+import { type BulkLtarOp, useCopyPaste } from './useCopyPaste'
 
 export function useCanvasTable({
+  anchorActiveCell,
+  commentCell,
   rowHeightEnum,
   cachedRows,
   clearCache,
@@ -52,9 +80,12 @@ export function useCanvasTable({
   width,
   height,
   scrollToCell,
+  scrollToLeftEdge,
   aggregations,
   vSelectedAllRecords,
+  vSelectedAllRecordsSkipPks,
   selectedRows,
+  selectedHeaderColumnIds,
   updateRecordOrder,
   expandRows,
   updateOrSaveRow,
@@ -73,7 +104,11 @@ export function useCanvasTable({
   groupSyncCount: syncGroupCount,
   groupByColumns,
   fetchMissingGroupChunks,
+  fetchMissingGroupAggregations,
   getDataCache,
+  maxSelectionLimit,
+  moveRowToGroup,
+  scrollVerticallyBy,
 }: {
   rowHeightEnum?: Ref<number | undefined>
   cachedRows: Ref<Map<number, Row>>
@@ -87,15 +122,22 @@ export function useCanvasTable({
   width: Ref<number>
   height: Ref<number>
   scrollToCell: CanvasScrollToCellFn
+  /** Jump the grid to `scrollLeft: 0` — the freeze divider only previews truthfully there. */
+  scrollToLeftEdge: () => void
   aggregations: Ref<Record<string, any>>
   vSelectedAllRecords: WritableComputedRef<boolean>
+  vSelectedAllRecordsSkipPks: WritableComputedRef<Record<string, string>>
   selectedRows: Ref<Row[]>
+  selectedHeaderColumnIds: Ref<Set<string>>
   mousePosition: { x: number; y: number }
   expandForm: (row: Row, state?: Record<string, any>, fromToolbar?: boolean, path?: Array<number>) => void
+  /** Interface pages: select the record-sheet's row when nothing is selected (see useKeyboardNavigation). */
+  anchorActiveCell?: () => void
+  /** Open a cell's comment thread (keyboard shortcut). */
+  commentCell?: (row: Row, column: CanvasGridColumn, path: Array<number>) => void
   updateRecordOrder: (
     originalIndex: number,
     targetIndex: number | null,
-    undo?: boolean,
     isFailed?: boolean,
     path?: Array<number>,
   ) => Promise<void>
@@ -117,7 +159,7 @@ export function useCanvasTable({
     row: Row,
     property?: string,
     ltarState?: Record<string, any>,
-    args?: { metaValue?: TableType; viewMetaValue?: ViewType },
+    args?: { metaValue?: TableType; viewMetaValue?: ViewType; allowFormerMembers?: boolean },
     beforeRow?: string,
     path?: Array<number>,
   ) => Promise<any>
@@ -125,16 +167,14 @@ export function useCanvasTable({
     insertRows: Row[],
     updateRows: Row[],
     props: string[],
-    metas?: { metaValue?: TableType; viewMetaValue?: ViewType },
+    metas?: { metaValue?: TableType; viewMetaValue?: ViewType; skipRefresh?: boolean; allowFormerMembers?: boolean },
     newColumns?: Partial<ColumnType>[],
-    undo?: boolean,
     path?: Array<number>,
-  ) => Promise<void>
+  ) => Promise<Record<string, any>[] | void>
   bulkUpdateRows: (
     rows: Row[],
     props: string[],
-    metas?: { metaValue?: TableType; viewMetaValue?: ViewType },
-    undo?: boolean,
+    metas?: { metaValue?: TableType; viewMetaValue?: ViewType; skipRefresh?: boolean; allowFormerMembers?: boolean },
     path?: Array<number>,
   ) => Promise<void>
   addEmptyRow: (
@@ -159,7 +199,8 @@ export function useCanvasTable({
   >
   toggleExpand: (group: CanvasGroup) => void
   groupSyncCount: (group?: CanvasGroup) => Promise<void>
-  fetchMissingGroupChunks: (startIndex: number, endIndex: number, parentGroup?: CanvasGroup) => Promise<void>
+  fetchMissingGroupChunks: (startIndex: number, endIndex: number, parentGroup?: CanvasGroup, force?: boolean) => Promise<void>
+  fetchMissingGroupAggregations: (groups: CanvasGroup[]) => void
   getDataCache: (path?: Array<number>) => {
     cachedRows: Ref<Map<number, Row>>
     totalRows: Ref<number>
@@ -167,10 +208,22 @@ export function useCanvasTable({
     selectedRows: ComputedRef<Array<Row>>
     isRowSortRequiredRows: ComputedRef<Array<Row>>
   }
+  maxSelectionLimit: ComputedRef<number>
+  moveRowToGroup?: (params: {
+    row: Row
+    path: number[]
+    targetPath: number[]
+    patch: Record<string, any>
+    changedLevel: number
+  }) => Promise<void>
+  scrollVerticallyBy: (delta: number) => void
 }) {
   const { metas, getMeta, getPartialMeta } = useMetas()
   const { getBaseRoles } = useBases()
   const { isAllowed } = usePermissions()
+  const { getColor, themeRepaintVersion } = useTheme()
+
+  const { brandColor } = useBranding()
   const rowSlice = ref({ start: 0, end: 0 })
   const colSlice = ref({ start: 0, end: 0 })
   const activeCell = ref<{
@@ -188,11 +241,11 @@ export function useCanvasTable({
   })
   const editEnabled = ref<CanvasEditEnabledType>(null)
   const isFillMode = ref(false)
-  const dragOver = ref<{ id: string; index: number } | null>(null)
+  const dragOver = ref<ColumnDragOver | null>(null)
+  const attachmentCellDropOver = ref<AttachmentCellDropOverType | null>(null)
   const spriteLoader = new SpriteLoader(() => triggerRefreshCanvas())
   const imageLoader = new ImageWindowLoader(() => triggerRefreshCanvas())
-  const tableMetaLoader = new TableMetaLoader(getMeta, () => triggerRefreshCanvas)
-  const baseRoleLoader = new BaseRoleLoader(getBaseRoles, () => triggerRefreshCanvas)
+  const markdownLoader = new MarkdownLoader(() => triggerRefreshCanvas())
   const reloadVisibleDataHook = inject(ReloadVisibleDataHookInj, undefined)
   const reloadViewDataHook = inject(ReloadViewDataHookInj, createEventHook())
   const elementMap = new CanvasElement([])
@@ -202,16 +255,17 @@ export function useCanvasTable({
   const draggedRowIndex = ref(-1)
   const draggedRowGroupPath = ref([])
   const targetRowIndex = ref(-1)
+  const rowDropTarget = shallowRef<RowDropTarget | null>(null)
   const upgradeModalInlineState = ref({
     isHoveredLearnMore: false,
     isHoveredUpgrade: false,
   })
 
-  const { isMobileMode } = useGlobal()
+  const { appInfo, isMobileMode } = useGlobal()
   const { $api } = useNuxtApp()
   const { t } = useI18n()
   const { currentUser } = useUserSync()
-  const { gridViewCols, metaColumnById, updateGridViewColumn } = useViewColumnsOrThrow()
+  const { gridViewCols, metaColumnById, updateGridViewColumn, updateGridViewColumnWidths } = useViewColumnsOrThrow()
   const {
     eventBus,
     isDefaultView,
@@ -224,13 +278,19 @@ export function useCanvasTable({
     isExternalSource,
     isAlreadyShownUpgradeModal,
     gridEditEnabled,
+    isViewOperationsAllowed,
   } = useSmartsheetStoreOrThrow()
-  const { addUndo, defineViewScope } = useUndoRedo()
-  const { activeView } = storeToRefs(useViewsStore())
+
+  // Initialize loaders that need meta.base_id after meta is available
+  const tableMetaLoader = new TableMetaLoader(getMeta, () => triggerRefreshCanvas(), (meta.value as TableType)?.base_id)
+  const baseRoleLoader = new BaseRoleLoader(getBaseRoles, () => triggerRefreshCanvas())
   const { meta: metaKey, ctrl: ctrlKey } = useMagicKeys()
   const { isDataReadOnly, isUIAllowed } = useRoles()
-  const { isAiFeaturesEnabled, aiIntegrations, generateRows: _generateRows } = useNocoAi()
-  const automationStore = useAutomationStore()
+  // Interface pages answer `isUIAllowed` with the interface role; this adds the base-role half.
+  const { canRunInterfaceScripts } = useInterfacePermissions()
+  const { isAiFeaturesEnabled, aiIntegrations, isNocoAiAvailable, generateRows: _generateRows } = useNocoAi()
+  const { isFeatureEnabled } = useBetaFeatureToggle()
+  const scriptStore = useScriptStore()
   const tooltipStore = useTooltipStore()
   const { blockExternalSourceRecordVisibility, blockRowColoring } = useEeConfig()
   const { isRowColouringEnabled } = useViewRowColorRender()
@@ -241,39 +301,116 @@ export function useCanvasTable({
 
   const { isMysql, isPg } = baseStore
 
-  const { sqlUis } = storeToRefs(baseStore)
+  const { sqlUis, isSharedBase } = storeToRefs(baseStore)
 
   const { basesUser } = storeToRefs(useBases())
 
   const rowMetaColumnWidth = computed<number>(() => {
-    return !blockRowColoring.value ? ROW_META_COLUMN_WIDTH + ROW_COLOR_BORDER_WIDTH + 4 : ROW_META_COLUMN_WIDTH
+    // Phones show only the row number here (no checkbox, drag handle or comment bubble)
+    const baseWidth = isMobileMode.value ? MOBILE_ROW_META_COLUMN_WIDTH : ROW_META_COLUMN_WIDTH
+    return !blockRowColoring.value ? baseWidth + ROW_COLOR_BORDER_WIDTH + 4 : baseWidth
   })
 
   const rowColouringBorderWidth = computed<number>(() => {
     return isRowColouringEnabled.value ? ROW_COLOR_BORDER_WIDTH : 0
   })
 
-  const baseUsers = computed<(Partial<UserType> | Partial<User>)[]>(() =>
+  const isPublicView = inject(IsPublicInj, ref(false))
+
+  const { resolvedUsers, resolveUsers } = useResolveUsers()
+
+  const baseCollaborators = computed<(Partial<UserType> | Partial<User>)[]>(() =>
     meta.value?.base_id ? basesUser.value.get(meta.value?.base_id) || [] : [],
   )
 
+  const collaboratorIds = computed(() => new Set((baseCollaborators.value || []).map((u) => u.id)))
+
+  // Collaborators + any resolved external submitters (e.g. captured via a
+  // "require sign-in" shared form) so CreatedBy / User cells can display users
+  // who are not base members. Externals are display-only and never collaborators.
+  const baseUsers = computed<(Partial<UserType> | Partial<User>)[]>(() => {
+    const collaborators = baseCollaborators.value
+
+    if (!resolvedUsers.value.size) return collaborators
+
+    const externals: (Partial<UserType> | Partial<User>)[] = []
+    for (const user of resolvedUsers.value.values()) {
+      if (user?.id && !collaboratorIds.value.has(user.id)) {
+        externals.push({ ...user, deleted: false } as Partial<UserType>)
+      }
+    }
+
+    return externals.length ? [...collaborators, ...externals] : collaborators
+  })
+
+  // Column titles that may reference users (incl. CreatedBy / LastModifiedBy).
+  const userColumnTitles = computed(() =>
+    fields.value
+      .filter((f) => f.title && [UITypes.User, UITypes.CreatedBy, UITypes.LastModifiedBy].includes(f.uidt as UITypes))
+      .map((f) => f.title as string),
+  )
+
+  // Scan loaded rows for user ids that are not base collaborators and resolve
+  // them for display. Debounced — re-runs as chunks load / the user scrolls.
+  const resolveExternalUsersFromRows = useDebounceFn(() => {
+    // Public/shared views have no session to resolve with.
+    if (isPublicView.value) return
+
+    const baseId = meta.value?.base_id
+    const tableId = meta.value?.id
+    if (!baseId || !tableId || !userColumnTitles.value.length || !cachedRows.value?.size) return
+
+    const keys: string[] = []
+    for (const row of cachedRows.value.values()) {
+      for (const title of userColumnTitles.value) {
+        const value = row?.row?.[title]
+        if (value) keys.push(...extractUserKeys(value))
+      }
+    }
+
+    const unknown = keys.filter((key) => !collaboratorIds.value.has(key))
+    if (unknown.length) resolveUsers(baseId, tableId, unknown)
+  }, 300)
+
+  watch([() => totalRows.value, () => chunkStates.value, userColumnTitles], () => resolveExternalUsersFromRows(), { deep: true })
+
+  // Resolution lands after the rows have already been painted, and updating
+  // `baseUsers` alone does not invalidate the canvas — the cell would stay blank
+  // until some unrelated redraw (scroll, resize) happened to repaint it. Same
+  // pattern the image/sprite loaders use for their async completions.
+  // Same for a member list refresh, e.g. re-inviting a removed user from a cell.
+  watch([() => resolvedUsers.value, baseCollaborators], () => triggerRefreshCanvas())
+
   const { hideTooltip } = tooltipStore
 
-  const isPublicView = inject(IsPublicInj, ref(false))
   const readOnly = inject(ReadonlyInj, ref(false))
+  const interfaceInlineEditHint = inject(InterfaceInlineEditHintInj, ref(null))
+  const readonlyEditNotice = inject(ReadonlyEditNoticeInj, ref(null))
 
   const { eventBus: scriptEventBus } = useScriptExecutor()
 
-  const { loadAutomation } = automationStore
+  const { loadScript } = scriptStore
   const actionManager = new ActionManager(
     $api,
-    loadAutomation,
+    loadScript,
     generateRows,
     meta,
     triggerRefreshCanvas,
     getDataCache,
     scriptEventBus,
     currentUser,
+  )
+
+  actionManager.setMetas(metas)
+
+  watch(
+    () => [baseStore.base?.id, baseStore.base?.fk_workspace_id] as const,
+    ([baseId, workspaceId]) => {
+      if (baseId && workspaceId) {
+        actionManager.setBaseInfo(baseId, workspaceId)
+      }
+    },
+    { immediate: true },
   )
 
   const isGroupBy = computed(() => !!groupByColumns.value?.length)
@@ -294,11 +431,113 @@ export function useCanvasTable({
 
   const isDataEditAllowed = computed(() => isUIAllowed('dataEdit') && !isSqlView.value && !isPublicView.value)
 
-  const isFieldEditAllowed = computed(() => isUIAllowed('fieldAdd'))
+  // Interface pages flag row add/delete separately from cell editing.
+  const interfacePageDataApi = inject(InterfacePageDataInj, undefined)
 
-  const isRowDraggingEnabled = computed(() => isOrderColumnExists.value && !isRowReorderDisabled.value)
+  actionManager.setInterfaceDataApi(interfacePageDataApi)
 
-  const isAddingEmptyRowAllowed = computed(() => isDataEditAllowed.value && !meta.value?.synced)
+  // Optimistic frozen count while a divider-drag write is in flight; any
+  // upstream change (own write, undo, realtime) clears it.
+  const frozenCountOverride = ref<number | null>(null)
+
+  // Interface grids persist the count in the viz config; native grids in view meta.
+  const metaFrozenCount = computed(() =>
+    clampFrozenFieldCount(
+      interfacePageDataApi
+        ? interfacePageDataApi.frozenFieldCount?.value
+        : parseProp((view.value?.view as GridType)?.meta)?.frozen_column_count,
+    ),
+  )
+
+  // Persisted frozen field count (frozen fields = first N visible fields,
+  // display value hoisted first). Row-number gutter is not counted.
+  const savedFrozenCount = computed(() => frozenCountOverride.value ?? metaFrozenCount.value)
+
+  watch(metaFrozenCount, () => {
+    frozenCountOverride.value = null
+  })
+
+  // Interface builder: the clicked header field (blue border + 3-dot button) —
+  // deliberately separate from selectedHeaderColumnIds so no cell range selects.
+  const interfaceActiveHeaderFieldId = ref<string | null>(null)
+
+  // Inside an interface page the header field affordance (and the trailing
+  // add-column "+") exists only for the builder in edit mode — published /
+  // consumer grids draw neither, whatever the viewer's base role.
+  const isFieldEditAllowed = computed(
+    () => isUIAllowed('fieldAdd') && (!interfacePageDataApi || !!interfacePageDataApi.canConfigureFields?.value),
+  )
+
+  // Role term — reorder writes dataMove (editor+) and the optimistic shuffle
+  // is not reverted on failure.
+  const canReorderWithinGroup = computed(
+    () =>
+      isDataEditAllowed.value &&
+      !readOnly.value &&
+      isOrderColumnExists.value &&
+      !isRowReorderDisabled.value &&
+      !isMobileMode.value,
+  )
+
+  function canEditFieldForGroupMove(column: ColumnType) {
+    if (interfacePageDataApi?.fieldConfigs?.value?.[column.id!]?.edit_inline === false) return false
+    return isAllowed(PermissionEntity.FIELD, column.id, PermissionKey.RECORD_FIELD_EDIT)
+  }
+
+  // Moving a record to another group only writes its group-by fields, so sorts and the order column don't apply.
+  const isGroupMoveEnabled = computed(
+    () =>
+      isGroupBy.value &&
+      !!moveRowToGroup &&
+      isDataEditAllowed.value &&
+      !readOnly.value &&
+      isPrimaryKeyAvailable.value &&
+      !meta.value?.synced &&
+      !meta.value?.mm &&
+      !isMobileMode.value &&
+      groupByColumns.value.some(({ column }) => !getGroupLevelBlockReason(column, canEditFieldForGroupMove)),
+  )
+
+  const isRowDraggingEnabled = computed(() => canReorderWithinGroup.value || isGroupMoveEnabled.value)
+
+  const groupMoveBlockedMessageKeys: Record<GroupMoveBlockReason, string> = {
+    readonly: 'msg.info.groupMoveBlockedReadonly',
+    link: 'msg.info.groupMoveBlockedLink',
+    dateTime: 'msg.info.groupMoveBlockedDateTime',
+    permission: 'msg.info.groupMoveBlockedPermission',
+    required: 'msg.info.groupMoveBlockedRequired',
+    missing: 'msg.info.groupMoveBlockedMissing',
+  }
+
+  function resolveDropTarget(sourcePath: number[], target: CanvasGroup) {
+    const sourceGroup = findGroupByPath(cachedGroups.value, sourcePath)
+    if (!sourceGroup) return null
+
+    const result = resolveGroupMove(
+      sourceGroup.nestedIn,
+      target.nestedIn,
+      (meta.value?.columns ?? []) as ColumnType[],
+      canEditFieldForGroupMove,
+    )
+
+    if (result.blocked) {
+      return {
+        blockedMessage: t(groupMoveBlockedMessageKeys[result.blocked.reason], { field: result.blocked.column.title }),
+      }
+    }
+
+    if (!Object.keys(result.patch).length) return null
+
+    return { patch: result.patch, changedLevel: result.changedLevel }
+  }
+
+  const isAddingEmptyRowAllowed = computed(
+    () =>
+      isDataEditAllowed.value &&
+      !meta.value?.synced &&
+      !meta.value?.mm &&
+      (!interfacePageDataApi || interfacePageDataApi.canAddDeleteInline.value),
+  )
 
   const isAddingEmptyRowPermitted = computed(() =>
     meta.value?.id ? isAllowed(PermissionEntity.TABLE, meta.value.id, PermissionKey.TABLE_RECORD_ADD) : true,
@@ -306,16 +545,42 @@ export function useCanvasTable({
 
   const isAddingColumnAllowed = computed(() => !readOnly.value && isFieldEditAllowed.value && !isSqlView.value)
 
-  const rowHeight = computed(() => (isMobileMode.value ? 56 : rowHeightInPx[`${rowHeightEnum?.value ?? 1}`] ?? 32))
+  const rowHeight = computed(() => (isMobileMode.value ? 40 : rowHeightInPx[`${rowHeightEnum?.value ?? 1}`] ?? 32))
 
   const partialRowHeight = computed(() => scrollTop.value % rowHeight.value)
 
-  const isAiFillMode = computed(() => (isMac() ? !!metaKey?.value : !!ctrlKey?.value) && isAiFeaturesEnabled.value)
+  const headerRowHeight = computed(() => (isMobileMode.value ? 40 : COLUMN_HEADER_HEIGHT_IN_PX))
+
+  const isAiFillMode = computed(
+    () => (isMac() ? !!metaKey?.value : !!ctrlKey?.value) && isAiFeaturesEnabled && isFeatureEnabled(FEATURE_FLAG.AI_FILL_HANDLE),
+  )
 
   const fetchMetaIds = ref<string[][]>([])
+  const isLoadingMetas = ref(false)
 
-  const columns = computed<CanvasGridColumn[]>(() => {
-    const fetchMetaIdsLocal: string[] = []
+  // Override applied during column resize to avoid recomputing the heavy _columnsBase.
+  // Set on each resize frame, cleared on mouseup.
+  // During an active resize, patch the displayed width of one or more columns
+  // without going through the heavy _columnsBase recomputation. When the
+  // resized column is part of a multi-field header selection, `columnIds`
+  // holds every selected column so they all preview the same width.
+  const resizeWidthOverride = ref<{ columnIds: Set<string>; width: string } | null>(null)
+
+  // Multi-field resize guideline: instead of live-resizing every selected column
+  // while dragging (which shifts the dragged edge away from the pointer), we draw
+  // a single vertical marker at `x` and defer the width change to mouseup.
+  // `columnIds` snapshots the co-resize set so it survives the selection being
+  // cleared by the canvas-level mouseup that fires alongside the resize mouseup.
+  const resizeMarker = ref<{ x: number; columnIds: Set<string> } | null>(null)
+
+  const _columnsBase = computed<CanvasGridColumn[]>(() => {
+    // Early return if meta is not available yet
+    if (!meta.value?.base_id) {
+      return []
+    }
+
+    const baseId = meta.value.base_id
+    const fetchMetaIdsLocal: Array<[string, string, string]> = [] // [columnId, tableId, baseId]
     const cols = fields.value
       .map((f) => {
         if (!f.id) return false
@@ -329,23 +594,30 @@ export function useCanvasTable({
          */
         f.extra = {}
         if ([UITypes.Lookup, UITypes.Rollup].includes(f.uidt)) {
-          relatedColObj = metas.value?.[f.fk_model_id!]?.columns?.find(
+          const lookupMetaKey = `${baseId}:${f.fk_model_id!}`
+          relatedColObj = metas.value?.[lookupMetaKey]?.columns?.find(
             (c) => c.id === f?.colOptions?.fk_relation_column_id,
           ) as ColumnType
 
           if (relatedColObj && relatedColObj.colOptions?.fk_related_model_id) {
-            if (!metas.value?.[relatedColObj.colOptions.fk_related_model_id]) {
-              fetchMetaIdsLocal.push([relatedColObj.id, relatedColObj.colOptions.fk_related_model_id])
+            // For cross-base links, use fk_related_base_id, otherwise use current baseId
+            const relatedBaseId = (relatedColObj.colOptions as any)?.fk_related_base_id || baseId
+            const relatedMetaKey = `${relatedBaseId}:${relatedColObj.colOptions.fk_related_model_id}`
+            if (!metas.value?.[relatedMetaKey]) {
+              fetchMetaIdsLocal.push([relatedColObj.id, relatedColObj.colOptions.fk_related_model_id, relatedBaseId])
             } else {
-              relatedTableMeta = metas.value?.[relatedColObj.colOptions.fk_related_model_id]
+              relatedTableMeta = metas.value?.[relatedMetaKey]
             }
           }
         } else if (isLTAR(f.uidt, f.colOptions)) {
           if (f.colOptions?.fk_related_model_id) {
-            if (!metas.value?.[f.colOptions.fk_related_model_id]) {
-              fetchMetaIdsLocal.push([f.id, f.colOptions.fk_related_model_id])
+            // For cross-base links, use fk_related_base_id, otherwise use current baseId
+            const relatedBaseId = (f.colOptions as any)?.fk_related_base_id || baseId
+            const ltarMetaKey = `${relatedBaseId}:${f.colOptions.fk_related_model_id}`
+            if (!metas.value?.[ltarMetaKey]) {
+              fetchMetaIdsLocal.push([f.id, f.colOptions.fk_related_model_id, relatedBaseId])
             } else {
-              relatedTableMeta = metas.value?.[f.colOptions.fk_related_model_id]
+              relatedTableMeta = metas.value?.[ltarMetaKey]
             }
           }
         }
@@ -356,30 +628,33 @@ export function useCanvasTable({
           f.extra = getUserColOptions(f, baseUsers.value)
         }
 
-        if ([UITypes.DateTime].includes(f.uidt)) {
+        if ([UITypes.LastModifiedTime, UITypes.CreatedTime, UITypes.DateTime].includes(f.uidt)) {
           const meta = parseProp(f.meta)
-          f.extra.timezone = isEeUI ? getTimeZoneFromName(meta?.timezone) : undefined
-          f.extra.isDisplayTimezone = isEeUI ? meta?.isDisplayTimezone : undefined
+          f.extra.timezone = appInfo.value.ee ? getTimeZoneFromName(meta?.timezone) : undefined
+          f.extra.isDisplayTimezone = appInfo.value.ee ? meta?.isDisplayTimezone : undefined
         }
         if ([UITypes.Formula].includes(f.uidt)) {
           const referencedColumn = (f.colOptions as FormulaType)?.parsed_tree?.referencedColumn
           const displayType = (f.meta as any)?.display_type ?? referencedColumn?.uidt
-          const displayColumnConfig = (f.meta as any)?.display_type
-            ? ((f.meta as any)?.display_column_meta as any)
-            : referencedColumn
-            ? meta.value?.columns?.find((c) => c.id === referencedColumn.id)
-            : undefined
+          let displayColumnConfig: any
+          if ((f.meta as any)?.display_type) {
+            displayColumnConfig = (f.meta as any)?.display_column_meta
+          } else if (referencedColumn) {
+            const resolved = resolveFormulaReferencedColumn(f, meta.value as TableType, (b, t) => metas.value?.[`${b}:${t}`])
+            resolved.missing.forEach((m) => fetchMetaIdsLocal.push([m.linkColumn.id!, m.tableId, m.baseId]))
+            displayColumnConfig = resolved.column
+          }
 
           if ([UITypes.DateTime].includes(displayType)) {
-            if (displayColumnConfig.meta) {
+            if (displayColumnConfig?.meta) {
               const displayColumnConfigMeta = displayColumnConfig.meta
 
               const extra = {
                 timezone:
-                  isEeUI && displayColumnConfigMeta.isDisplayTimezone
+                  appInfo.value.ee && displayColumnConfigMeta.isDisplayTimezone
                     ? getTimeZoneFromName(displayColumnConfigMeta.timezone)
                     : undefined,
-                isDisplayTimezone: isEeUI ? displayColumnConfigMeta.isDisplayTimezone : undefined,
+                isDisplayTimezone: appInfo.value.ee ? displayColumnConfigMeta.isDisplayTimezone : undefined,
               }
               displayColumnConfig.extra = extra
             }
@@ -388,17 +663,41 @@ export function useCanvasTable({
           f.extra.display_column_meta = displayColumnConfig
         }
 
-        const isInvalid = isColumnInvalid(
-          f,
-          aiIntegrations.value,
-          isPublicView.value || !isDataEditAllowed.value || isSqlView.value,
-        )
+        const isInvalid = isColumnInvalid({
+          col: f,
+          aiIntegrations: aiIntegrations.value,
+          isReadOnly: isPublicView.value || !isDataEditAllowed.value || isSqlView.value,
+          isNocoAiAvailable: isNocoAiAvailable.value,
+          columns: meta.value?.columns as ColumnType[],
+          isInterfaceUi: !!interfacePageDataApi,
+          canRunInterfaceScripts: !!interfacePageDataApi && canRunInterfaceScripts.value && isDataEditAllowed.value,
+          isPublic: isPublicView.value,
+        })
         const sqlUi = sqlUis.value[f.source_id] ?? Object.values(sqlUis.value)[0]
 
+        // Interface builder: a per-column "Edit this column inline" opt-out
+        // (field_configs[id].edit_inline === false) keeps the column read-only.
+        // It forces isCellEditable off so paste / fill / bulk-clear skip it, but
+        // is tracked separately as `inlineEditDisabled` so the renderer draws the
+        // read-only gray border WITHOUT the permission "Edit restricted" tooltip.
+        //
+        // Only engages when the grid is OTHERWISE editable — mirroring the
+        // field-permission gray border, which never shows for viewer / commenter /
+        // public / element-editing-off (those go uniformly read-only, no border).
+        const inlineEditDisabled =
+          !!interfacePageDataApi &&
+          isDataEditAllowed.value &&
+          !isDataReadOnly.value &&
+          !readOnly.value &&
+          interfacePageDataApi.fieldConfigs?.value?.[f.id]?.edit_inline === false
+
         const isCellEditable =
-          showReadonlyColumnTooltip(f) ||
-          !showEditRestrictedColumnTooltip(f) ||
-          isAllowed(PermissionEntity.FIELD, f.id, PermissionKey.RECORD_FIELD_EDIT)
+          !inlineEditDisabled &&
+          (showReadonlyColumnTooltip(f) ||
+            !showEditRestrictedColumnTooltip(f) ||
+            isAllowed(PermissionEntity.FIELD, f.id, PermissionKey.RECORD_FIELD_EDIT))
+
+        const isSyncedCol = meta.value?.synced && f.readonly && !isAutoGeneratedColumn(f)
 
         const aggregation = getFormattedAggrationValue(gridViewCol.aggregation, aggregations.value[f.title!], f, [], {
           col: f,
@@ -414,16 +713,17 @@ export function useCanvasTable({
           title: f.title,
           uidt: f.uidt,
           width: gridViewCol.width,
-          fixed:
-            isMobileMode.value && !isGroupBy.value
-              ? false
-              : isGroupBy.value
-              ? !!f.pv
-              : parseCellWidth(gridViewCol.width) > width.value * (3 / 4)
-              ? false
-              : !!f.pv,
-          readonly: f.readonly || isDataReadOnly.value || !isDataEditAllowed.value || isPublicView.value || !isCellEditable,
+          fixed: false,
+          readonly:
+            f.readonly ||
+            isDataReadOnly.value ||
+            !isDataEditAllowed.value ||
+            isPublicView.value ||
+            readOnly.value ||
+            !isCellEditable ||
+            isSyncedCol,
           isCellEditable,
+          inlineEditDisabled,
           pv: !!f.pv,
           virtual: isVirtualCol(f),
           aggregation,
@@ -432,15 +732,37 @@ export function useCanvasTable({
           columnObj: f,
           relatedColObj,
           relatedTableMeta,
+          isSyncedColumn: isSyncedCol,
           isInvalidColumn: {
             ...isInvalid,
             tooltip: isInvalid.ignoreTooltip ? null : isInvalid.tooltip && t(isInvalid.tooltip),
+            cellTooltip: isInvalid.cellTooltip ? t(isInvalid.cellTooltip) : null,
           },
+          isDateDependencyField: isColumnDateDependencyField(meta.value, f.id),
           abstractType: sqlUi?.getAbstractType(f),
         }
       })
-      .filter((c) => !!c)
-      .sort((a, b) => !!b.fixed - !!a.fixed)
+      .filter((c): c is Exclude<typeof c, false> => !!c)
+      .sort((a, b) => Number(!!b.pv) - Number(!!a.pv))
+
+    // Freeze the first `savedFrozenCount` visible fields, dropping fields from
+    // the right while the cumulative frozen width exceeds the viewport ratio.
+    // Under group-by the display value always stays frozen (merged group
+    // headers/footers render against it).
+    if (!isMobileMode.value) {
+      const maxFrozenWidth = width.value * FROZEN_AREA_MAX_WIDTH_RATIO
+      const minFrozen = isGroupBy.value ? 1 : 0
+      let frozenWidth = 0
+      let frozenCount = 0
+      while (frozenCount < Math.min(savedFrozenCount.value, cols.length)) {
+        frozenWidth += parseCellWidth(cols[frozenCount].width)
+        if (frozenWidth > maxFrozenWidth && frozenCount >= minFrozen) break
+        frozenCount++
+      }
+      for (let i = 0; i < frozenCount; i++) {
+        cols[i].fixed = true
+      }
+    }
 
     fetchMetaIds.value.push(...fetchMetaIdsLocal)
 
@@ -458,6 +780,295 @@ export function useCanvasTable({
     })
     return cols as unknown as CanvasGridColumn[]
   })
+
+  // Walks the (possibly nested) group tree and returns the full path lineage
+  // for every group node — same serialization as generateGroupPath, but
+  // collected breadth-first so callers can look up each group's per-path cache.
+  const collectGroupPaths = (groups: Map<number, any> | undefined, parent: any[] = [], out: any[][] = []): any[][] => {
+    if (!groups) return out
+    for (const [, group] of groups) {
+      const cur = [...parent, ...(group?.path ?? [])]
+      if (cur.length) out.push(cur)
+      if (group?.groups?.size > 0) collectGroupPaths(group.groups, cur, out)
+    }
+    return out
+  }
+
+  // Bail-out cap for selection-mode aggregation. Beyond this many cells the
+  // JS reducers get expensive and the computed re-fires per mousemove during
+  // drag-select. The SQL footer is more accurate for huge selections anyway.
+  const MAX_SELECTION_CELLS_FOR_AGG = 50_000
+
+  // Debounced view of `selection` for aggregation computeds only. The raw
+  // `selection` ref updates on every mousemove during drag-select; the visual
+  // rect needs that immediacy, but recomputing aggregation values per move is
+  // wasteful. 60ms is short enough that the footer feels live on drag-end but
+  // long enough to coalesce intermediate ticks. Renderers and selection
+  // visuals should keep reading `selection` directly.
+  const selectionForAgg = refDebounced(selection, 60)
+
+  // Selection-scoped aggregation. When the user has a multi-cell rectangular
+  // range or any row-checkbox selection, footer aggregators recompute over the
+  // selected cells (per-field), via SDK's computeAggregation. Fields outside
+  // the selection scope blank out so the footer reflects only what's selected.
+  // Single-cell active is NOT a selection (cellCount === 1 → leaves footer alone).
+  /**
+   * The rows and fields a selection covers — checked rows (every field) or a multi-cell range
+   * (its fields). Null when there is no selection to summarise, or it can't be read reliably.
+   */
+  function getSelectionScope(): { kind: 'rows' | 'range'; rows: Row[]; columns: ColumnType[] } | null {
+    // "Select all records" via the header checkbox sets vSelectedAllRecords
+    // true, but the actual selectedRows array only reflects rows currently
+    // loaded into the virtualized cache. Computing client-side over that
+    // partial set yields a sum that drifts as the user scrolls. The SQL
+    // footer already shows the correct total for the all-rows case, so
+    // deactivating selection-mode here lets it pass through unchanged.
+    if (vSelectedAllRecords.value) return null
+
+    const range = selectionForAgg.value
+    const hasRange = !range.isEmpty() && range.cellCount > 1
+
+    // Above this size we'd rather let the SQL footer stand than recompute over
+    // tens of thousands of cells on every mousemove during a drag-select.
+    if (hasRange && range.cellCount > MAX_SELECTION_CELLS_FOR_AGG) return null
+
+    const topLevelCheckboxRows = selectedRows.value || []
+
+    // In group-by mode each group has its own cachedRows + selectedRows under
+    // getDataCache(path). Reading the top-level cache for a grouped selection
+    // pulls rows from the wrong index space (which is why the footer summed
+    // unrelated values pre-fix). Walk all groups to find any checkbox state.
+    const groupCheckboxRows: Row[] = []
+    if (isGroupBy.value && cachedGroups?.value) {
+      for (const path of collectGroupPaths(cachedGroups.value)) {
+        const groupChecked = getDataCache(path as number[]).selectedRows?.value ?? []
+        if (groupChecked.length) groupCheckboxRows.push(...groupChecked)
+      }
+    }
+
+    const hasCheckbox = topLevelCheckboxRows.length > 0 || groupCheckboxRows.length > 0
+    if (!hasCheckbox && !hasRange) return null
+
+    if (hasCheckbox) {
+      const checkboxRows = topLevelCheckboxRows.length ? topLevelCheckboxRows : groupCheckboxRows
+      return { kind: 'rows', rows: checkboxRows, columns: fields.value }
+    }
+
+    // Grouped cell-range reads the active cell's group cache; otherwise the root cache.
+    const rowCache =
+      isGroupBy.value && activeCell.value?.path
+        ? getDataCache(activeCell.value.path as number[]).cachedRows.value
+        : cachedRows.value
+
+    const rangeRows: Row[] = []
+    for (let r = range.start.row; r <= range.end.row; r++) {
+      const row = rowCache.get(r)
+      if (row) rangeRows.push(row)
+    }
+    // Bail if the range overlaps unloaded rows — better to keep the SQL
+    // footer than display a misleading partial-set sum.
+    if (rangeRows.length === 0) return null
+
+    const rangeColumns: ColumnType[] = []
+    const baseCols = _columnsBase.value
+    for (let c = range.start.col; c <= range.end.col; c++) {
+      const colObj = baseCols[c]
+      if (!colObj || colObj.id === 'row_number' || !colObj.columnObj) continue
+      rangeColumns.push(colObj.columnObj)
+    }
+    return { kind: 'range', rows: rangeRows, columns: rangeColumns }
+  }
+
+  /** `aggregation` over a column's values in `rows`; undefined when it can't be computed. */
+  function computeSelectionAggregation(aggregation: string, col: ColumnType, rows: Row[]) {
+    try {
+      return computeAggregation({
+        aggregation,
+        values: rows.map((r) => r?.row?.[col.title!]),
+        column: col,
+        parsedFormulaType: (col.colOptions as any)?.parsed_tree?.dataType,
+      })
+    } catch {
+      // swallow — leaving the field unscored is safer than crashing render
+      return undefined
+    }
+  }
+
+  /** A raw aggregation value as the footer displays it. */
+  function formatAggregationValue(aggregation: string, rawValue: unknown, col: ColumnType): string | undefined {
+    return getFormattedAggrationValue(aggregation, rawValue, col, [], {
+      col,
+      meta: meta.value as TableType,
+      metas: metas.value,
+      isMysql,
+      isPg,
+    })
+  }
+
+  const selectionAggregations = computed<{
+    active: boolean
+    values: Record<string, any>
+    scopedTitles: Set<string>
+  }>(() => {
+    const scope = getSelectionScope()
+    if (!scope) return { active: false, values: {}, scopedTitles: new Set<string>() }
+
+    const values: Record<string, any> = {}
+    const scopedTitles = new Set<string>()
+    for (const col of scope.columns) {
+      if (!col?.id || !col?.title) continue
+      scopedTitles.add(col.title)
+      const aggType = gridViewCols.value[col.id]?.aggregation
+      if (!aggType || aggType === CommonAggregations.None) continue
+      const value = computeSelectionAggregation(aggType, col, scope.rows)
+      if (value !== undefined) values[col.title] = value
+    }
+
+    return { active: true, values, scopedTitles }
+  })
+
+  // Per-group selection-scoped aggregations. Keyed by group path joined on
+  // '-' (matches the serialization in useInfiniteGroups). Each entry holds
+  // pre-formatted display values for that group's columns and the
+  // scopedTitles set (column titles in selection scope; others blank).
+  // Cell-range selection: only the active group gets an entry. Row-checkbox
+  // selection: every group with checked rows gets its own entry.
+  const groupSelectionAggregations = computed<
+    Map<string, { values: Record<string, string | undefined>; scopedTitles: Set<string> }>
+  >(() => {
+    const result = new Map<string, { values: Record<string, string | undefined>; scopedTitles: Set<string> }>()
+    if (!isGroupBy.value) return result
+    // Same loading-state caveat as selectionAggregations: select-all gives a
+    // partial selectedRows that grows with scroll. Skip per-group overrides;
+    // SQL group totals are correct for the all-rows case.
+    if (vSelectedAllRecords.value) return result
+
+    const range = selectionForAgg.value
+    const hasRange = !range.isEmpty() && range.cellCount > 1
+
+    // Same bail-out as selectionAggregations — see MAX_SELECTION_CELLS_FOR_AGG.
+    if (hasRange && range.cellCount > MAX_SELECTION_CELLS_FOR_AGG) return result
+
+    const formatFor = (col: ColumnType, rawValue: any): string | undefined => {
+      const aggType = gridViewCols.value[col.id!]?.aggregation
+      if (!aggType || aggType === CommonAggregations.None || rawValue === undefined) return undefined
+      return getFormattedAggrationValue(aggType, rawValue, col, [], {
+        col,
+        meta: meta.value as TableType,
+        metas: metas.value,
+        isMysql,
+        isPg,
+      })
+    }
+
+    const computePerGroup = (
+      rows: Row[],
+      colsForScope: ColumnType[],
+    ): { values: Record<string, string | undefined>; scopedTitles: Set<string> } => {
+      const values: Record<string, string | undefined> = {}
+      const scopedTitles = new Set<string>()
+      for (const f of colsForScope) {
+        if (!f?.id || !f?.title) continue
+        scopedTitles.add(f.title)
+        const aggType = gridViewCols.value[f.id]?.aggregation
+        if (!aggType || aggType === CommonAggregations.None) continue
+        const cellValues = rows.map((r) => r?.row?.[f.title!])
+        try {
+          const raw = computeAggregation({
+            aggregation: aggType,
+            values: cellValues,
+            column: f,
+            parsedFormulaType: (f.colOptions as any)?.parsed_tree?.dataType,
+          })
+          values[f.title] = formatFor(f, raw)
+        } catch {
+          // swallow — fall back to undefined; renderer treats as blank
+        }
+      }
+      return { values, scopedTitles }
+    }
+
+    // Cell-range: scope is the column slice [start.col, end.col] in the active group
+    if (hasRange && activeCell.value?.path?.length) {
+      const path = activeCell.value.path as number[]
+      const dataCache = getDataCache(path)
+      const rangeRows: Row[] = []
+      for (let r = range.start.row; r <= range.end.row; r++) {
+        const row = dataCache.cachedRows.value.get(r)
+        if (row) rangeRows.push(row)
+      }
+      if (rangeRows.length > 0) {
+        const baseCols = _columnsBase.value
+        const colsForScope: ColumnType[] = []
+        for (let c = range.start.col; c <= range.end.col; c++) {
+          const colObj = baseCols[c]
+          if (!colObj || colObj.id === 'row_number' || !colObj.columnObj) continue
+          colsForScope.push(colObj.columnObj)
+        }
+        result.set(path.join('-'), computePerGroup(rangeRows, colsForScope))
+      }
+    }
+
+    // Row-checkbox: each group with checked rows scopes ALL fields
+    if (cachedGroups?.value) {
+      for (const path of collectGroupPaths(cachedGroups.value)) {
+        const checked = getDataCache(path as number[]).selectedRows?.value ?? []
+        if (!checked.length) continue
+        // Only override if not already set by cell-range branch above
+        const key = (path as number[]).join('-')
+        if (result.has(key)) continue
+        result.set(key, computePerGroup(checked, fields.value as ColumnType[]))
+      }
+    }
+
+    return result
+  })
+
+  // Lightweight wrapper: during resize, patches only the resizing column's width
+  // without recomputing _columnsBase (which does heavy meta/aggregation/permission work).
+  // Also layers the selection-scoped aggregation override on top.
+  const columns = computed<CanvasGridColumn[]>(() => {
+    const base = _columnsBase.value
+    const override = resizeWidthOverride.value
+    const widthApplied = override
+      ? base.map((col) => (override.columnIds.has(col.id) ? { ...col, width: override.width } : col))
+      : base
+
+    const sel = selectionAggregations.value
+    if (!sel.active) return widthApplied
+
+    return widthApplied.map((col) => {
+      if (col.id === 'row_number') return col
+
+      if (sel.scopedTitles.has(col.title)) {
+        // In-selection field: replace footer value with JS-computed selection aggregation.
+        // If the column has no aggregation configured (`agg_fn` empty/None), nothing to override —
+        // existing "Summary" affordance stays as-is, but suppress hover via the sentinel anyway
+        // so the user isn't tempted to configure aggregation while a selection is active.
+        const rawValue = sel.values[col.title]
+        if (rawValue === undefined || !col.agg_fn || col.agg_fn === CommonAggregations.None) {
+          return { ...col, aggregationSuppressed: true } as CanvasGridColumn
+        }
+        const formatted = getFormattedAggrationValue(col.agg_fn, rawValue, col.columnObj, [], {
+          col: col.columnObj,
+          meta: meta.value as TableType,
+          metas: metas.value,
+          isMysql,
+          isPg,
+        })
+        return { ...col, aggregation: formatted ?? '' }
+      }
+
+      // Out-of-selection field at the global level: just set the suppression
+      // flag. Don't blank agg_fn / agg_prefix / aggregation — per-group
+      // rendering is a separate decision and reads them independently.
+      return { ...col, aggregationSuppressed: true } as CanvasGridColumn
+    })
+  })
+
+  // Frozen fields actually rendered fixed right now — may be lower than
+  // savedFrozenCount when the viewport-width clamp kicked in.
+  const effectiveFrozenCount = computed(() => _columnsBase.value.filter((col) => col.fixed && col.id !== 'row_number').length)
 
   const columnWidths = computed(() =>
     columns.value.map((col) => {
@@ -491,6 +1102,8 @@ export function useCanvasTable({
   })
 
   const isSelectedOnlyScript = computed(() => {
+    if (interfacePageDataApi) return { enabled: false, disabled: false }
+
     // selectedRange
     if (selection.value.start.col === selection.value.end.col) {
       const column = columns.value[selection.value.start.col]
@@ -515,7 +1128,9 @@ export function useCanvasTable({
       (selection.value.isEmpty() && activeCell.value.column && columns.value[activeCell.value.column]?.virtual) ||
       (!selection.value.isEmpty() &&
         Array.from({ length: selection.value.end.col - selection.value.start.col + 1 }).every(
-          (_, i) => !columns.value[selection.value.start.col + i]?.isCellEditable,
+          (_, i) =>
+            !columns.value[selection.value.start.col + i]?.isCellEditable ||
+            columns.value[selection.value.start.col + i]?.isSyncedColumn,
         ))
     )
   })
@@ -526,12 +1141,15 @@ export function useCanvasTable({
     return !(
       !isDataReadOnly.value &&
       !readOnly.value &&
+      // Role term — every sibling write path checks it; fill writes rows
+      // optimistically, so a 403 would leave data LOOKING saved.
+      isDataEditAllowed.value &&
       (!editEnabled.value || EDIT_INTERACTABLE.includes(editEnabled.value?.column?.uidt)) &&
       (!selection.value.isEmpty() || (activeCell.value.row !== null && activeCell.value.column !== null)) &&
       !dataCache.cachedRows.value.get((isNaN(selection.value.end.row) ? activeCell.value.row : selection.value.end.row) ?? -1)
         ?.rowMeta?.new &&
-      activeCell.value.column !== null &&
-      fields.value[activeCell.value.column - 1] &&
+      !!activeCell.value.column &&
+      columns.value[activeCell.value.column]?.columnObj &&
       dataCache.totalRows.value &&
       !isSelectionReadOnly.value &&
       !isSqlView.value
@@ -555,13 +1173,13 @@ export function useCanvasTable({
   const baseColor = computed(() => {
     switch (groupByColumns.value.length) {
       case 1:
-        return '#F9F9FA'
+        return getColor(themeV4Colors.gray['50'])
       case 2:
-        return '#F4F4F5'
+        return getColor(themeV4Colors.gray['100'])
       case 3:
-        return '#E7E7E9'
+        return getColor(themeV4Colors.gray['200'])
       default:
-        return '#F9F9FA'
+        return getColor(themeV4Colors.gray['50'])
     }
   })
 
@@ -581,10 +1199,13 @@ export function useCanvasTable({
     let xOffset = 0
 
     const fixedCols = columns.value.filter((col) => col.fixed)
+    // The frozen area renders the group-by indent too; columnWidths leaves it out
+    const groupIndent = groupByColumns.value.length * 13
 
-    for (const column of fixedCols) {
+    for (const [index, column] of fixedCols.entries()) {
       const width = columnWidths.value[columns.value.indexOf(column)] ?? 180
-      if (x >= xOffset && x < xOffset + width) {
+      const hitWidth = index === fixedCols.length - 1 ? width + groupIndent : width
+      if (x >= xOffset && x < xOffset + hitWidth) {
         if (!column.uidt) {
           xOffset += width
         }
@@ -661,9 +1282,16 @@ export function useCanvasTable({
 
   function getCellPosition(targetColumn: CanvasGridColumn, rowIndex: number, path: Array<number> = []) {
     const yOffset =
-      calculateGroupRowTop(cachedGroups.value, path, rowIndex, rowHeight.value, isAddingEmptyRowAllowed.value) -
+      calculateGroupRowTop(
+        cachedGroups.value,
+        path,
+        rowIndex,
+        rowHeight.value,
+        headerRowHeight.value,
+        isAddingEmptyRowAllowed.value,
+      ) -
       scrollTop.value +
-      COLUMN_HEADER_HEIGHT_IN_PX
+      headerRowHeight.value
     if (targetColumn.fixed) {
       let xOffset = 0
       for (let i = 0; i < columns.value.length; i++) {
@@ -726,26 +1354,30 @@ export function useCanvasTable({
       return null
     }
 
-    // If selection is single cell and cell is virtual, hide fill handler
+    // Hide fill handle for cells that can't accept a user-supplied value:
+    // virtual/system/AI-prompt (computed or internal) and auto-generated
+    // identity columns like AutoNumber/UUID (DB-filled, readonly).
     if (selection.value.isSingleCell()) {
       if (removeInlineAddRecord.value && selection.value.start.row >= EXTERNAL_SOURCE_VISIBLE_ROWS) return null
 
       const selectedColumn = columns.value[selection.value.end.col]
-      // If the cell is virtual or system column, hide the fill handler
       if (
         selectedColumn?.virtual ||
         isSystemColumn(selectedColumn?.columnObj) ||
-        (selectedColumn?.columnObj && isAIPromptCol(selectedColumn?.columnObj))
+        (selectedColumn?.columnObj && isAIPromptCol(selectedColumn?.columnObj)) ||
+        (selectedColumn?.columnObj && isAutoGeneratedColumn(selectedColumn?.columnObj))
       ) {
         return null
       }
     } else {
-      // If selection is not single cell and atleast one column is not virtual, show handler
-      // Check if all selected columns are virtual
+      // If every selected column is unfillable, hide handle; otherwise show
+      // (fill will skip readonly cells during the extend op).
       const selectedColumns = columns.value.slice(selection.value.start.col, selection.value.end.col + 1)
-      const allColumnsVirtual = selectedColumns.every((col) => col?.virtual)
+      const allColumnsUnfillable = selectedColumns.every(
+        (col) => col?.virtual || (col?.columnObj && isAutoGeneratedColumn(col.columnObj)),
+      )
 
-      if (allColumnsVirtual) {
+      if (allColumnsUnfillable) {
         return null
       }
     }
@@ -773,10 +1405,11 @@ export function useCanvasTable({
         groupPath,
         selection.value.end.row,
         rowHeight.value,
+        headerRowHeight.value,
         isAddingEmptyRowAllowed.value,
       ) -
       scrollTop.value +
-      COLUMN_HEADER_HEIGHT_IN_PX +
+      headerRowHeight.value +
       rowHeight.value
 
     // const startY = -partialRowHeight.value + 33 + (selection.value.end.row - rowSlice.value.start + 1) * rowHeight.value
@@ -784,26 +1417,95 @@ export function useCanvasTable({
     return {
       x: xPos,
       y: startY,
-      size: isAiFillMode.value ? 10 : 8,
+      size: isAiFillMode.value ? 8 : 6,
       fixedCol: selection.value.end.col < fixedCols.length,
     }
   }
 
-  const { handleCellClick, renderCell, handleCellHover, handleCellKeyDown } = useGridCellHandler({
+  const { handleCellClick, renderCell, updateFrameTimestamp, handleCellHover, handleCellKeyDown } = useGridCellHandler({
     getCellPosition,
     actionManager,
+    markdownLoader,
     updateOrSaveRow,
     makeCellEditable,
     meta,
     hasEditPermission: isDataEditAllowed,
     setCursor,
+    attachmentCellDropOver,
   })
 
-  const { canvasRef, renderCanvas, colResizeHoveredColIds } = useCanvasRender({
+  const getFocusRowPk = (rowIndex: number, path: Array<number> = []) => {
+    if (rowIndex == null || rowIndex < 0) return null
+    const dataCache = getDataCache(path)
+    const row = dataCache?.cachedRows?.value?.get(rowIndex)
+    if (!row) return null
+    return extractPkFromRow(row.row, (meta.value?.columns ?? []) as ColumnType[])
+  }
+
+  const { remoteFocuses, remoteRecords, remoteFields, followedFocus } = useGridFocusPresence({
+    view,
+    activeCell,
+    editEnabled,
+    columns,
+    getRowPk: getFocusRowPk,
+  })
+
+  // Reverse of getFocusRowPk — locate a loaded row by pk so follow-scroll can
+  // target it. Flat-view loaded chunks only: an unloaded or grouped row simply
+  // doesn't scroll (the remote cursor still renders when it comes into view).
+  const findFocusRowIndex = (rowPk: string): number | null => {
+    const rows = getDataCache([])?.cachedRows?.value
+    if (!rows) return null
+    const metaColumns = (meta.value?.columns ?? []) as ColumnType[]
+    for (const [index, row] of rows) {
+      if (extractPkFromRow(row.row, metaColumns) === rowPk) return index
+    }
+    return null
+  }
+
+  watch([remoteFocuses, remoteRecords, remoteFields], () => triggerRefreshCanvas())
+
+  // repaint with fresh colors when the theme mode or dark palette changes
+  watch(themeRepaintVersion, () => {
+    clearTextCache()
+    selectOptionBgColorCache.clear()
+    selectOptionTextColorCache.clear()
+    triggerRefreshCanvas()
+  })
+
+  const {
+    freezeDrag,
+    canAdjustFrozen,
+    freezeDividerX,
+    isFreezeDividerHovered,
+    isInFreezeDividerZone,
+    handleFreezeDividerMouseDown,
+  } = useFreezeDivider({
+    columns,
     width,
+    height,
+    headerRowHeight,
+    mousePosition,
+    savedFrozenCount,
+    effectiveFrozenCount,
+    frozenCountOverride,
+    view,
+    isMobileMode,
+    isViewOperationsAllowed,
+    getFillHandlerPosition,
+    triggerRefreshCanvas,
+    scrollToLeftEdge,
+  })
+
+  const { canvasRef, renderCanvas, colResizeHoveredColIds, findRemoteRecordMarkAt, findCellCommentMarkAt } = useCanvasRender({
+    width,
+    interfaceActiveHeaderFieldId,
     mousePosition,
     elementMap,
     height,
+    remoteFocuses,
+    remoteRecords,
+    remoteFields,
     columns,
     colSlice,
     groupByColumns,
@@ -814,6 +1516,7 @@ export function useCanvasTable({
     totalGroups,
     rowSlice,
     rowHeight,
+    headerRowHeight,
     activeCell,
     dragOver,
     hoverRow,
@@ -823,17 +1526,23 @@ export function useCanvasTable({
     isFillMode,
     imageLoader,
     spriteLoader,
+    markdownLoader,
     tableMetaLoader,
     baseRoleLoader,
     partialRowHeight,
     vSelectedAllRecords,
+    vSelectedAllRecordsSkipPks,
     isRowDraggingEnabled,
     selectedRows,
+    selectedHeaderColumnIds,
+    resizeMarker,
     isDragging,
     draggedRowIndex,
     targetRowIndex,
+    rowDropTarget,
     actionManager,
     renderCell,
+    updateFrameTimestamp,
     meta,
     editEnabled,
     totalWidth,
@@ -851,6 +1560,7 @@ export function useCanvasTable({
     totalColumnsWidth,
     getDataCache,
     fetchMissingGroupChunks,
+    fetchMissingGroupAggregations,
     getRows,
     draggedRowGroupPath,
     isAddingEmptyRowAllowed,
@@ -859,6 +1569,13 @@ export function useCanvasTable({
     upgradeModalInlineState,
     rowMetaColumnWidth,
     rowColouringBorderWidth,
+    isRecordSelected,
+    isViewOperationsAllowed,
+    groupSelectionAggregations,
+    freezeDrag,
+    canAdjustFrozen,
+    freezeDividerX,
+    isFreezeDividerHovered,
   })
 
   const { handleDragStart } = useRowReorder({
@@ -876,6 +1593,13 @@ export function useCanvasTable({
     updateRecordOrder,
     elementMap,
     getDataCache,
+    cachedGroups,
+    rowDropTarget,
+    canReorderWithinGroup,
+    isGroupMoveEnabled,
+    resolveDropTarget,
+    moveRowToGroup,
+    scrollVerticallyBy,
   })
 
   const { fetchChunk, updateVisibleRows } = useDataFetch({
@@ -888,9 +1612,15 @@ export function useCanvasTable({
     triggerRefreshCanvas,
     isAlreadyShownUpgradeModal,
     isExternalSource,
+    tableColumns: computed(() => (meta.value?.columns ?? []) as ColumnType[]),
   })
 
-  const { clearCell, copyValue, isPasteable } = useCopyPaste({
+  // Paste and fill may carry users removed from the workspace; other writes may not.
+  const pasteBulkUpdateRows: typeof bulkUpdateRows = (rows, props, metas, path) =>
+    bulkUpdateRows(rows, props, { ...metas, allowFormerMembers: true }, path)
+
+  const { clearCell, copyValue, copyTable, isPasteable, handleAttachmentCellDrop } = useCopyPaste({
+    hostEl: canvasRef,
     activeCell,
     selection,
     columns,
@@ -902,7 +1632,8 @@ export function useCanvasTable({
     syncCellData: async (ctx: { row: number; column?: number; updatedColumnTitle?: string }, path: Array<number> = []) => {
       const dataCache = getDataCache(path)
       const rowObj = dataCache.cachedRows.value.get(ctx.row)
-      const columnObj = ctx.column !== undefined ? fields.value[ctx.column - 1] : null
+      // `columns` drops some fields and moves the display value first, so it can't be read as `fields[column - 1]`
+      const columnObj = ctx.column !== undefined ? columns.value[ctx.column]?.columnObj ?? null : null
 
       if (!rowObj || !columnObj) {
         triggerRefreshCanvas()
@@ -912,7 +1643,7 @@ export function useCanvasTable({
       if (!ctx.updatedColumnTitle && isVirtualCol(columnObj)) {
         // Reload view data if it is self link column
         if (columnObj.fk_model_id === columnObj.colOptions?.fk_related_model_id) {
-          reloadViewDataHook?.trigger({ shouldShowLoading: false })
+          reloadViewDataHook?.trigger({ inPlace: true })
         }
         triggerRefreshCanvas()
         return
@@ -936,15 +1667,25 @@ export function useCanvasTable({
       }
 
       // update/save cell value
-      await updateOrSaveRow?.(rowObj, ctx.updatedColumnTitle || columnObj.title, undefined, undefined, undefined, path)
+      await updateOrSaveRow?.(
+        rowObj,
+        ctx.updatedColumnTitle || columnObj.title,
+        undefined,
+        { allowFormerMembers: true },
+        undefined,
+        path,
+      )
       triggerRefreshCanvas()
     },
-    bulkUpdateRows,
-    bulkUpsertRows,
+    bulkUpdateRows: pasteBulkUpdateRows,
+    bulkUpsertRows: (insertRows, updateRows, props, metas, newColumns, path) =>
+      bulkUpsertRows(insertRows, updateRows, props, { ...metas, allowFormerMembers: true }, newColumns, path),
     fetchChunk,
-    updateOrSaveRow,
+    updateOrSaveRow: (row, property, ltarState, args, beforeRow, path) =>
+      updateOrSaveRow(row, property, ltarState, { ...args, allowFormerMembers: true }, beforeRow, path),
     getRows,
     getDataCache,
+    actionManager,
   })
 
   const { handleFillEnd, handleFillMove, handleFillStart } = useFillHandler({
@@ -957,7 +1698,7 @@ export function useCanvasTable({
     getRows,
     meta: meta as Ref<TableType>,
     columns,
-    bulkUpdateRows,
+    bulkUpdateRows: pasteBulkUpdateRows,
     isPasteable,
     activeCell,
     elementMap,
@@ -976,37 +1717,185 @@ export function useCanvasTable({
     reloadVisibleDataHook?.trigger()
   }
 
-  const updateDefaultViewColumnOrder = (columnId: string, order: number) => {
-    if (!meta.value?.columns || !meta.value?.columnsById) return
+  // Saves only widths that changed (a click on a divider changes none); several go as one request and one undo step
+  const saveColumnWidths = (widths: Record<string, string>) => {
+    const changed: Record<string, string> = {}
+    for (const [columnId, width] of Object.entries(widths)) {
+      const viewCol = gridViewCols.value[columnId]
+      if (!viewCol || parseCellWidth(viewCol.width) === parseCellWidth(width)) continue
 
-    meta.value.columns = (meta.value.columns || []).map((c: ColumnType) => {
-      if (c.id !== columnId) return c
-
-      c.meta = { ...parseProp(c.meta || {}), defaultViewColOrder: order }
-      return c
-    })
-
-    if (meta.value?.columnsById?.[columnId]) {
-      meta.value.columnsById[columnId].meta = { ...parseProp(meta.value.columnsById[columnId].meta), defaultViewColOrder: order }
+      viewCol.width = width
+      changed[columnId] = width
     }
+    if (Object.keys(changed).length) updateGridViewColumnWidths(changed)
+    // redraw with the saved widths; the live resize override is already cleared
+    reloadVisibleDataHook?.trigger()
+  }
+
+  // When resizing a column that's part of a multi-field selection (size > 1),
+  // apply the resize to every selected column. Otherwise just the dragged one.
+  const getCoResizeColumnIds = (resizedColumnId: string): Set<string> => {
+    const selected = selectedHeaderColumnIds.value
+    if (selected.size > 1 && selected.has(resizedColumnId)) {
+      return new Set(selected)
+    }
+    return new Set([resizedColumnId])
   }
 
   const {
     handleMouseMove: resizeMouseMove,
     handleMouseDown: startResize,
     resizeableColumn,
+    findResizeHandleColumn,
     isResizing,
   } = useColumnResize(
     canvasRef,
     columns,
     colSlice,
     scrollLeft,
-    (columnId, width) =>
-      handleColumnWidth(columnId, width, (normalizedWidth) => (gridViewCols.value[columnId]!.width = normalizedWidth)),
-    (columnId, width) =>
-      handleColumnWidth(columnId, width, (normalizedWidth) => updateGridViewColumn(columnId, { width: normalizedWidth })),
+    isViewOperationsAllowed,
+    // onResize (per-frame): set lightweight override instead of mutating gridViewCols,
+    // which would trigger the heavy _columnsBase recomputation.
+    //
+    // Single-column resize previews the new width live. A multi-field resize
+    // (the dragged column is part of a header selection) instead shows only a
+    // vertical guideline marker and defers the width change to mouseup — live
+    // fan-out shifts the columns left of the pointer, dragging the resized edge
+    // away from the cursor (Excel / Google Sheets behaviour).
+    (columnId, width, leftX) => {
+      const metaCol = metaColumnById.value[columnId]
+      if (!metaCol) return
+
+      const normalizedWidth = normalizeWidth(metaCol, width)
+      const coResizeIds = getCoResizeColumnIds(columnId)
+
+      if (coResizeIds.size > 1) {
+        resizeMarker.value = { x: leftX + normalizedWidth, columnIds: coResizeIds }
+      } else {
+        resizeWidthOverride.value = { columnIds: coResizeIds, width: `${normalizedWidth}px` }
+      }
+      reloadVisibleDataHook?.trigger()
+    },
+    // onResizeEnd (mouseup): clear override/marker, flush final width to
+    // gridViewCols + persist. For a multi-field resize, apply the same width to
+    // every selected column. Each column is normalized against its own type
+    // (Attachment has a larger minWidth, etc.) before persisting. We read the
+    // co-resize set from the marker / live override (snapshot at drag time)
+    // rather than re-reading `selectedHeaderColumnIds` — the canvas-level mouseup
+    // that bubbles alongside the resize mouseup clears the selection before we
+    // get here.
+    (columnId, width) => {
+      const coResizeIds = resizeMarker.value?.columnIds ?? resizeWidthOverride.value?.columnIds ?? getCoResizeColumnIds(columnId)
+      resizeWidthOverride.value = null
+      resizeMarker.value = null
+      const widths: Record<string, string> = {}
+      for (const id of coResizeIds) {
+        handleColumnWidth(id, width, (normalizedWidth) => (widths[id] = normalizedWidth))
+      }
+      saveColumnWidths(widths)
+    },
   )
-  const { isDragging: isColumnReordering, startDrag } = useColumnReorder(
+  // Every row loaded so far, across expanded groups when grouped
+  const getLoadedRows = (): Row[] => {
+    if (!isGroupBy.value) return [...getDataCache([]).cachedRows.value.values()]
+
+    const rows: Row[] = []
+    const walk = (groups: Map<number, CanvasGroup>) => {
+      for (const group of groups.values()) {
+        if (!group.isExpanded) continue
+        if (group.groups?.size) walk(group.groups)
+        else rows.push(...getDataCache(group.path).cachedRows.value.values())
+      }
+    }
+    walk(cachedGroups.value)
+    return rows
+  }
+
+  // Width that fits the header and the loaded cells' text, or null when the type can't be measured
+  const measureFitWidth = (columnId: string, ctx: CanvasRenderingContext2D, rows: Row[]): number | null => {
+    const metaCol = metaColumnById.value[columnId]
+    const column = columns.value.find((c) => c.id === columnId)
+    const fitColumn = column?.columnObj ?? metaCol
+    if (!metaCol || !column || !fitColumn || !isAutoFitSupported(fitColumn)) return null
+
+    const fitContext = {
+      abstractType: getAbstractType(metaCol, sqlUis.value),
+      meta: meta.value as TableType,
+      metas: metas.value,
+      isMysql,
+      isXcdbBase: baseStore.isXcdbBase,
+      t,
+    }
+
+    // mirrors the header layout in useCanvasRender
+    ctx.font = '600 12px Inter'
+    let headerSpace = AUTO_FIT_HEADER_PADDING + (interfacePageDataApi ? 8 : 26)
+    if (metaCol.description?.length) headerSpace += 18
+    if (column.isInvalidColumn?.isInvalid && !column.isInvalidColumn?.ignoreTooltip) headerSpace += 18
+    if (column.isDateDependencyField && !isPublicView.value) headerSpace += 18
+    const isRequired = column.virtual ? isVirtualColRequired(metaCol, meta.value?.columns || []) : metaCol.rqd && !metaCol.cdf
+    if (isRequired) headerSpace += 4
+    const headerText = interfacePageDataApi?.fieldConfigs?.value?.[metaCol.id!]?.label || column.title || ''
+    let width = ctx.measureText(headerText).width + headerSpace
+
+    for (const row of rows) {
+      const value = row.row?.[metaCol.title!]
+      if (value === null || value === undefined || value === '') continue
+
+      width = Math.max(width, measureAutoFitCell(ctx, fitColumn, value, fitContext))
+      if (width >= AUTO_FIT_MAX_WIDTH) break
+    }
+
+    return Math.ceil(Math.min(width, AUTO_FIT_MAX_WIDTH))
+  }
+
+  // Fits each column to its header and loaded cells; returns false when none could be measured
+  const autoFitColumns = (columnIds: string[]): boolean => {
+    const ctx = canvasRef.value?.getContext('2d')
+    if (!ctx) return false
+
+    const rows = getLoadedRows()
+    const originalFont = ctx.font
+    const widths: Record<string, string> = {}
+    let fitted = false
+
+    for (const columnId of columnIds) {
+      const fitWidth = measureFitWidth(columnId, ctx, rows)
+      if (fitWidth === null) continue
+
+      fitted = true
+      handleColumnWidth(columnId, fitWidth, (normalizedWidth) => (widths[columnId] = normalizedWidth))
+    }
+
+    ctx.font = originalFont
+    saveColumnWidths(widths)
+    return fitted
+  }
+
+  // Double-click on a column divider
+  const autoFitColumnWidth = (columnId: string): boolean => autoFitColumns([columnId])
+
+  // Double-click on the row-number column's right edge
+  const autoFitAllColumnWidths = (): boolean =>
+    autoFitColumns(columns.value.filter((col) => col.id !== 'row_number').map((col) => col.id))
+
+  // x of the row-number column's right edge, where a double-click fits every column
+  const rowNumberEdgeX = computed(() => {
+    const rowNumberCol = columns.value.find((col) => col.id === 'row_number')
+    return rowNumberCol ? parseCellWidth(rowNumberCol.width) : null
+  })
+
+  const isRowNumberResizeHandle = (x: number) =>
+    rowNumberEdgeX.value !== null && Math.abs(x - rowNumberEdgeX.value) <= RESIZE_HANDLE_WIDTH / 2
+
+  const {
+    isDragging: isColumnReordering,
+    dragStart: columnDragStart,
+    startDrag,
+    findColumnAtPosition,
+    resolveDropTarget: resolveColumnDropTarget,
+    displayValueDropColumnId,
+  } = useColumnReorder(
     canvasRef,
     columns,
     colSlice,
@@ -1029,59 +1918,50 @@ export function useCanvasTable({
       const lastViewCol = gridViewCols.value[lastCol.id]
 
       if (nextToViewCol === null && lastViewCol === null) return
+      if (nextToColField?.id === toBeReorderedCol.id) return
 
-      const newOrder = nextToViewCol ? toViewCol.order + (nextToViewCol.order - toViewCol.order) / 2 : lastViewCol.order + 1
-      const oldOrder = toBeReorderedViewCol.order
+      // Insert right before the next visible field, among all of the view's fields (hidden
+      // ones included). The display value is pinned first whatever its order, so this
+      // also covers dropping right after it.
+      const orderUpdates = getColumnReorderUpdates(
+        Object.entries(gridViewCols.value).map(([id, col]) => ({ id, order: col.order })),
+        toBeReorderedCol.id,
+        nextToViewCol ? nextToColField!.id : null,
+      )
 
-      toBeReorderedViewCol.order = newOrder
+      const saves: Promise<void>[] = []
+      for (const [columnId, newOrder] of Object.entries(orderUpdates)) {
+        const viewCol = gridViewCols.value[columnId]
+        if (!viewCol) continue
 
-      if (isDefaultView.value && toBeReorderedViewCol.fk_column_id) {
-        meta.value.columns = (meta.value?.columns ?? [])?.map((c) => {
-          if (c.id !== toBeReorderedViewCol.fk_column_id) return c
-          c.meta = { ...parseProp(c.meta || {}), defaultViewColOrder: newOrder }
-          return c
-        })
+        viewCol.order = newOrder
 
-        if (meta.value?.columnsById?.[toBeReorderedViewCol.fk_column_id]) {
-          meta.value.columnsById[toBeReorderedViewCol.fk_column_id].meta = {
-            ...parseProp(meta.value.columnsById[toBeReorderedViewCol.fk_column_id].meta),
-            defaultViewColOrder: newOrder,
+        if (isDefaultView.value && viewCol.fk_column_id) {
+          meta.value.columns = (meta.value?.columns ?? [])?.map((c) => {
+            if (c.id !== viewCol.fk_column_id) return c
+            c.meta = { ...parseProp(c.meta || {}), defaultViewColOrder: newOrder }
+            return c
+          })
+
+          if (meta.value?.columnsById?.[viewCol.fk_column_id]) {
+            meta.value.columnsById[viewCol.fk_column_id].meta = {
+              ...parseProp(meta.value.columnsById[viewCol.fk_column_id].meta),
+              defaultViewColOrder: newOrder,
+            }
           }
         }
+
+        saves.push(updateGridViewColumn(columnId, { order: newOrder }))
       }
-
-      addUndo({
-        undo: {
-          fn: async () => {
-            toBeReorderedViewCol.order = oldOrder
-            if (isDefaultView.value) {
-              updateDefaultViewColumnOrder(toBeReorderedViewCol.fk_column_id, oldOrder)
-            }
-            await updateGridViewColumn(toBeReorderedCol.id, { order: oldOrder })
-            eventBus.emit(SmartsheetStoreEvents.FIELD_RELOAD)
-          },
-          args: [],
-        },
-        redo: {
-          fn: async () => {
-            toBeReorderedViewCol.order = newOrder
-            if (isDefaultView.value) {
-              updateDefaultViewColumnOrder(toBeReorderedViewCol.fk_column_id, newOrder)
-            }
-            await updateGridViewColumn(toBeReorderedCol.id, { order: newOrder })
-            eventBus.emit(SmartsheetStoreEvents.FIELD_RELOAD)
-          },
-          args: [],
-        },
-        scope: defineViewScope({ view: activeView.value }),
-      })
-
-      updateGridViewColumn(toBeReorderedCol.id, { order: newOrder }, true)
-      eventBus.emit(SmartsheetStoreEvents.FIELD_RELOAD)
+      // reload the fields only once every order is saved, or it can read stale orders back
+      Promise.all(saves).finally(() => eventBus.emit(SmartsheetStoreEvents.FIELD_RELOAD))
     },
+    isViewOperationsAllowed,
   )
 
   useKeyboardNavigation({
+    anchorActiveCell,
+    hostEl: canvasRef,
     activeCell,
     triggerReRender: triggerRefreshCanvas,
     columns,
@@ -1103,6 +1983,8 @@ export function useCanvasTable({
     addNewColumn,
     handleCellKeyDown,
     removeInlineAddRecord,
+    maxSelectionLimit,
+    commentCell,
   })
 
   const {
@@ -1119,9 +2001,10 @@ export function useCanvasTable({
     scrollToCell,
     elementMap,
     getDataCache,
+    maxSelectionLimit,
   })
 
-  async function clearSelectedRangeOfCells(path?: Array<number>) {
+  async function clearSelectedRangeOfCells(path?: Array<number>, { notify = true } = {}) {
     if (!isDataEditAllowed.value || isDataReadOnly.value) return
 
     const start = selection.value.start
@@ -1133,32 +2016,94 @@ export function useCanvasTable({
     const cols = columns.value.slice(startCol, endCol + 1)
     const rows = await getRows(start.row, end.row, path)
     const props = []
-    let isInfoShown = false
+
+    // Collect LTAR cells for bulk delete via single API call
+    const bulkLtarDeleteOps: BulkLtarOp[] = []
+
+    for (const row of rows) {
+      for (const col of cols) {
+        const colObj = col?.columnObj
+        if (!row || !colObj || !isVirtualCol(colObj) || !isMMOrMMLike(colObj)) continue
+        if (!col.isCellEditable || col.isSyncedColumn) continue
+        if (!row.row[colObj.title!]) continue
+
+        const rowPk = extractPkFromRow(row.row, meta.value?.columns as ColumnType[])
+        if (!rowPk) continue
+
+        const oldValue = row.row[colObj.title!]
+
+        bulkLtarDeleteOps.push({
+          columnId: colObj.id as string,
+          columnTitle: colObj.title!,
+          rowRef: row,
+          oldValue,
+          data: [
+            {
+              operation: 'deleteAll',
+              rowId: rowPk,
+              columnId: colObj.id as string,
+              fk_related_model_id: (colObj.colOptions as LinkToAnotherRecordType)?.fk_related_model_id as string,
+            },
+          ],
+        })
+        row.row[colObj.title!] = null
+      }
+    }
+    if (bulkLtarDeleteOps.length) {
+      try {
+        const bulkPayload = bulkLtarDeleteOps.map(({ columnId, data }) => ({ columnId, data }))
+
+        // Interface pages route through the page-scoped op — the raw
+        // internal op 403s for interface collaborators.
+        if (interfacePageDataApi?.nestedBulkCopyPaste) {
+          await interfacePageDataApi.nestedBulkCopyPaste(bulkPayload as any)
+        } else {
+          await $api.internal.postOperation(
+            meta.value?.fk_workspace_id as string,
+            meta.value?.base_id as string,
+            {
+              operation: 'nestedDataBulkCopyPasteOrDeleteAll',
+              tableId: meta.value?.id as string,
+            },
+            bulkPayload,
+          )
+        }
+      } catch (e: any) {
+        for (const op of bulkLtarDeleteOps) {
+          op.rowRef.row[op.columnTitle] = op.oldValue
+        }
+        if (!notify) throw new Error(t('msg.error.failedToDeleteLinkedRecords'))
+        message.error({
+          title: t('msg.error.failedToDeleteLinkedRecords'),
+          content: await extractSdkResponseErrorMsg(e),
+        })
+      }
+    }
 
     for (const row of rows) {
       for (const col of cols) {
         const colObj = col.columnObj
-        if (!row || !colObj || !colObj.title || !col.isCellEditable) continue
+        if (!row || !colObj || !colObj.title || !col.isCellEditable || col.isSyncedColumn) continue
 
-        if (isVirtualCol(colObj)) {
-          if ((isBt(colObj) || isOo(colObj) || isMm(colObj)) && !isInfoShown) {
-            message.info(t('msg.info.groupClearIsNotSupportedOnLinksColumn'))
-            isInfoShown = true
-          }
-          continue
-        }
+        if (isVirtualCol(colObj)) continue
 
         // skip readonly columns
-        if (isReadonlyVirtualColumn(colObj)) continue
-
-        if (colObj.readonly) continue
+        if (isReadonlyVirtualColumn(colObj) || isAutoGeneratedColumn(colObj) || colObj.readonly) continue
 
         row.row[colObj.title] = null
         props.push(colObj.title)
       }
     }
 
-    await bulkUpdateRows(rows, props, undefined, false, path)
+    if (props.length === 0) {
+      if (!bulkLtarDeleteOps.length) {
+        if (!notify) throw new Error(t('msg.info.noEditableCellsToClear'))
+        message.info(t('msg.info.noEditableCellsToClear'))
+      }
+      return
+    }
+
+    await bulkUpdateRows(rows, props, undefined, path)
   }
 
   const cachedCurrentRow = ref<Row>()
@@ -1203,8 +2148,14 @@ export function useCanvasTable({
     if (isGroupBy.value && !path && !path?.legth) return
 
     const yOffset =
-      calculateGroupRowTop(cachedGroups.value, path, rowIndex, rowHeight.value, isAddingEmptyRowAllowed.value) +
-      COLUMN_HEADER_HEIGHT_IN_PX
+      calculateGroupRowTop(
+        cachedGroups.value,
+        path,
+        rowIndex,
+        rowHeight.value,
+        headerRowHeight.value,
+        isAddingEmptyRowAllowed.value,
+      ) + headerRowHeight.value
 
     let xOffset = (groupByColumns.value?.length ?? 0) * 13
     const columnIndex = columns.value.findIndex((col) => col.id === clickedColumn.id)
@@ -1230,6 +2181,12 @@ export function useCanvasTable({
       }
     }
 
+    if (row.rowMeta) {
+      delete row.rowMeta.skipPendingAutosave
+      delete row.rowMeta.autosavedDuringEdit
+      delete row.rowMeta.writeBackOnClose
+    }
+
     editEnabled.value = {
       rowIndex,
       x: xOffset + ([UITypes.LongText, UITypes.Formula].includes(column.uidt) ? -1 : 0),
@@ -1242,6 +2199,11 @@ export function useCanvasTable({
       fixed: clickedColumn.fixed,
       path,
       isCellEditable: clickedColumn.isCellEditable,
+      isSyncedColumn: clickedColumn.isSyncedColumn,
+      // Type-to-edit clears row.row before this runs; oldRow still holds the stored value
+      originalValue: column.title
+        ? deepClone(row.oldRow && column.title in row.oldRow ? row.oldRow[column.title] : row.row?.[column.title])
+        : undefined,
     }
     hideTooltip()
     return true
@@ -1254,11 +2216,25 @@ export function useCanvasTable({
 
     if (!row || !column) return null
 
+    // Row is hidden by RLS policy — lock it to prevent edits before it's removed from view
+    if (row.rowMeta?.isRlsHidden) return null
+
     if (removeInlineAddRecord.value && row.rowMeta.rowIndex && row.rowMeta.rowIndex >= EXTERNAL_SOURCE_VISIBLE_ROWS) return
 
     const isEditRestricted = column.id && !isAllowed(PermissionEntity.FIELD, column.id, PermissionKey.RECORD_FIELD_EDIT)
 
-    if (!isDataEditAllowed.value || readOnly.value || isPublicView.value || !isAddingEmptyRowAllowed.value || isEditRestricted) {
+    // Interface builder: `inlineEditDisabled` (per-column "Edit this column
+    // inline" opt-out) behaves like a real read-only field — expandable cells
+    // below still open their viewer (read-only, since isCellEditable is off),
+    // all other cells stay inert.
+    if (
+      !isDataEditAllowed.value ||
+      readOnly.value ||
+      isPublicView.value ||
+      !isAddingEmptyRowAllowed.value ||
+      isEditRestricted ||
+      clickedColumn.inlineEditDisabled
+    ) {
       if (
         [
           UITypes.LongText,
@@ -1279,7 +2255,25 @@ export function useCanvasTable({
 
     const isSystemCol = isSystemColumn(column) && !isLinksOrLTAR(column)
 
-    if (!isDataEditAllowed.value || editEnabled.value || readOnly.value || isSystemCol) {
+    // Read-only surface with an explanation (read-only interface preview) —
+    // surface it on the attempt instead of silently swallowing the gesture.
+    // Edit-restricted columns keep their own, more specific field-lock signal.
+    if (readOnly.value && readonlyEditNotice.value && !isEditRestricted) {
+      message.toast(readonlyEditNotice.value)
+      return null
+    }
+
+    if (!isDataEditAllowed.value || editEnabled.value || readOnly.value || isSystemCol || clickedColumn.inlineEditDisabled) {
+      // Interface builder: the element's "Edit records inline" option is the blocker —
+      // surface it instead of dying silently (system columns stay inert regardless).
+      if (readOnly.value && !isSystemCol && isDataEditAllowed.value && !editEnabled.value) {
+        interfaceInlineEditHint.value?.()
+      }
+      return null
+    }
+
+    if (clickedColumn.isSyncedColumn) {
+      message.toast(t('msg.info.syncedFieldsAreNotEditable'))
       return null
     }
 
@@ -1313,8 +2307,56 @@ export function useCanvasTable({
     makeEditable(row, clickedColumn)
   }
 
+  function isRecordSelectedInSelectedAllRecords(rowIdx?: number) {
+    return vSelectedAllRecords.value && (!ncIsNumber(rowIdx) || !ncHasProperties(vSelectedAllRecordsSkipPks.value, rowIdx))
+  }
+
+  function isRecordSelected(row: Row) {
+    if (!row?.rowMeta) return false
+
+    if (vSelectedAllRecords.value) {
+      return isRecordSelectedInSelectedAllRecords(row.rowMeta.rowIndex)
+    }
+
+    return !!row.rowMeta.selected
+  }
+
+  let _renderRafId: number | null = null
+
   function triggerRefreshCanvas() {
+    // Coalesce multiple render requests into a single frame.
+    // Many code paths call triggerRefreshCanvas multiple times per frame
+    // (scroll handler, updateVisibleRows, data fetch completion, etc.).
+    // Without batching, each call synchronously re-renders the entire canvas.
+    if (_renderRafId) return
+    _renderRafId = requestAnimationFrame(() => {
+      _renderRafId = null
+      renderCanvas()
+    })
+  }
+
+  // Wrapper that renders immediately and cancels any pending deferred render.
+  // Used by the scroll handler to avoid the 2-frame lag that triggerRefreshCanvas causes.
+  const renderCanvasDirect = () => {
+    if (_renderRafId) {
+      cancelAnimationFrame(_renderRafId)
+      _renderRafId = null
+    }
     renderCanvas()
+  }
+
+  // Interface builder: redraw headers when a per-column label override changes
+  // (the label lives in the viz config, not the column meta, so the render loop
+  // has no other dependency on it).
+  if (interfacePageDataApi?.fieldConfigs) {
+    watch(
+      interfacePageDataApi.fieldConfigs,
+      () => {
+        clearTextCache()
+        triggerRefreshCanvas()
+      },
+      { deep: true },
+    )
   }
 
   watch(rowHeight, () => {
@@ -1326,13 +2368,27 @@ export function useCanvasTable({
     triggerRefreshCanvas()
   })
 
-  eventBus.on((event) => {
+  // White-label brand colour changed. The canvas isn't reactively bound to brandColor
+  // (it's read only inside _updateRowColors during a render), and useBrandingApply has
+  // cleared useTheme's colorCache — so force a repaint to re-resolve the new brand rgb
+  // for selection tints, the active-cell border and the fill handle.
+  watch(brandColor, () => {
+    triggerRefreshCanvas()
+  })
+
+  const smartsheetEventHandler = (event) => {
     if ([SmartsheetStoreEvents.TRIGGER_RE_RENDER, SmartsheetStoreEvents.ON_ROW_COLOUR_INFO_UPDATE].includes(event)) {
       forcedNextTick(() => {
-        clearRowColouringCache()
         triggerRefreshCanvas()
       })
     }
+  }
+
+  eventBus.on(smartsheetEventHandler)
+
+  onBeforeUnmount(() => {
+    actionManager.releaseEventListeners()
+    eventBus.off(smartsheetEventHandler)
   })
 
   // load metas and refresh canvas
@@ -1341,50 +2397,94 @@ export function useCanvasTable({
     async () => {
       if (!fetchMetaIds.value.length) return
 
-      await Promise.all(
-        fetchMetaIds.value.map(async ([colId, tableId]) => {
-          try {
-            await getMeta(tableId, false, false, undefined, true)
-          } catch {}
-          if (!metas.value[tableId]) {
-            await getPartialMeta(colId, tableId)
-          }
-        }),
-      )
+      // Prevent concurrent executions that could cause infinite loops
+      if (isLoadingMetas.value) return
+
+      isLoadingMetas.value = true
+
+      // Copy the current fetch list and clear it immediately to prevent re-triggering
+      const metaIdsToFetch = [...fetchMetaIds.value]
       fetchMetaIds.value = []
-      triggerRefreshCanvas()
+
+      try {
+        await Promise.all(
+          metaIdsToFetch.map(async ([colId, tableId, relatedBaseId]) => {
+            if (!tableId || !relatedBaseId) return
+            // Skip the full-meta call for a cross-base LTAR rendered inside a
+            // shared view or shared base — the viewer has no access to the
+            // external base there, so getMeta would 401 and kick off a token
+            // refresh loop. Fall straight through to partial meta.
+            const isCrossBase = relatedBaseId !== meta.value?.base_id
+            const skipGetMeta = isCrossBase && (isPublicView.value || isSharedBase.value)
+            if (!skipGetMeta) {
+              try {
+                await getMeta({ baseId: relatedBaseId, tableIdOrTitle: tableId, disableError: true })
+              } catch {}
+            }
+            const metaKey = `${relatedBaseId}:${tableId}`
+            if (!metas.value[metaKey]) {
+              await getPartialMeta(relatedBaseId, colId, tableId, {
+                workspaceId: (meta.value as any)?.fk_workspace_id,
+                baseId: meta.value?.base_id,
+              })
+            }
+          }),
+        )
+        triggerRefreshCanvas()
+      } finally {
+        isLoadingMetas.value = false
+      }
     },
   )
 
   return {
+    getSelectionScope,
+    computeSelectionAggregation,
+    formatAggregationValue,
     rowSlice,
     colSlice,
     activeCell,
     editEnabled,
     rowHeight,
+    headerRowHeight,
     totalWidth,
     columnWidths,
     columns,
     canvasRef,
     isDragging: isColumnReordering,
+    dragStart: columnDragStart,
     selection,
     hoverRow,
     resizeableColumn,
     partialRowHeight,
     readOnly,
+    dragOver,
+    attachmentCellDropOver,
 
     // columnresize related refs
     colResizeHoveredColIds,
     isResizing,
 
     // Functions
+    findRemoteRecordMarkAt,
+    findCellCommentMarkAt,
     fetchChunk,
     updateVisibleRows,
     findColumnIndex,
     triggerRefreshCanvas,
+    renderCanvasDirect,
     startDrag,
+    findColumnAtPosition,
+    resolveColumnDropTarget,
+    displayValueDropColumnId,
     findClickedColumn,
     findColumnPosition,
+    isRecordSelectedInSelectedAllRecords,
+    isRecordSelected,
+
+    // Focus presence (follow mode)
+    followedFocus,
+    findFocusRowIndex,
 
     // GroupBy Related
     syncGroupCount,
@@ -1399,6 +2499,11 @@ export function useCanvasTable({
     // Handler
     resizeMouseMove,
     startResize,
+    findResizeHandleColumn,
+    autoFitColumnWidth,
+    autoFitAllColumnWidths,
+    isRowNumberResizeHandle,
+    rowNumberEdgeX,
 
     // Mouse Selection
     onMouseUpSelectionHandler,
@@ -1438,11 +2543,16 @@ export function useCanvasTable({
     // Context Actions
     clearCell,
     copyValue,
+    copyTable,
     clearSelectedRangeOfCells,
+
+    // attachment cell drop handler
+    handleAttachmentCellDrop,
 
     // Action Manager
     actionManager,
     imageLoader,
+    markdownLoader,
     baseRoleLoader,
     handleCellClick,
     handleCellHover,
@@ -1450,8 +2560,16 @@ export function useCanvasTable({
 
     totalColumnsWidth,
 
+    // Frozen fields
+    savedFrozenCount,
+    effectiveFrozenCount,
+    isInFreezeDividerZone,
+    handleFreezeDividerMouseDown,
+    isFreezeDividerDragging: computed(() => !!freezeDrag.value),
+
     // permissions
     isFieldEditAllowed,
+    interfaceActiveHeaderFieldId,
     isDataEditAllowed,
     isContextMenuAllowed,
     removeInlineAddRecord,
@@ -1460,5 +2578,6 @@ export function useCanvasTable({
     rowMetaColumnWidth,
     isRowColouringEnabled,
     rowColouringBorderWidth,
+    isViewOperationsAllowed,
   }
 }

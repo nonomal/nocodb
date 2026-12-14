@@ -5,16 +5,19 @@ import {
   FormulaError,
   UITypes,
   getUITypesForFormulaDataType,
+  isColumnInError,
   isHiddenCol,
   substituteColumnIdWithAliasInFormula,
   validateFormulaAndExtractTreeWithType,
 } from 'nocodb-sdk'
-import type { ColumnType, FormulaType } from 'nocodb-sdk'
+import type { ColumnType, FormulaType, SelectOptionType, UnifiedMetaType } from 'nocodb-sdk'
 
 const props = defineProps<{
   value: any
+  // ⌘↵ saves; off where fields are saved in a batch
+  canSubmit?: boolean
 }>()
-const emit = defineEmits(['update:value'])
+const emit = defineEmits(['update:value', 'onSubmit'])
 
 const uiTypesNotSupportedInFormulas = [UITypes.QrCode, UITypes.Barcode, UITypes.Button]
 
@@ -26,7 +29,7 @@ vModel.value.meta = {
   ...(vModel.value.meta || {}),
 }
 
-const { setAdditionalValidations, setAvoidShowingToastMsgForValidations, sqlUi, column, validateInfos } =
+const { setAdditionalValidations, setAvoidShowingToastMsgForValidations, sqlUi, column, validateInfos, disableSubmitBtn } =
   useColumnCreateStoreOrThrow()
 
 const { t } = useI18n()
@@ -52,6 +55,10 @@ const supportedColumns = computed(
         return false
       }
 
+      if (isColumnInError(col)) {
+        return false
+      }
+
       if (isHiddenCol(col, meta.value)) {
         return false
       }
@@ -59,7 +66,7 @@ const supportedColumns = computed(
       return true
     }) || [],
 )
-const { getMeta } = useMetas()
+const { getMeta, getMetaByKey } = useMetas()
 
 const validators = {
   formula_raw: [
@@ -67,14 +74,14 @@ const validators = {
       required: true,
       validator: (_: any, formula: any) => {
         return (async () => {
-          if (!formula?.trim()) throw new Error('Required')
+          if (!formula?.trim()) throw new Error(t('general.required'))
           try {
             await validateFormulaAndExtractTreeWithType({
-              column: column.value,
+              column: column.value as UnifiedMetaType.IColumn,
               formula,
-              columns: supportedColumns.value,
+              columns: supportedColumns.value as UnifiedMetaType.IColumn[],
               clientOrSqlUi: sqlUi.value,
-              getMeta,
+              getMeta: validateFormulaGetMeta(getMeta),
               trackPosition: true,
             })
             editorError.value = { ...defaultEditorError }
@@ -104,6 +111,7 @@ if ((column.value?.colOptions as any)?.formula_raw) {
       (column.value?.colOptions as FormulaType)?.formula,
       meta?.value?.columns as ColumnType[],
       (column.value?.colOptions as any)?.formula_raw,
+      (linkColumn) => getLinkedMetaColumns(getMetaByKey, linkColumn),
     ) || ''
 }
 
@@ -131,10 +139,10 @@ const debouncedValidate = useDebounceFn(async () => {
   try {
     const parsed = await validateFormulaAndExtractTreeWithType({
       formula: vModel.value.formula || vModel.value.formula_raw,
-      columns: meta.value?.columns || [],
-      column: column.value ?? undefined,
+      columns: (meta.value?.columns || []) as UnifiedMetaType.IColumn[],
+      column: (column.value ?? undefined) as UnifiedMetaType.IColumn,
       clientOrSqlUi: source.value?.type as any,
-      getMeta: async (modelId) => await getMeta(modelId),
+      getMeta: validateFormulaGetMeta(getMeta),
       trackPosition: true,
     })
 
@@ -185,6 +193,15 @@ setAvoidShowingToastMsgForValidations({
   formula_raw: true,
 })
 
+// Disable submit button when formula has validation error or is empty
+watch(
+  () => validateInfos.formula_raw?.validateStatus,
+  (status) => {
+    disableSubmitBtn.value = status === 'error'
+  },
+  { immediate: true },
+)
+
 const activeKey = ref('formula')
 
 const supportedFormulaAlias = computed(() => {
@@ -204,6 +221,37 @@ const supportedFormulaAlias = computed(() => {
   } catch (e) {
     return []
   }
+})
+
+const onDisplayTypeChange = (value: UITypes | undefined) => {
+  savedDisplayType.value = value
+  // select options only apply to the Single select format
+  if (value !== UITypes.SingleSelect && vModel.value.meta.display_column_meta?.colOptions) {
+    delete vModel.value.meta.display_column_meta.colOptions
+  }
+}
+
+const displaySelectOptions = computed<SelectOptionType[]>(() =>
+  (vModel.value.meta.display_column_meta?.colOptions?.options ?? []).filter((op: SelectOptionType) => op.title),
+)
+
+const { isDark, getColor } = useTheme()
+
+const isDisplaySelectColorCoded = computed(
+  () => parseProp(vModel.value.meta.display_column_meta?.meta)?.isColorCodeEnabled !== false,
+)
+
+// The fallback is stored as an option id, so renaming or reordering options never moves
+// it. '' = show the result as is; antd renders a null value as the placeholder.
+const displaySelectFallback = computed({
+  get: () => {
+    const fallback = vModel.value.meta.display_column_meta?.meta?.fallbackOption
+    return displaySelectOptions.value.some((op) => op.id === fallback) ? fallback : ''
+  },
+  set: (val: string) => {
+    const displayColumnMeta = vModel.value.meta.display_column_meta
+    displayColumnMeta.meta = { ...(displayColumnMeta.meta ?? {}), fallbackOption: val || null }
+  },
 })
 
 watch(
@@ -236,6 +284,9 @@ watch(
             v-model:value="vModel.formula_raw"
             :error="validateInfos.formula_raw?.validateStatus === 'error'"
             :editor-error="editorError"
+            :result-info="parsedTree"
+            :can-submit="canSubmit"
+            @submit="emit('onSubmit')"
           />
         </div>
       </a-tab-pane>
@@ -253,11 +304,7 @@ watch(
               class="w-full nc-select-shadow"
               :placeholder="$t('labels.selectAFormatType')"
               allow-clear
-              @change="
-                (v) => {
-                  savedDisplayType = v
-                }
-              "
+              @change="onDisplayTypeChange"
             >
               <a-select-option v-for="option in supportedFormulaAlias" :key="option.value" :value="option.value">
                 <div class="flex w-full items-center gap-2 justify-between">
@@ -269,7 +316,7 @@ watch(
                     :is="iconMap.check"
                     v-if="option.value === vModel.meta?.display_type"
                     id="nc-selected-item-icon"
-                    class="text-primary w-4 h-4"
+                    class="text-nc-content-brand w-4 h-4"
                   />
                 </div>
               </a-select-option>
@@ -319,6 +366,63 @@ watch(
               v-else-if="vModel.meta.display_type === UITypes.Checkbox"
               :value="vModel.meta.display_column_meta"
             />
+            <template v-else-if="vModel.meta.display_type === UITypes.SingleSelect">
+              <SmartsheetColumnSelectOptions :value="vModel.meta.display_column_meta" is-display-format />
+              <a-form-item :label="$t('labels.formulaSelectFallback')">
+                <NcSelect
+                  v-model:value="displaySelectFallback"
+                  class="w-full nc-select-shadow nc-formula-select-fallback"
+                  data-testid="nc-formula-select-fallback"
+                >
+                  <a-select-option value="">
+                    <div class="flex w-full items-center gap-2 justify-between">
+                      <span>{{ $t('labels.formulaSelectFallbackResult') }}</span>
+                      <component
+                        :is="iconMap.check"
+                        v-if="!displaySelectFallback"
+                        id="nc-selected-item-icon"
+                        class="text-nc-content-brand w-4 h-4"
+                      />
+                    </div>
+                  </a-select-option>
+                  <a-select-option v-for="option in displaySelectOptions" :key="option.id" :value="option.id">
+                    <div class="flex w-full items-center gap-2 justify-between">
+                      <a-tag
+                        class="rounded-tag max-w-full"
+                        :color="
+                          getSelectTypeFieldOptionBgColor({
+                            color: option.color,
+                            isDark,
+                            getColor,
+                            isColorCodeEnabled: isDisplaySelectColorCoded,
+                          })
+                        "
+                      >
+                        <span
+                          class="text-small truncate"
+                          :style="{
+                            color: getSelectTypeFieldOptionTextColor({
+                              color: option.color,
+                              isDark,
+                              getColor,
+                              isColorCodeEnabled: isDisplaySelectColorCoded,
+                            }),
+                          }"
+                        >
+                          {{ option.title }}
+                        </span>
+                      </a-tag>
+                      <component
+                        :is="iconMap.check"
+                        v-if="option.id === displaySelectFallback"
+                        id="nc-selected-item-icon"
+                        class="text-nc-content-brand w-4 h-4"
+                      />
+                    </div>
+                  </a-select-option>
+                </NcSelect>
+              </a-form-item>
+            </template>
           </template>
         </div>
       </a-tab-pane>
@@ -349,6 +453,10 @@ watch(
 
 :deep(.ant-tabs-tab-btn) {
   @apply !mb-1;
+}
+
+.rounded-tag {
+  @apply py-[1px] px-2 rounded-[12px];
 }
 
 .mono-font {

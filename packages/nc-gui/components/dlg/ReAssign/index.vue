@@ -1,11 +1,13 @@
 <script lang="ts" setup>
-import { ProjectRoles, ViewLockType } from 'nocodb-sdk'
+import { ProjectRoles, ViewLockType, extractBaseRoleFromWorkspaceRole } from 'nocodb-sdk'
 import UserItem from './UserItem.vue'
 const props = defineProps<Props>()
 
 const emits = defineEmits<Emits>()
 
 const { loadUsers, users } = useManageUsers()
+
+const { $api } = useNuxtApp()
 
 interface Props {
   modelValue: boolean
@@ -55,7 +57,11 @@ const filterdBaseUsers = computed(() => {
 
   // exclude current owner from the list
   return users.filter((u) => {
-    const restrictAccessTo = u.roles !== ProjectRoles.NO_ACCESS && u.roles !== ProjectRoles.VIEWER
+    // Don't show user if it is deleted
+    if (u?.deleted) return false
+
+    const baseRole = u.roles ?? extractBaseRoleFromWorkspaceRole(u.workspace_roles)
+    const restrictAccessTo = baseRole !== ProjectRoles.NO_ACCESS && baseRole !== ProjectRoles.VIEWER
 
     if (isPersonalView.value) {
       return u.id !== currentOwner.value?.id && restrictAccessTo
@@ -65,29 +71,40 @@ const filterdBaseUsers = computed(() => {
   })
 })
 
-const { api, isLoading } = useApi()
+const { isLoading } = useApi()
 
 const assignView = async () => {
   try {
     if (!selectedUser.value) return
-    await api.dbView.update(props.view.id, {
-      owned_by: selectedUser.value.id,
-      ...(!isPersonalView.value ? { lock_type: ViewLockType.Personal } : {}),
-    })
+
+    await $api.internal.postOperation(
+      props.view?.fk_workspace_id,
+      props.view?.base_id,
+      {
+        operation: 'viewUpdate',
+        viewId: props.view?.id,
+      },
+      {
+        owned_by: selectedUser.value.id,
+        ...(!isPersonalView.value ? { lock_type: ViewLockType.Personal } : {}),
+      },
+    )
+
     vModel.value = false
-    message.success(isPersonalView.value ? 'View reassigned successfully' : 'View assigned as personal view successfully')
+    message.toast(isPersonalView.value ? 'View reassigned successfully' : 'View assigned as personal view successfully')
 
     viewsStore
       .loadViews({
         ignoreLoading: true,
-        tableId: props.view.fk_model_id,
+        tableId: props.view?.fk_model_id as string,
+        baseId: props.view?.base_id,
         force: true,
       })
       .catch(() => {
         // ignore
       })
   } catch (e) {
-    await message.error(await extractSdkResponseErrorMsg(e))
+    message.toast(await extractSdkResponseErrorMsg(e))
   }
 }
 
@@ -140,7 +157,7 @@ const inputEl = (el: HTMLInputElement) => {
           <input
             :ref="inputEl"
             v-model="searchQuery"
-            placeholder="Search User to assign..."
+            :placeholder="$t('placeholder.searchUserToAssign')"
             class="border-0 px-2 outline-none nc-search-input flex-1"
           />
         </div>
@@ -149,8 +166,8 @@ const inputEl = (el: HTMLInputElement) => {
           <UserItem
             v-for="user of filterdBaseUsers"
             :key="user.id"
-            class="cursor-pointer hover:(bg-gray-100) px-3 nc-list-user-item"
-            :class="{ 'bg-gray-100': selectedUser === user }"
+            class="cursor-pointer hover:(bg-nc-bg-gray-light) px-3 nc-list-user-item"
+            :class="{ 'bg-nc-bg-gray-light': selectedUser === user }"
             :user="user"
             @click="selectUser(user)"
           >

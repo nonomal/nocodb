@@ -1,5 +1,5 @@
 <script lang="ts" setup>
-import { PermissionEntity, PermissionKey, isVirtualCol } from 'nocodb-sdk'
+import { LINK_UTILIZATION_ROW_KEY, PermissionEntity, PermissionKey, isVirtualCol } from 'nocodb-sdk'
 
 const props = withDefaults(
   defineProps<{
@@ -12,16 +12,19 @@ const props = withDefaults(
     isLoading: boolean
     isLinked: boolean
     isSelected?: boolean
+    /** Grid interface: allow expanding this linked record (follows viz inline-edit toggle) */
+    allowExpand?: boolean
   }>(),
   {
     isLoading: false,
     isSelected: false,
+    allowExpand: true,
   },
 )
 
-defineEmits(['expand', 'linkOrUnlink'])
+const emits = defineEmits(['expand', 'linkOrUnlink', 'close'])
 
-const { showExtraFields, relatedTableMeta } = useLTARStoreOrThrow()!
+const { showExtraFields, relatedTableMeta, meta, isLinkedTableAccessible, relatedChipDisplay } = useLTARStoreOrThrow()!
 
 provide(IsExpandedFormOpenInj, ref(true))
 
@@ -33,6 +36,8 @@ provide(IsLinkRecordDropdownInj, ref(true))
 
 const isForm = inject(IsFormInj, ref(false))
 
+const column = inject(ColumnInj)!
+
 provide(IsFormInj, ref(false))
 
 provide(MetaInj, relatedTableMeta)
@@ -41,11 +46,41 @@ const row = useVModel(props, 'row')
 
 const { isLinked, isLoading, isSelected } = toRefs(props)
 
+// leaf of the display value (a single-record link pv is followed to its leaf column)
+const displayChip = computed(() => relatedChipDisplay(row.value))
+
 const isPublic = inject(IsPublicInj, ref(false))
 
 const readOnly = inject(ReadonlyInj, ref(false))
 
+// Interface pages hide the expand icon (`isLinkedTableAccessible` is false
+// there) — unless the column's "Click into record details" is configured, in
+// which case expand opens the LINKED record's interface record-detail sheet
+// instead of the classic expanded form.
+const linkRecordExpand = inject(LinkRecordExpandInj, ref(null))
+
+const interfaceExpandEnabled = computed(() => !!column?.value && !!linkRecordExpand.value?.isEnabled(column.value))
+
+const showExpandButton = computed(
+  () => (props.allowExpand && !isForm.value && !isPublic.value && isLinkedTableAccessible.value) || interfaceExpandEnabled.value,
+)
+
+function onExpandClick() {
+  if (interfaceExpandEnabled.value) {
+    // The record-detail sheet is an in-canvas layer; this list rides a
+    // body-portaled dropdown and would cover it. Close before expanding —
+    // same order the simple picker uses.
+    emits('close')
+    linkRecordExpand.value?.expand({ column: column.value, row: row.value, relatedTableMeta: relatedTableMeta.value })
+    return
+  }
+
+  emits('expand', row.value)
+}
+
 const { getPossibleAttachmentSrc } = useAttachment()
+
+const { isMounted } = useIsMounted()
 
 interface Attachment {
   url: string
@@ -66,16 +101,20 @@ const attachments: ComputedRef<Attachment[]> = computed(() => {
     return []
   }
 })
+
+const utilization = computed(() => props.row?.[LINK_UTILIZATION_ROW_KEY] ?? null)
 </script>
 
 <template>
-  <div class="nc-list-item-wrapper group px-[1px] hover:bg-gray-50 border-y-1 border-gray-200 border-t-transparent">
+  <div
+    class="nc-list-item-wrapper group px-[1px] hover:bg-nc-bg-gray-extralight border-y-1 border-nc-border-gray-medium border-t-transparent"
+  >
     <a-card
       tabindex="0"
-      class="nc-list-item !outline-none transition-all relative group-hover:bg-gray-50 cursor-auto"
+      class="nc-list-item !outline-none transition-all relative group-hover:!bg-nc-bg-gray-extralight cursor-auto !border-transparent"
       :class="{
-        '!bg-white': isLoading,
-        '!hover:bg-white': readOnly,
+        '!bg-nc-bg-default': isLoading,
+        '!hover:bg-nc-bg-default': readOnly,
         'nc-is-selected': isSelected,
       }"
       :body-style="{ padding: '6px 10px !important', borderRadius: 0 }"
@@ -83,7 +122,7 @@ const attachments: ComputedRef<Attachment[]> = computed(() => {
     >
       <div class="flex items-center gap-3">
         <template v-if="attachment">
-          <div v-if="attachments && attachments.length">
+          <div v-if="isMounted && attachments && attachments.length">
             <a-carousel autoplay class="!w-11 !h-11 !max-h-11 !max-w-11">
               <template #customPaging> </template>
               <template v-for="(attachmentObj, index) in attachments">
@@ -106,60 +145,69 @@ const attachments: ComputedRef<Attachment[]> = computed(() => {
         <div class="flex-1 flex flex-col gap-1 justify-center overflow-hidden">
           <div class="flex justify-start">
             <SmartsheetPlainCell
-              v-if="displayValueColumn"
-              class="font-semibold text-brand-500 nc-display-value truncate leading-[20px]"
-              :column="displayValueColumn"
-              :model-value="row[displayValueColumn.title]"
+              v-if="displayChip.column"
+              class="font-semibold text-nc-content-brand nc-display-value truncate leading-[20px]"
+              :column="displayChip.column"
+              :model-value="displayChip.value"
             />
           </div>
 
+          <!-- Only show sub-fields if linked table is accessible -->
           <div
-            v-if="fields.length > 0 && showExtraFields"
+            v-if="(isLinkedTableAccessible && fields.length > 0 && showExtraFields) || utilization"
             class="flex ml-[-0.25rem] sm:flex-row xs:(flex-col mt-2) gap-4 min-h-5"
           >
-            <div v-for="field in fields" :key="field.id" class="sm:(w-1/3 max-w-1/3 overflow-hidden)">
-              <div v-if="!isRowEmpty({ row }, field)" class="flex flex-col gap-[-1]">
-                <NcTooltip class="z-10 flex" placement="bottomLeft" :arrow-point-at-center="false">
-                  <template #title>
-                    <LazySmartsheetHeaderVirtualCell
-                      v-if="isVirtualCol(field)"
-                      class="text-gray-100 !text-sm nc-link-record-cell-tooltip"
-                      :column="field"
-                      :hide-menu="true"
-                      hide-icon-tooltip
-                    />
-                    <LazySmartsheetHeaderCell
-                      v-else
-                      class="text-gray-100 !text-sm nc-link-record-cell-tooltip"
-                      :column="field"
-                      :hide-menu="true"
-                      hide-icon-tooltip
-                    />
-                  </template>
-                  <div class="nc-link-record-cell flex w-full max-w-full">
-                    <LazySmartsheetVirtualCell
-                      v-if="isVirtualCol(field)"
-                      v-model="row[field.title]"
-                      :row="row"
-                      :column="field"
-                      class="!h-auto"
-                    />
-                    <LazySmartsheetCell
-                      v-else
-                      v-model="row[field.title]"
-                      :column="field"
-                      :edit-enabled="false"
-                      :read-only="true"
-                      class="!h-auto"
-                    />
-                  </div>
-                </NcTooltip>
+            <!-- An interface element's "Preview utilization", attached by the server. -->
+            <VirtualCellComponentsUtilizationPreview
+              v-if="isEeUI && utilization"
+              :value="utilization"
+              class="flex-none ml-1 sm:max-w-1/3"
+            />
+            <template v-if="isLinkedTableAccessible && showExtraFields">
+              <div v-for="field in fields" :key="field.id" class="sm:(w-1/3 max-w-1/3 overflow-hidden)">
+                <div v-if="!isRowEmpty({ row }, field)" class="flex flex-col gap-[-1]">
+                  <NcTooltip class="z-10 flex" placement="bottomLeft" :arrow-point-at-center="false">
+                    <template #title>
+                      <LazySmartsheetHeaderVirtualCell
+                        v-if="isVirtualCol(field)"
+                        class="text-gray-100 !text-sm nc-link-record-cell-tooltip"
+                        :column="field"
+                        :hide-menu="true"
+                        hide-icon-tooltip
+                      />
+                      <LazySmartsheetHeaderCell
+                        v-else
+                        class="text-gray-100 !text-sm nc-link-record-cell-tooltip"
+                        :column="field"
+                        :hide-menu="true"
+                        hide-icon-tooltip
+                      />
+                    </template>
+                    <div class="nc-link-record-cell flex w-full max-w-full">
+                      <LazySmartsheetVirtualCell
+                        v-if="isVirtualCol(field)"
+                        v-model="row[field.title]"
+                        :row="row"
+                        :column="field"
+                        class="!h-auto"
+                      />
+                      <LazySmartsheetCell
+                        v-else
+                        v-model="row[field.title]"
+                        :column="field"
+                        :edit-enabled="false"
+                        :read-only="true"
+                        class="!h-auto"
+                      />
+                    </div>
+                  </NcTooltip>
+                </div>
+                <div v-else class="flex flex-row w-full max-w-72 h-5 pl-1 items-center justify-start">-</div>
               </div>
-              <div v-else class="flex flex-row w-full max-w-72 h-5 pl-1 items-center justify-start">-</div>
-            </div>
+            </template>
           </div>
         </div>
-        <div v-if="!isForm && !isPublic" class="flex-none flex items-center w-7" @clcik.stop>
+        <div v-if="showExpandButton" class="flex-none flex items-center w-7" @click.stop>
           <NcTooltip class="flex" hide-on-click>
             <template #title>{{ $t('title.expand') }}</template>
 
@@ -167,13 +215,13 @@ const attachments: ComputedRef<Attachment[]> = computed(() => {
               v-e="['c:row-expand:open']"
               :tabindex="-1"
               class="z-10 flex items-center justify-center nc-expand-item !group-hover:visible !invisible !h-7 !w-7 transition-all !hover:children:(w-4.5 h-4.5)"
-              @click="$emit('expand', row)"
+              @click="onExpandClick"
             >
-              <GeneralIcon icon="maximize" class="flex-none w-4 h-4 scale-125" />
+              <GeneralIcon icon="maximize" class="flex-none w-4 h-4" />
             </button>
           </NcTooltip>
         </div>
-        <template v-if="(!isPublic && !readOnly) || isForm">
+        <template v-if="((!isPublic && !readOnly) || (isForm && !readOnly)) && !(meta?.synced && column?.readonly)">
           <PermissionsTooltip
             class="z-10 flex"
             :entity="PermissionEntity.FIELD"
@@ -186,14 +234,14 @@ const attachments: ComputedRef<Attachment[]> = computed(() => {
                 tabindex="-1"
                 class="nc-list-item-link-unlink-btn p-1.5 flex rounded-lg transition-all"
                 :class="{
-                  'bg-gray-200 text-gray-800 hover:(bg-red-100 text-red-500)': isLinked,
-                  'bg-green-[#D4F7E0] text-[#17803D] hover:bg-green-200': !isLinked,
+                  'bg-nc-bg-gray-medium text-nc-content-gray hover:(bg-nc-bg-red-dark text-nc-content-red-medium)': isLinked,
+                  'bg-[#D4F7E0] text-[#17803D] hover:bg-green-200': !isLinked,
                 }"
                 :disabled="!isAllowed"
                 @click="$emit('linkOrUnlink')"
               >
                 <div v-if="isLoading" class="flex">
-                  <MdiLoading class="flex-none w-4 h-4 !text-brand-500 animate-spin" />
+                  <MdiLoading class="flex-none w-4 h-4 !text-nc-content-brand animate-spin" />
                 </div>
                 <GeneralIcon v-else :icon="isLinked ? 'minus' : 'plus'" class="flex-none w-4 h-4 !font-extrabold" />
               </button>
@@ -214,9 +262,19 @@ const attachments: ComputedRef<Attachment[]> = computed(() => {
 }
 
 .nc-link-record-cell {
+  // The field-name tooltip covers the whole cell, so a cell's own tooltip would stack on it —
+  // links stay clickable, they carry no tooltip of their own
+  & > * {
+    @apply pointer-events-none;
+  }
+
+  :deep(a) {
+    @apply pointer-events-auto;
+  }
+
   :deep(.nc-cell),
   :deep(.nc-virtual-cell) {
-    @apply !text-small !text-gray-600 ml-1;
+    @apply !text-small !text-nc-content-gray-subtle2 ml-1;
 
     .nc-cell-field,
     .nc-cell-field-link,
@@ -226,13 +284,13 @@ const attachments: ComputedRef<Attachment[]> = computed(() => {
     }
 
     &:not(.nc-display-value-cell) {
-      @apply text-gray-600;
+      @apply text-nc-content-gray-subtle2;
       font-weight: 500;
 
       .nc-cell-field,
       input,
       textarea {
-        @apply text-gray-600;
+        @apply text-nc-content-gray-subtle2;
         font-weight: 500;
       }
     }
@@ -282,13 +340,18 @@ const attachments: ComputedRef<Attachment[]> = computed(() => {
   }
 }
 .nc-link-record-cell-tooltip {
-  @apply !bg-transparent !hover:bg-transparent;
+  @apply !bg-transparent !hover:bg-transparent !text-nc-content-inverted-primary;
+
+  :deep(.nc-cell-icon),
+  :deep(.name) {
+    @apply !text-nc-content-inverted-primary;
+  }
 
   :deep(.nc-cell-icon) {
-    @apply !ml-0;
+    @apply !ml-0 !w-3.5 !h-3.5;
   }
   :deep(.name) {
-    @apply !text-small;
+    @apply !text-xs !font-400;
   }
 }
 </style>
@@ -299,8 +362,8 @@ const attachments: ComputedRef<Attachment[]> = computed(() => {
 
   &:focus-visible,
   &.nc-is-selected {
-    @apply border-brand-500;
-    box-shadow: 0 0 0 1px #3366ff;
+    @apply border-nc-border-brand;
+    box-shadow: 0 0 0 1px var(--nc-border-brand);
   }
   &:hover {
     .nc-text-area-expand-btn {

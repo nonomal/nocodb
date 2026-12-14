@@ -1,9 +1,18 @@
-import { OrgUserRoles, ProjectRoles, SourceRestriction } from 'nocodb-sdk'
+import { OrgUserRoles, ProjectRoles, SourceRestriction, WorkspaceUserRoles } from 'nocodb-sdk'
 
 const roleScopes = {
   org: [OrgUserRoles.VIEWER, OrgUserRoles.CREATOR],
+  workspace: [
+    WorkspaceUserRoles.NO_ACCESS,
+    WorkspaceUserRoles.VIEWER,
+    WorkspaceUserRoles.COMMENTER,
+    WorkspaceUserRoles.EDITOR,
+    WorkspaceUserRoles.CREATOR,
+    WorkspaceUserRoles.OWNER,
+  ],
   base: [
     ProjectRoles.NO_ACCESS,
+    ProjectRoles.APP_USER,
     ProjectRoles.VIEWER,
     ProjectRoles.COMMENTER,
     ProjectRoles.EDITOR,
@@ -27,16 +36,8 @@ const rolePermissions = {
   [OrgUserRoles.SUPER_ADMIN]: '*',
   [OrgUserRoles.CREATOR]: {
     include: {
-      workspaceSettings: true,
       superAdminUserManagement: true,
-      baseCreate: true,
-      baseMove: true,
-      baseDelete: true,
-      baseDuplicate: true,
-      newUser: true,
       orgAdminPanel: true,
-      workspaceAuditList: true,
-      workspaceIntegrations: true,
     },
   },
   [OrgUserRoles.VIEWER]: {
@@ -45,12 +46,50 @@ const rolePermissions = {
     },
   },
 
+  // Workspace role permissions
+  [WorkspaceUserRoles.OWNER]: {
+    include: {
+      workspaceSettings: true,
+      workspaceAuditList: true,
+      workspaceIntegrations: true,
+      integrationManage: true,
+      workspaceManage: true,
+      baseDelete: true,
+    },
+  },
+  [WorkspaceUserRoles.CREATOR]: {
+    include: {
+      baseCreate: true,
+      baseMove: true,
+      baseDuplicate: true,
+      newUser: true,
+    },
+  },
+  [WorkspaceUserRoles.EDITOR]: {
+    include: {
+      // Mirrors the backend: Editor and above, like base invite links.
+      workspaceInviteLinkCreate: true,
+    },
+  },
+  [WorkspaceUserRoles.COMMENTER]: {
+    include: {},
+  },
+  [WorkspaceUserRoles.VIEWER]: {
+    include: {
+      workspaceCollaborators: true,
+    },
+  },
+  [WorkspaceUserRoles.NO_ACCESS]: {
+    include: {},
+  },
+
   // Base role permissions
   [ProjectRoles.OWNER]: {
     include: {
       baseDelete: true,
       manageSnapshot: true,
       migrateBase: true,
+      baseAuditList: true,
     },
   },
   [ProjectRoles.CREATOR]: {
@@ -64,6 +103,7 @@ const rolePermissions = {
       tableDelete: true,
       tableDescriptionEdit: true,
       tableDuplicate: true,
+      tablePermission: true,
       tableSort: true,
       layoutRename: true,
       layoutDelete: true,
@@ -78,35 +118,82 @@ const rolePermissions = {
       fieldDelete: true,
       fieldAdd: true,
       tableIconEdit: true,
-      viewCreateOrEdit: true,
-      viewShare: true,
       baseShare: true,
       baseMiscSettings: true,
       csvImport: true,
       baseRename: true,
       baseDuplicate: true,
       sourceCreate: true,
-      baseAuditList: true,
 
-      extensionList: true,
-
-      // Row colouring
-      rowColourUpdate: true,
+      // Base-scoped integrations
+      baseIntegrationCreate: true,
 
       projectOverviewTab: true,
+
+      // Extensions
+      extensionCreate: true,
+      extensionDelete: true,
+
+      // Documents — creators can create and delete documents
+      documentCreate: true,
+      documentDelete: true,
     },
   },
   [ProjectRoles.EDITOR]: {
     include: {
+      // Mirrors the backend: a link is a standing grant, so Editor and above,
+      // the same floor as inviting by email. Capped to the caller's own role
+      // server-side; see assertRolePower.
+      baseInviteLinkCreate: true,
       dataInsert: true,
       dataEdit: true,
-      sortSync: true,
-      filterSync: true,
-      filterChildrenRead: true,
-      viewFieldEdit: true,
+      viewFieldDataEdit:
+        true /** For editor just show hidden field in expanded form, fields menu and will not allow to configure it */,
+      filterChildrenList: true,
       csvTableImport: true,
       excelTableImport: true,
       hookTrigger: true,
+      buttonRun: true,
+
+      // Editors can directly edit view filters / sorts / group-by / field
+      // visibility & order / row coloring on collaborative views (backend
+      // grants this via the middleware gate now requiring
+      // lock_type=Personal). `isLocked` in the smartsheet store still
+      // blocks the write UI on locked + non-owned personal views,
+      // falling back to the read-only list there.
+      sortSync: true,
+      filterSync: true,
+      groupBySync: true,
+      viewFieldEdit: true,
+      rowColourUpdate: true,
+
+      // View operations (toolbar, aggregation footer, column reorder, column resize, etc.) will be restricted to below editor roles
+      viewOperations: true,
+      sortList: true,
+      filterList: true,
+
+      // View CRUD — editors can create/update/delete views.
+      // Locked views and others' personal views are restricted at a finer
+      // level via usePersonalViewPermissions + backend guards.
+      viewCreateOrEdit: true,
+
+      // Share — editors can create/update share links on collaborative
+      // views they have access to. Matches Airtable behaviour.
+      viewShare: true,
+
+      // Extensions
+      extensionUpdate: true,
+
+      // Undo / redo — editor is the min role since undo/redo only reverts
+      // mutations, and editors are the lowest role allowed to mutate.
+      // Inherited by CREATOR + OWNER via the role-scope cascade below.
+      undo: true,
+      redo: true,
+
+      // Documents — editors can update and reorder, but NOT create/delete
+      documentUpdate: true,
+      documentReorder: true,
+      documentRevisionRestore: true,
     },
   },
   [ProjectRoles.COMMENTER]: {
@@ -114,11 +201,22 @@ const rolePermissions = {
       commentDelete: true,
       commentResolve: true,
       commentEdit: true,
+
+      // Document Comments — commenters can create/update/delete/resolve + reactions
+      documentCommentCreate: true,
+      documentCommentUpdate: true,
+      documentCommentDelete: true,
+      documentCommentResolve: true,
+      documentCommentReactionToggle: true,
     },
   },
   [ProjectRoles.VIEWER]: {
     include: {
+      // Mirrors the backend: inviting by email is open from Viewer up.
+      userInvite: true,
       baseSettings: true,
+      // Base integrations inventory (mirrors the backend viewer+ floor).
+      baseIntegrationList: true,
       expandedForm: true,
       apiDocs: true,
 
@@ -126,12 +224,35 @@ const rolePermissions = {
       commentCount: true,
       recordAuditList: true,
       newUser: true,
+      manageMCP: true,
+      // Base-scoped API tokens. Same floor as `manageMCP` — both mint a
+      // credential for this base — but its own key so the two can't drift.
+      manageBaseApiTokens: true,
+
+      // Extensions
+      extensionList: true,
+
+      // Documents — read-only for viewers
+      documentList: true,
+      documentGet: true,
+      documentRevisionList: true,
+      documentRevisionGet: true,
+
+      // Document Comments — read-only for viewers
+      documentCommentList: true,
+      documentCommentCount: true,
+      documentCommentReactionList: true,
     },
   },
   [ProjectRoles.NO_ACCESS]: {
     include: {},
   },
-} as Record<OrgUserRoles | ProjectRoles, Perm | '*'>
+  // App User: no base product permissions — capability is entirely per-app via
+  // the app's APP_USE assignment role, not this ACL matrix.
+  [ProjectRoles.APP_USER]: {
+    include: {},
+  },
+} as Record<OrgUserRoles | WorkspaceUserRoles | ProjectRoles, Perm | '*'>
 
 // excluded/restricted permissions at source level based on source restriction
 // `true` means permission is restricted and `false`/missing means permission is allowed
@@ -213,5 +334,8 @@ Object.values(roleScopes).forEach((roles) => {
     roleIndex++
   }
 })
+
+// Collapse org roles — VIEWER gets same as CREATOR (EE pattern)
+rolePermissions[OrgUserRoles.VIEWER] = rolePermissions[OrgUserRoles.CREATOR]
 
 export { rolePermissions }

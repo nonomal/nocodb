@@ -1,11 +1,15 @@
 <script lang="ts" setup>
+const { appInfo } = useGlobal()
+
 const { activeIntegration, categories, activeCategory } = useIntegrationStore()
 
 const { copy } = useCopy()
 
+const { t } = useI18n()
+
 const copyIp = async () => {
   await copy('52.15.226.51')
-  message.success('Copied to clipboard')
+  message.success(t('msg.info.copiedToClipboard'))
 }
 
 const panelsRef = ref<HTMLElement | null>(null)
@@ -42,40 +46,43 @@ const onInputFocus = () => {
 
 <template>
   <div ref="panelsRef" class="panels">
-    <WorkspaceIntegrationsPanel title="Integration Details" icon="info">
-      <template #header-info>
+    <WorkspaceIntegrationsPanel :title="$t('labels.integrationDetails')" icon="info">
+      <template v-if="appInfo.isCloud && !appInfo.isOnPrem" #header-info>
         <div
-          class="text-gray-500 !text-xs font-weight-normal flex items-center gap-2 cursor-pointer flex items-center"
+          class="text-nc-content-gray-muted !text-xs font-weight-normal flex items-center gap-2 cursor-pointer flex items-center"
           @click="copyIp"
         >
           <GeneralIcon icon="info" class="text-primary" />
-          Whitelist our ip: 52.15.226.51 to allow database access
-          <GeneralIcon icon="duplicate" class="text-gray-800 w-5 h-5 p-1 border-1 rounded-md border-gray-200" />
+          {{ $t('msg.info.whitelistIpForDatabaseAccess') }}
+          <GeneralIcon
+            icon="duplicate"
+            class="text-nc-content-gray w-5 h-5 p-1 border-1 rounded-md border-nc-border-gray-medium"
+          />
         </div>
       </template>
       <div>
         <div class="flex flex-col w-1/2 pr-3">
-          <label class="!text-xs font-weight-normal pb-1">Title</label>
+          <label class="!text-xs font-weight-normal pb-1">{{ $t('general.title') }}</label>
           <a-input v-model:value="activeIntegration.payload.title" class="input-text" :maxlength="255" @focus="onInputFocus" />
         </div>
       </div>
     </WorkspaceIntegrationsPanel>
-    <WorkspaceIntegrationsPanel title="Connection Details" icon="link">
+    <WorkspaceIntegrationsPanel :title="$t('labels.pgConnectionDetails')" icon="link">
       <div class="input-group">
         <div class="input-item">
-          <label class="!text-xs font-weight-normal pb-1">Host</label>
+          <label class="!text-xs font-weight-normal pb-1">{{ $t('labels.host') }}</label>
           <a-input v-model:value="activeIntegration.payload.host" class="input-text" @focus="onInputFocus" />
         </div>
         <div class="input-item">
-          <label class="!text-xs font-weight-normal pb-1">Port</label>
+          <label class="!text-xs font-weight-normal pb-1">{{ $t('labels.pgPort') }}</label>
           <a-input v-model:value="activeIntegration.payload.port" class="input-text" @focus="onInputFocus" />
         </div>
         <div class="input-item">
-          <label class="!text-xs font-weight-normal pb-1">User</label>
+          <label class="!text-xs font-weight-normal pb-1">{{ $t('objects.user') }}</label>
           <a-input v-model:value="activeIntegration.payload.user" class="input-text" autocomplete="off" @focus="onInputFocus" />
         </div>
         <div class="input-item">
-          <label class="!text-xs font-weight-normal pb-1">Password</label>
+          <label class="!text-xs font-weight-normal pb-1">{{ $t('labels.password') }}</label>
           <a-input
             v-model:value="activeIntegration.payload.password"
             class="input-text"
@@ -85,48 +92,48 @@ const onInputFocus = () => {
           />
         </div>
         <div class="input-item">
-          <label class="!text-xs font-weight-normal pb-1">Schema</label>
+          <label class="!text-xs font-weight-normal pb-1">{{ $t('labels.schema') }}</label>
           <a-input v-model:value="activeIntegration.payload.schema" class="input-text" @focus="onInputFocus" />
         </div>
         <div class="input-item">
-          <label class="!text-xs font-weight-normal pb-1">Database</label>
+          <label class="!text-xs font-weight-normal pb-1">{{ $t('labels.database') }}</label>
           <a-input v-model:value="activeIntegration.payload.database" class="input-text" @focus="onInputFocus" />
         </div>
       </div>
     </WorkspaceIntegrationsPanel>
-    <WorkspaceIntegrationsPanel title="SSL & Advanced Parameters" icon="lock" :collapsible="true">
+    <WorkspaceIntegrationsPanel :title="$t('title.advancedParameters')" icon="lock" :collapsible="true">
       <div class="input-group">
         <div class="input-item">
-          <label class="!text-xs font-weight-normal pb-1">SSL Mode</label>
+          <label class="!text-xs font-weight-normal pb-1">{{ $t('labels.pgSslMode') }}</label>
           <a-select v-model:value="activeIntegration.payload.sslMode" class="input-text" @focus="onInputFocus">
-            <a-select-option value="disable">Disable</a-select-option>
-            <a-select-option value="require">Require</a-select-option>
-            <a-select-option value="verify-ca">Verify CA</a-select-option>
-            <a-select-option value="verify-full">Verify Full</a-select-option>
+            <a-select-option value="disable">{{ $t('general.disable') }}</a-select-option>
+            <a-select-option value="require">{{ $t('labels.sslModeRequire') }}</a-select-option>
+            <a-select-option value="verify-ca">{{ $t('labels.sslModeVerifyCa') }}</a-select-option>
+            <a-select-option value="verify-full">{{ $t('labels.sslModeVerifyFull') }}</a-select-option>
           </a-select>
         </div>
         <div class="input-item">
-          <label class="!text-xs font-weight-normal pb-1">SSL Root Certificate</label>
+          <label class="!text-xs font-weight-normal pb-1">{{ $t('labels.sslRootCertificate') }}</label>
           <a-input v-model:value="activeIntegration.payload.sslRootCert" class="input-text" @focus="onInputFocus" />
         </div>
         <div class="input-item">
-          <label class="!text-xs font-weight-normal pb-1">SSL Certificate</label>
+          <label class="!text-xs font-weight-normal pb-1">{{ $t('labels.sslCertificate') }}</label>
           <a-input v-model:value="activeIntegration.payload.sslCert" class="input-text" @focus="onInputFocus" />
         </div>
         <div class="input-item">
-          <label class="!text-xs font-weight-normal pb-1">SSL Key</label>
+          <label class="!text-xs font-weight-normal pb-1">{{ $t('labels.sslKey') }}</label>
           <a-input v-model:value="activeIntegration.payload.sslKey" class="input-text" @focus="onInputFocus" />
         </div>
       </div>
       <div class="w-full border-t-1 mt-2 mb-4"></div>
       <div class="input-group">
         <div class="input-item">
-          <label class="!text-xs font-weight-normal pb-1">Extra Connection Parameters</label>
+          <label class="!text-xs font-weight-normal pb-1">{{ $t('labels.extraConnectionParameters') }}</label>
           <a-input v-model:value="activeIntegration.payload.sslCert" class="input-text" @focus="onInputFocus" />
         </div>
       </div>
     </WorkspaceIntegrationsPanel>
-    <WorkspaceIntegrationsPanel title="Connection JSON" icon="code">DUMMY</WorkspaceIntegrationsPanel>
+    <WorkspaceIntegrationsPanel :title="$t('labels.connectionJson')" icon="code">DUMMY</WorkspaceIntegrationsPanel>
   </div>
 </template>
 
@@ -135,7 +142,7 @@ const onInputFocus = () => {
   @apply w-3/4 flex flex-col;
 
   .panel {
-    @apply border-1 border-gray-200 px-4 py-4 rounded-lg mb-4;
+    @apply border-1 border-nc-border-gray-medium px-4 py-4 rounded-lg mb-4;
 
     .panel-label {
       @apply text-md font-weight-bold;

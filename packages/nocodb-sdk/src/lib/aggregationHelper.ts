@@ -1,10 +1,12 @@
 import UITypes from './UITypes';
+import { getRollupResultUidt } from '~/lib/formula/rollupFormula';
 import { FormulaDataTypes } from '~/lib/formula/enums';
 import type { ColumnType } from '~/lib/Api';
 import { getDateTimeValue, getDateValue } from '~/lib/dateTimeHelper';
 import { formatBytes, parseProp } from '~/lib/helperFunctions';
 import { convertMS2Duration } from '~/lib/durationUtils';
 import { getCurrencyValue, roundTo } from '~/lib/numberUtils';
+import { ncIsNullOrUndefined } from '~/lib/is';
 import { SerializerOrParserFnProps } from './columnHelper/column.interface';
 import { ColumnHelper } from './columnHelper';
 
@@ -58,8 +60,38 @@ const AllAggregations = {
 
 type AggregationValue = (typeof AllAggregations)[keyof typeof AllAggregations];
 
-const getAvailableAggregations = (type: string, parsed_tree?): string[] => {
+// a date rollup offered the numeric list before its result type was resolved;
+// saved views can still hold these, and each has a date aggregation with the same SQL
+const LegacyDateRollupAggregations: Record<string, DateAggregations> = {
+  [NumericalAggregations.Min]: DateAggregations.EarliestDate,
+  [NumericalAggregations.Max]: DateAggregations.LatestDate,
+  [NumericalAggregations.Range]: DateAggregations.DateRange,
+};
+
+/** The date aggregation a saved numeric one on a date rollup runs as. */
+const getLegacyDateRollupAggregation = (
+  column: Pick<ColumnType, 'uidt' | 'colOptions'>,
+  aggregation: string
+): DateAggregations | undefined => {
+  const resultUidt = getRollupResultUidt(column);
+  return resultUidt === UITypes.Date || resultUidt === UITypes.DateTime
+    ? LegacyDateRollupAggregations[aggregation]
+    : undefined;
+};
+
+/**
+ * `rollupResultUidt` is a rollup's result type (`getRollupResultUidt`); a
+ * rollup takes that type's aggregations instead of the numeric ones.
+ */
+const getAvailableAggregations = (
+  type: string,
+  parsed_tree?,
+  rollupResultUidt?: string
+): string[] => {
   let returnAggregations = [];
+  if (type === UITypes.Rollup && rollupResultUidt) {
+    type = rollupResultUidt;
+  }
   if (type === UITypes.Formula && parsed_tree?.dataType) {
     switch (parsed_tree.dataType) {
       case FormulaDataTypes.BOOLEAN:
@@ -85,6 +117,7 @@ const getAvailableAggregations = (type: string, parsed_tree?): string[] => {
         returnAggregations = [...Object.values(CommonAggregations)];
         break;
     }
+    return returnAggregations;
   }
 
   switch (type) {
@@ -132,6 +165,35 @@ const getAvailableAggregations = (type: string, parsed_tree?): string[] => {
   return returnAggregations;
 };
 
+const FIELD_FORMATTED_AGGREGATION_UIDTS: string[] = [
+  UITypes.Number,
+  UITypes.Decimal,
+  UITypes.Currency,
+  UITypes.Percent,
+  UITypes.Duration,
+  UITypes.Rollup,
+  UITypes.Time,
+];
+
+/**
+ * Whether `formatAggregation` formats this result with the field's own
+ * precision and separators (a formula through its display type).
+ */
+const isFieldFormattedAggregation = (
+  column: Pick<ColumnType, 'uidt' | 'colOptions' | 'meta'>,
+  aggregation: string
+): boolean => {
+  const fn = getLegacyDateRollupAggregation(column, aggregation) ?? aggregation;
+  const uidt =
+    column.uidt === UITypes.Formula
+      ? parseProp(column.meta)?.display_type
+      : column.uidt;
+  return (
+    (Object.values(NumericalAggregations) as string[]).includes(fn) &&
+    FIELD_FORMATTED_AGGREGATION_UIDTS.includes(uidt)
+  );
+};
+
 const formatAggregation = (
   aggregation: any,
   value: any,
@@ -139,8 +201,13 @@ const formatAggregation = (
   /**
    * If columnHelperParams is provided then it will be used to format the aggregation value
    */
-  columnHelperParams?: SerializerOrParserFnProps['params']
+  columnHelperParams?: SerializerOrParserFnProps['params'],
+  /** Zone to show earliest/latest DateTime values in; defaults to the runtime's */
+  options?: { timezone?: string }
 ) => {
+  aggregation =
+    getLegacyDateRollupAggregation(column, aggregation) ?? aggregation;
+
   if (column.uidt === UITypes.Formula) {
     if ((column?.meta as any)?.display_type) {
       const childColumn = {
@@ -148,10 +215,16 @@ const formatAggregation = (
         ...(column?.meta as any)?.display_column_meta,
       };
 
-      return formatAggregation(aggregation, value, childColumn, {
-        ...columnHelperParams,
-        col: childColumn,
-      });
+      return formatAggregation(
+        aggregation,
+        value,
+        childColumn,
+        {
+          ...columnHelperParams,
+          col: childColumn,
+        },
+        options
+      );
     }
   }
 
@@ -160,12 +233,11 @@ const formatAggregation = (
       aggregation
     )
   ) {
-    if (column.uidt === UITypes.DateTime) {
-      return getDateTimeValue(value, column);
-    } else if (column.uidt === UITypes.Date) {
+    const dateUidt = getRollupResultUidt(column) ?? column.uidt;
+    if (dateUidt === UITypes.Date) {
       return getDateValue(value, column);
     }
-    return getDateTimeValue(value, column);
+    return getDateTimeValue(value, column, false, options?.timezone);
   }
 
   if (
@@ -205,19 +277,17 @@ const formatAggregation = (
     return formatBytes(value ?? 0);
   }
 
+  // Avg / Min / Max over no values is null — render blank, not 0.
   if (
-    columnHelperParams &&
-    columnHelperParams?.col &&
     Object.values(NumericalAggregations).includes(aggregation) &&
-    [
-      UITypes.Number,
-      UITypes.Decimal,
-      UITypes.Currency,
-      UITypes.Percent,
-      UITypes.Duration,
-      UITypes.Rollup,
-      UITypes.Time,
-    ].includes(column.uidt as UITypes)
+    ncIsNullOrUndefined(value)
+  ) {
+    return null;
+  }
+
+  if (
+    columnHelperParams?.col &&
+    isFieldFormattedAggregation(column, aggregation)
   ) {
     return ColumnHelper.parsePlainCellValue(value, {
       ...columnHelperParams,
@@ -243,8 +313,44 @@ const formatAggregation = (
   return value;
 };
 
+/**
+ * A column's aggregations by its result type: a formula's `parsed_tree`, a
+ * rollup's `result_uidt`. Pickers should use this rather than the bare uidt.
+ */
+const getColumnAggregations = (
+  column: Pick<ColumnType, 'uidt' | 'colOptions'>
+): string[] => {
+  const colOptions = column.colOptions;
+  return getAvailableAggregations(
+    column.uidt,
+    typeof colOptions === 'object' && colOptions && 'parsed_tree' in colOptions
+      ? colOptions.parsed_tree
+      : undefined,
+    getRollupResultUidt(column)
+  );
+};
+
+/**
+ * Earliest/Latest return a date, not a number, so charts can't plot them.
+ * A legacy date-rollup key (min/max) counts as the date aggregation it runs as.
+ */
+const isDateValuedAggregation = (
+  column: Pick<ColumnType, 'uidt' | 'colOptions'>,
+  aggregation: string
+): boolean => {
+  const agg =
+    getLegacyDateRollupAggregation(column, aggregation) ?? aggregation;
+  return (
+    agg === DateAggregations.EarliestDate || agg === DateAggregations.LatestDate
+  );
+};
+
 export {
   getAvailableAggregations,
+  getColumnAggregations,
+  isDateValuedAggregation,
+  isFieldFormattedAggregation,
+  getLegacyDateRollupAggregation,
   NumericalAggregations,
   CommonAggregations,
   BooleanAggregations,

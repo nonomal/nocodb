@@ -1,11 +1,13 @@
 <script setup lang="ts">
-import type { ButtonType, ColumnType, HookType, ScriptType } from 'nocodb-sdk'
+import type { ButtonType, ColumnType, FilterType, HookType, ScriptType, UnifiedMetaType } from 'nocodb-sdk'
 import {
   ButtonActionsType,
   FormulaError,
+  PlanFeatureTypes,
   UITypes,
   isHiddenCol,
   substituteColumnIdWithAliasInFormula,
+  substituteColumnIdWithAliasInPrompt,
   validateFormulaAndExtractTreeWithType,
 } from 'nocodb-sdk'
 import { searchIcons } from '~/utils/iconUtils'
@@ -27,14 +29,27 @@ const meta = inject(MetaInj, ref())
 
 const { t } = useI18n()
 
-const { getMeta } = useMetas()
+const { getMeta, getMetaByKey } = useMetas()
+
+const { getColor } = useTheme()
 
 const { isAiBetaFeaturesEnabled } = useNocoAi()
 
+const {
+  showEEFeatures,
+  isEEFeatureBlocked,
+  blockAiButtonField,
+  showUpgradeToUseAiButtonField,
+  blockScripts,
+  showUpgradeToUseScripts,
+  blockWorkflows,
+  showUpgradeToUseWorkflows,
+  showUpgradeForEEFeature,
+  getMinPlanTitleForFeature,
+} = useEeConfig()
+
 const { isEdit, setAdditionalValidations, validateInfos, sqlUi, column, isAiMode, updateFieldName } =
   useColumnCreateStoreOrThrow()
-
-const { isRowActionsEnabled } = useActionPane()
 
 const uiTypesNotSupportedInFormulas = [UITypes.QrCode, UITypes.Barcode, UITypes.Button]
 
@@ -44,17 +59,23 @@ const { loadHooksList } = webhooksStore
 
 const { hooks } = toRefs(webhooksStore)
 
-const automationStore = useAutomationStore()
+const scriptStore = useScriptStore()
 
-const { loadAutomations } = automationStore
+const { loadScripts } = scriptStore
 
 const bases = useBases()
 
 const { openedProject } = storeToRefs(bases)
 
-await Promise.all([loadHooksList(), loadAutomations({ baseId: openedProject.value!.id, force: true })])
+// The injected table meta covers hosts without a route-level active table /
+// opened base (e.g. the interface builder's field editor).
+const scriptsBaseId = openedProject.value?.id ?? meta.value?.base_id
 
-const { activeBaseAutomations } = toRefs(automationStore)
+if (isEeUI) {
+  await Promise.all([loadHooksList(meta.value), ...(scriptsBaseId ? [loadScripts({ baseId: scriptsBaseId, force: true })] : [])])
+}
+
+const { activeBaseScripts } = toRefs(scriptStore)
 
 const selectedWebhook = ref<HookType>()
 
@@ -89,22 +110,39 @@ const buttonTypes = computed(() => [
     value: ButtonActionsType.Webhook,
     icon: 'ncWebhook',
   },
-  ...(isAiButtonEnabled.value
+  ...(isAiButtonEnabled.value && showEEFeatures.value
     ? [
         {
           icon: 'ncAutoAwesome',
           label: t('labels.generateFieldDataUsingAi'),
           value: ButtonActionsType.Ai,
           tooltip: t('tooltip.generateFieldDataUsingAiButtonOption'),
+          upgradeFeature: PlanFeatureTypes.FEATURE_AI_BUTTON_FIELD,
+          blocked: blockAiButtonField.value,
+          showUpgrade: () => showUpgradeToUseAiButtonField({ triggerSource: 'button-field-ai' }),
         },
       ]
     : []),
-  ...(isEeUI && isRowActionsEnabled.value
+  ...(showEEFeatures.value
     ? [
         {
           icon: 'ncScript',
           label: t('labels.runScript'),
           value: ButtonActionsType.Script,
+          blocked: blockScripts.value,
+          showUpgrade: () => showUpgradeToUseScripts({ triggerSource: 'button-field-script' }),
+        },
+        {
+          icon: 'ncAutomation',
+          label: t('labels.interfaceActionRunAutomation'),
+          value: ButtonActionsType.Workflow,
+          // Unlicensed on-prem allows workflows but not the button trigger.
+          upgradeFeature: PlanFeatureTypes.FEATURE_WORKFLOWS,
+          blocked: blockWorkflows.value || isEEFeatureBlocked.value,
+          showUpgrade: () =>
+            blockWorkflows.value
+              ? showUpgradeToUseWorkflows({ triggerSource: 'button-field-automation' })
+              : showUpgradeForEEFeature(t('labels.interfaceActionRunAutomation'), undefined, 'button-field-automation'),
         },
       ]
     : []),
@@ -132,15 +170,15 @@ const validators = {
       validator: (_: any, formula: any) => {
         return (async () => {
           if (vModel.value.type === ButtonActionsType.Url) {
-            if (!formula?.trim()) throw new Error('Formula is required for URL Button')
+            if (!formula?.trim()) throw new Error(t('msg.error.formulaRequiredForUrlButton'))
 
             try {
               await validateFormulaAndExtractTreeWithType({
-                column: column.value,
+                column: column.value as UnifiedMetaType.IColumn,
                 formula,
-                columns: supportedColumns.value,
+                columns: supportedColumns.value as UnifiedMetaType.IColumn[],
                 clientOrSqlUi: sqlUi.value,
-                getMeta,
+                getMeta: validateFormulaGetMeta(getMeta),
                 trackPosition: true,
               })
               editorError.value = { ...defaultEditorError }
@@ -158,7 +196,7 @@ const validators = {
               throw new Error(e.message)
             }
           } else if (vModel.value.type === ButtonActionsType.Ai) {
-            if (!formula?.trim()) throw new Error('Prompt required for AI Button')
+            if (!formula?.trim()) throw new Error(t('msg.error.promptRequiredForAiButton'))
           }
         })()
       },
@@ -243,7 +281,7 @@ const validators = {
       validator: (_: any, value: any) => {
         return new Promise<void>((resolve, reject) => {
           if (vModel.value.type === ButtonActionsType.Ai && !value) {
-            reject(new Error('At least one output field is required for AI Button'))
+            reject(new Error(t('msg.error.outputFieldRequiredForAiButton')))
           }
           resolve()
         })
@@ -272,9 +310,10 @@ if (isEdit.value) {
   vModel.value.color = colOptions?.color
   vModel.value.fk_webhook_id = colOptions?.fk_webhook_id
   vModel.value.fk_script_id = colOptions?.fk_script_id
+  vModel.value.fk_workflow_id = colOptions?.fk_workflow_id
   vModel.value.icon = colOptions?.icon
   selectedWebhook.value = hooks.value.find((hook) => hook.id === vModel.value?.fk_webhook_id)
-  selectedScript.value = activeBaseAutomations.value.find((script) => script.id === vModel.value?.fk_script_id)
+  selectedScript.value = activeBaseScripts.value.find((script) => script.id === vModel.value?.fk_script_id)
 
   if (vModel.value.type === ButtonActionsType.Ai) {
     vModel.value.formula_raw = colOptions?.formula_raw || ''
@@ -311,49 +350,18 @@ if (vModel.value?.type === ButtonActionsType.Url || (column.value?.colOptions as
         (column.value?.colOptions as ButtonType)?.formula,
         meta?.value?.columns as ColumnType[],
         (column.value?.colOptions as any)?.formula_raw,
+        (linkColumn) => getLinkedMetaColumns(getMetaByKey, linkColumn),
       ) || ''
   } else {
     vModel.value.formula_raw = ''
   }
-}
-
-const colorClass = {
-  solid: {
-    brand: 'bg-brand-500 text-white',
-    red: 'bg-red-600 text-white',
-    green: 'bg-green-600 text-white',
-    maroon: 'bg-maroon-600 text-white',
-    blue: 'bg-blue-600 text-white',
-    orange: 'bg-orange-600 text-white',
-    pink: 'bg-pink-600 text-white',
-    purple: 'bg-purple-500 text-white',
-    yellow: 'bg-yellow-600 text-white',
-    gray: 'bg-gray-600 text-white',
-  },
-  light: {
-    brand: 'bg-brand-200 text-gray-800',
-    red: 'bg-red-200 text-gray-800',
-    green: 'bg-green-200 text-gray-800',
-    maroon: 'bg-maroon-200 text-gray-800',
-    blue: 'bg-blue-200 text-gray-800',
-    orange: 'bg-orange-200 text-gray-800',
-    pink: 'bg-pink-200 text-gray-800',
-    purple: 'bg-purple-200 text-gray-800',
-    yellow: 'bg-yellow-200 text-gray-800',
-    gray: 'bg-gray-200',
-  },
-  text: {
-    brand: 'text-brand-500',
-    red: 'text-red-600',
-    green: 'text-green-600',
-    maroon: 'text-maroon-600',
-    blue: 'text-blue-600',
-    orange: 'text-orange-600',
-    pink: 'text-pink-600',
-    purple: 'text-purple-500',
-    yellow: 'text-yellow-600',
-    gray: 'text-gray-600',
-  },
+} else if (vModel.value?.type === ButtonActionsType.Ai || (column.value?.colOptions as any)?.type === ButtonActionsType.Ai) {
+  vModel.value.formula_raw =
+    substituteColumnIdWithAliasInPrompt(
+      (column.value?.colOptions as ButtonType)?.formula ?? '',
+      meta?.value?.columns as ColumnType[],
+      (column.value?.colOptions as any)?.formula_raw,
+    ).substituted || ''
 }
 
 const isDropdownOpen = ref(false)
@@ -382,9 +390,39 @@ const selectIcon = (icon: string) => {
   isButtonIconDropdownOpen.value = false
 }
 
-const handleUpdateActionType = () => {
+// Picking a plan-gated action opens the upgrade modal and keeps the current action.
+const handleUpdateActionType = (type: ButtonActionsType) => {
+  const buttonType = buttonTypes.value.find((option) => option.value === type)
+  if (buttonType?.blocked) {
+    buttonType.showUpgrade?.()
+    return
+  }
+
+  vModel.value.type = type
   updateFieldName(true, undefined, true)
   vModel.value.formula_raw = ''
+}
+
+const filterRef = ref()
+
+const isFilterSectionOpen = ref(false)
+
+const filtersCount = ref(0)
+
+if (isEdit.value) {
+  const existingFilters = (vModel.value.colOptions as ButtonType)?.filters
+  // Prefer draft filters already on the form (e.g. restored from an unsaved
+  // edit) over colOptions so remounting the editor does not drop in-progress
+  // visibility conditions.
+  if (!Array.isArray(vModel.value.filters) || !vModel.value.filters.length) {
+    if (Array.isArray(existingFilters) && existingFilters.length) {
+      vModel.value.filters = existingFilters.map((f: FilterType) => ({ ...f }))
+    }
+  }
+  if (Array.isArray(vModel.value.filters) && vModel.value.filters.length) {
+    isFilterSectionOpen.value = true
+    filtersCount.value = vModel.value.filters.filter((f: FilterType) => !f.is_group && f.fk_column_id).length
+  }
 }
 </script>
 
@@ -399,7 +437,7 @@ const handleUpdateActionType = () => {
             :class="{
               'nc-ai-input': isAiMode,
             }"
-            placeholder="Button"
+            :placeholder="$t('datatype.Button')"
           />
         </a-form-item>
       </a-col>
@@ -410,31 +448,39 @@ const handleUpdateActionType = () => {
               :class="{
                 'nc-button-style-dropdown': isDropdownOpen,
                 '!border-nc-border-purple !shadow-selected-ai': isDropdownOpen && isAiMode,
-                '!border-brand-500 !shadow-selected': isDropdownOpen && !isAiMode,
+                '!border-nc-border-brand !shadow-selected': isDropdownOpen && !isAiMode,
               }"
-              class="flex items-center justify-between border-1 h-8 px-[11px] border-gray-300 !w-full transition-all cursor-pointer !rounded-lg"
+              class="flex items-center justify-between border-1 h-8 px-[11px] border-nc-border-gray-dark !w-full transition-all cursor-pointer !rounded-lg"
             >
               <div
+                :style="{
+                  background: getButtonColors(vModel.theme ?? 'solid', vModel.color ?? 'brand', false, false, getColor)
+                    .background,
+                  color: getButtonColors(vModel.theme ?? 'solid', vModel.color ?? 'brand', false, false, getColor).text,
+                }"
                 :class="`${vModel.color ?? 'brand'} ${vModel.theme ?? 'solid'}`"
-                class="flex items-center justify-center nc-cell-button rounded-md h-6 w-6 gap-2"
+                class="flex items-center justify-center nc-cell-button rounded h-5 w-5 gap-2"
               >
-                <component :is="iconMap.cellText" class="w-4 h-4" />
+                <component :is="iconMap.cellText" class="w-3.5 h-3.5" />
               </div>
-              <GeneralIcon icon="arrowDown" class="text-gray-500 !w-4 !h-4" />
+              <GeneralIcon icon="arrowDown" class="text-nc-content-gray-muted !w-4 !h-4" />
             </div>
             <template #overlay>
-              <div class="bg-white space-y-2 p-2 rounded-lg">
-                <div v-for="[type, colors] in Object.entries(colorClass)" :key="type" class="flex gap-2">
+              <div class="bg-nc-bg-default space-y-1.5 p-2 rounded-lg">
+                <div v-for="[type, colors] in Object.entries(buttonColorMap)" :key="type" class="flex gap-1.5">
                   <div v-for="[name, color] in Object.entries(colors)" :key="name">
                     <button
+                      :style="{
+                        background: getColor(color.base.background),
+                        color: getColor(color.base.text),
+                      }"
                       :class="{
-                        [color]: true,
                         '!border-transparent': type !== 'text',
                       }"
-                      class="border-1 border-gray-200 flex items-center justify-center rounded h-6 w-6"
+                      class="border-1 border-nc-border-gray-medium flex items-center justify-center rounded h-5 w-5"
                       @click="updateButtonTheme(type, name)"
                     >
-                      <component :is="iconMap.cellText" class="w-3.5 h-3.5" />
+                      <component :is="iconMap.cellText" class="w-3 h-3" />
                     </button>
                   </div>
                 </div>
@@ -450,21 +496,21 @@ const handleUpdateActionType = () => {
               :class="{
                 'nc-button-style-dropdown ': isButtonIconDropdownOpen,
                 '!border-nc-border-purple !shadow-selected-ai': isButtonIconDropdownOpen && isAiMode,
-                '!border-brand-500 !shadow-selected': isButtonIconDropdownOpen && !isAiMode,
+                '!border-nc-border-brand !shadow-selected': isButtonIconDropdownOpen && !isAiMode,
               }"
-              class="flex items-center justify-center border-1 h-8 px-[11px] border-gray-300 !w-full transition-all cursor-pointer !rounded-lg"
+              class="flex items-center justify-center border-1 h-8 px-[11px] border-nc-border-gray-dark !w-full transition-all cursor-pointer !rounded-lg"
             >
               <div class="flex w-full items-center leading-5 justify-between gap-1">
-                <GeneralIcon v-if="vModel.icon" :icon="vModel.icon as any" class="w-4 h-4 text-gray-700" />
-                <div v-else class="text-sm flex items-center leading-5 text-gray-500">
+                <GeneralIcon v-if="vModel.icon" :icon="vModel.icon as any" class="w-4 h-4 text-nc-content-gray" />
+                <div v-else class="text-sm flex items-center leading-5 text-nc-content-gray-muted">
                   {{ $t('labels.selectIcon') }}
                 </div>
-                <GeneralIcon icon="arrowDown" class="text-gray-500 !w-4 !h-4" />
+                <GeneralIcon icon="arrowDown" class="text-nc-content-gray-muted !w-4 !h-4" />
               </div>
             </div>
             <template #overlay>
-              <div class="bg-white w-80 space-y-3 h-70 overflow-y-auto rounded-lg">
-                <div class="!sticky top-0 flex gap-2 bg-white px-2 py-2">
+              <div class="bg-nc-bg-default w-80 space-y-3 h-70 overflow-y-auto rounded-lg">
+                <div class="!sticky top-0 flex gap-2 bg-nc-bg-default px-2 py-2">
                   <a-input
                     ref="inputRef"
                     v-model:value="iconSearchQuery"
@@ -489,7 +535,7 @@ const handleUpdateActionType = () => {
                     v-for="({ icon, name }, i) in icons"
                     :key="i"
                     :icon="icon"
-                    class="w-6 hover:bg-gray-100 cursor-pointer rounded p-1 text-gray-700 h-6"
+                    class="w-6 hover:bg-nc-bg-gray-light cursor-pointer rounded p-1 text-nc-content-gray-subtle h-6"
                     @click="selectIcon(name)"
                   />
                 </div>
@@ -503,7 +549,7 @@ const handleUpdateActionType = () => {
       <a-col :span="24">
         <a-form-item :label="$t('labels.onClick')" v-bind="validateInfos.type">
           <a-select
-            v-model:value="vModel.type"
+            :value="vModel.type"
             class="w-52 nc-button-type-select nc-select-shadow"
             :class="{
               'nc-ai-input': isAiMode,
@@ -511,20 +557,27 @@ const handleUpdateActionType = () => {
             dropdown-class-name="nc-dropdown-button-cell-type"
             @change="handleUpdateActionType"
           >
-            <template #suffixIcon> <GeneralIcon icon="arrowDown" class="text-gray-500" /> </template>
+            <template #suffixIcon> <GeneralIcon icon="arrowDown" class="text-nc-content-gray-muted" /> </template>
 
             <a-select-option v-for="(type, i) of buttonTypes" :key="i" :value="type.value">
               <NcTooltip :disabled="!type.tooltip" placement="right" class="w-full" :title="type.tooltip">
-                <div class="flex gap-2 w-full capitalize text-gray-800 truncate items-center">
+                <div class="flex gap-2 w-full capitalize text-nc-content-gray truncate items-center">
                   <GeneralIcon :icon="type.icon" />
                   <div class="flex-1">
                     {{ type.label }}
                   </div>
+                  <PaymentUpgradeBadge
+                    v-if="type.blocked"
+                    :feature="type.upgradeFeature"
+                    :feature-enabled-callback="() => !type.blocked"
+                    class="nc-select-hide-item"
+                    remove-click
+                  />
                   <component
                     :is="iconMap.check"
                     v-if="vModel.type === type.value"
                     id="nc-selected-item-icon"
-                    class="text-primary w-4 h-4"
+                    class="text-nc-content-brand w-4 h-4"
                   />
                 </div>
               </NcTooltip>
@@ -536,10 +589,8 @@ const handleUpdateActionType = () => {
     <div v-if="vModel?.type === buttonActionsType.Url">
       <SmartsheetColumnFormulaInputHelper
         v-model:value="vModel.formula_raw"
-        suggestion-height="medium"
         editor-height="50px"
         :disabled-formulas="['URL()', 'URLENCODE()']"
-        disable-suggestion-headers
         :editor-error="editorError"
         :label="$t('labels.urlFormula')"
         :error="validateInfos.formula_raw?.validateStatus === 'error'"
@@ -551,16 +602,62 @@ const handleUpdateActionType = () => {
       v-model:selected-webhook="selectedWebhook"
     />
     <SmartsheetColumnButtonOptionsScript
-      v-if="vModel?.type === buttonActionsType.Script && isRowActionsEnabled"
+      v-if="vModel?.type === buttonActionsType.Script && showEEFeatures"
       v-model:model-value="vModel"
       v-model:selected-script="selectedScript"
     />
+    <SmartsheetColumnButtonOptionsWorkflow
+      v-if="vModel?.type === buttonActionsType.Workflow && showEEFeatures"
+      v-model:model-value="vModel"
+    />
+
+    <PaymentUpgradeBadgeProvider v-if="showEEFeatures" :feature="PlanFeatureTypes.FEATURE_BUTTON_VISIBILITY">
+      <template #default="{ click }">
+        <div class="nc-button-filter-section mt-2">
+          <div
+            class="flex items-center gap-2 cursor-pointer py-1 text-nc-content-gray-subtle hover:text-nc-content-gray"
+            @click="click(PlanFeatureTypes.FEATURE_BUTTON_VISIBILITY, () => (isFilterSectionOpen = !isFilterSectionOpen))"
+          >
+            <GeneralIcon
+              icon="arrowDown"
+              class="transform transition-transform duration-150 !w-4 !h-4"
+              :class="{ '-rotate-90': !isFilterSectionOpen }"
+            />
+            <!-- Matches the "Add description" toggle below (small NcButton: 14px, medium). -->
+            <span class="text-sm font-medium select-none">{{ $t('labels.visibilityCondition') }}</span>
+            <PaymentUpgradeBadge
+              :feature="PlanFeatureTypes.FEATURE_BUTTON_VISIBILITY"
+              :title="$t('upgrade.upgradeToUseButtonVisibility')"
+              :content="
+                $t('upgrade.upgradeToUseButtonVisibilitySubtitle', {
+                  plan: getMinPlanTitleForFeature(PlanFeatureTypes.FEATURE_BUTTON_VISIBILITY),
+                })
+              "
+            />
+          </div>
+          <div v-if="isFilterSectionOpen" class="mt-2 overflow-x-auto nc-scrollbar-thin">
+            <SmartsheetToolbarColumnFilter
+              ref="filterRef"
+              v-model="vModel.filters"
+              :auto-save="false"
+              :is-button="true"
+              :button-col-id="vModel.id"
+              :show-loading="false"
+              :show-dynamic-condition="false"
+              :hide-checkbox="true"
+              class="!min-w-full !pl-0"
+              @update:filters-length="filtersCount = $event"
+            />
+          </div>
+        </div>
+      </template>
+    </PaymentUpgradeBadgeProvider>
   </div>
 </template>
 
 <style scoped lang="scss">
 :deep(.ant-form-item-label > label) {
-  @apply !text-small !leading-[18px] mb-2 !text-gray-800 flex;
+  @apply !text-small !leading-[18px] mb-2 !text-nc-content-gray flex;
 }
 
 .mono-font {
@@ -572,136 +669,8 @@ const handleUpdateActionType = () => {
 }
 
 .nc-cell-button {
-  &.solid {
-    @apply text-white;
-
-    &.brand {
-      @apply bg-brand-500;
-    }
-
-    &.red {
-      @apply bg-red-600;
-    }
-
-    &.green {
-      @apply bg-green-600;
-    }
-
-    &.maroon {
-      @apply bg-maroon-600;
-    }
-
-    &.blue {
-      @apply bg-blue-600;
-    }
-
-    &.orange {
-      @apply bg-orange-600;
-    }
-
-    &.pink {
-      @apply bg-pink-600;
-    }
-
-    &.purple {
-      @apply bg-purple-500;
-    }
-
-    &.yellow {
-      @apply bg-yellow-600;
-    }
-
-    &.gray {
-      @apply bg-gray-600;
-    }
-  }
-
-  &.light {
-    @apply text-gray-700;
-
-    &.brand {
-      @apply bg-brand-200;
-    }
-
-    &.red {
-      @apply bg-red-200;
-    }
-
-    &.green {
-      @apply bg-green-200;
-    }
-
-    &.maroon {
-      @apply bg-maroon-200;
-    }
-
-    &.blue {
-      @apply bg-blue-200;
-    }
-
-    &.orange {
-      @apply bg-orange-200;
-    }
-
-    &.pink {
-      @apply bg-pink-200;
-    }
-
-    &.purple {
-      @apply bg-purple-200;
-    }
-
-    &.yellow {
-      @apply bg-yellow-200;
-    }
-
-    &.gray {
-      @apply bg-gray-200;
-    }
-  }
-
   &.text {
-    @apply border-1 border-gray-200 rounded;
-
-    &.brand {
-      @apply text-brand-500;
-    }
-
-    &.red {
-      @apply text-red-600;
-    }
-
-    &.green {
-      @apply text-green-600;
-    }
-
-    &.maroon {
-      @apply text-maroon-600;
-    }
-
-    &.blue {
-      @apply text-blue-600;
-    }
-
-    &.orange {
-      @apply text-orange-600;
-    }
-
-    &.pink {
-      @apply text-pink-600;
-    }
-
-    &.purple {
-      @apply text-purple-500;
-    }
-
-    &.yellow {
-      @apply text-yellow-600;
-    }
-
-    &.gray {
-      @apply text-gray-600;
-    }
+    @apply border-1 border-nc-border-gray-medium rounded;
   }
 }
 </style>

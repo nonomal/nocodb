@@ -1,13 +1,18 @@
-import { IntegrationWrapper } from '../integration';
 
-export abstract class AuthIntegration<T = any> extends IntegrationWrapper<T> {
-  public client: any = null;
-
-  abstract authenticate(): Promise<AuthResponse<any>>;
-  abstract testConnection(): Promise<TestConnectionResponse>;
-  exchangeToken?(oauthPayload: any): Promise<Record<string, any>>;
-  destroy?(): Promise<void>;
+export interface TokenData {
+  oauth_token: string;
+  refresh_token?: string;
+  expires_at?: string;
 }
+
+/**
+ * A stored auth config as `maskConfig()` receives it: the package's own
+ * config shape, plus token material the core OAuth machinery persists after
+ * an exchange/refresh, plus the transient (pre-exchange) `oauth` payload —
+ * which implementations must DROP, not mask.
+ */
+export type MaskableAuthConfig<TConfig> = TConfig &
+  Partial<TokenData> & { oauth?: Record<string, unknown> };
 
 export interface TestConnectionResponse {
   success: boolean;
@@ -20,6 +25,16 @@ export enum AuthType {
   Basic = 'basic',
   Bearer = 'bearer',
   Custom = 'custom',
+  AppInstall = 'app_install',
 }
 
-export type AuthResponse<T = any> = T;
+export interface OAuthConfig {
+  type: AuthType.OAuth;
+  oauth_token: string;
+  refresh_token: string;
+  expires_at?: string;
+  client_id: string;
+  client_secret: string;
+}
+
+export type AuthResponse<TClient = any> = TClient;

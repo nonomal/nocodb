@@ -7,7 +7,6 @@ export const useTablesStore = defineStore('tablesStore', () => {
   const { includeM2M, ncNavigateTo } = useGlobal()
   const { api } = useApi()
   const { $e, $api } = useNuxtApp()
-  const { addUndo, defineProjectScope } = useUndoRedo()
   const { refreshCommandPalette } = useCommandPalette()
 
   const router = useRouter()
@@ -136,7 +135,7 @@ export const useTablesStore = defineStore('tablesStore', () => {
 
     const { getMeta } = useMetas()
 
-    await getMeta(table.id as string)
+    await getMeta({ baseId: table.base_id!, tableIdOrTitle: table.id as string })
 
     // const typeOrId = (route.value.params.typeOrId as string) || 'nc'
 
@@ -161,40 +160,30 @@ export const useTablesStore = defineStore('tablesStore', () => {
     })
   }
 
-  const updateTable = async (table: TableType, undo?: boolean) => {
+  const updateTable = async (table: TableType) => {
     if (!table) return
 
     try {
-      await $api.dbTable.update(table.id as string, {
-        base_id: table.base_id,
-        table_name: table.table_name,
-        title: table.title,
-      })
+      await $api.internal.postOperation(
+        table.fk_workspace_id!,
+        table.base_id!,
+        {
+          operation: 'tableUpdate',
+          tableId: table.id as string,
+        },
+        {
+          table_name: table.table_name,
+          title: table.title,
+        },
+      )
 
       await loadProjectTables(table.base_id!, true)
 
-      if (!undo) {
-        addUndo({
-          redo: {
-            fn: (t: string) => {
-              table.title = t
-              updateTable(table, true)
-            },
-            args: [table.title],
-          },
-          undo: {
-            fn: (t: string) => {
-              table.title = t
-              updateTable(table, true)
-            },
-            args: [table.title],
-          },
-          scope: defineProjectScope({ model: table }),
-        })
-      }
-
       // update metas
-      const newMeta = await $api.dbTable.read(table.id as string)
+      const newMeta = await $api.internal.getOperation(table.fk_workspace_id!, table.base_id!, {
+        operation: 'tableGet',
+        tableId: table.id as string,
+      })
       baseTables.value.set(
         table.base_id!,
         baseTables.value.get(table.base_id!)!.map((t) => (t.id === table.id ? { ...t, ...newMeta } : t)),
@@ -212,7 +201,10 @@ export const useTablesStore = defineStore('tablesStore', () => {
 
   const loadTableMeta = async (tableId: string) => {
     try {
-      const meta = await $api.dbTable.read(tableId as string)
+      const meta = await $api.internal.getOperation(workspaceStore.activeWorkspaceId!, basesStore.activeProjectId!, {
+        operation: 'tableGet',
+        tableId,
+      })
       baseTables.value.set(
         meta.base_id!,
         baseTables.value.get(meta.base_id!)!.map((t) => (t.id === tableId ? { ...t, ...meta } : t)),
@@ -248,15 +240,16 @@ export const useTablesStore = defineStore('tablesStore', () => {
           },
     })
 
-    if (completeUrl) return `${window.location.origin}/${url.href}`
+    if (completeUrl) return new URL(url.href, window.location.origin).href
 
     return url.href
   }
 
-  const reloadTableMeta = async (tableId: string) => {
+  const reloadTableMeta = async (tableId: string, baseId?: string) => {
     const { getMeta } = useMetas()
+    const _baseId = baseId ?? activeTable.value?.base_id ?? basesStore.activeProjectId
 
-    await getMeta(tableId, true)
+    await getMeta({ baseId: _baseId!, tableIdOrTitle: tableId, force: true })
   }
 
   function openTableCreateDialog({
@@ -264,11 +257,13 @@ export const useTablesStore = defineStore('tablesStore', () => {
     sourceId,
     onCloseCallback,
     showSourceSelector = true,
+    title,
   }: {
     baseId?: string
     sourceId?: string
     onCloseCallback?: () => void
     showSourceSelector?: boolean
+    title?: string
   }) {
     if (!sourceId || !baseId) return
 
@@ -279,6 +274,7 @@ export const useTablesStore = defineStore('tablesStore', () => {
       sourceId,
       'baseId': baseId,
       'showSourceSelector': showSourceSelector,
+      title,
       'onCreate': closeDialog,
       'onUpdate:modelValue': () => closeDialog(),
     })

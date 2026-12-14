@@ -1,31 +1,22 @@
 import { Injectable } from '@nestjs/common';
 import { AppEvents } from 'nocodb-sdk';
 import { v4 as uuidv4 } from 'uuid';
-import { ConfigService } from '@nestjs/config';
-import type { AppConfig, NcContext, NcRequest } from '~/interface/config';
+import type { NcContext, NcRequest } from '~/interface/config';
 import { AppHooksService } from '~/services/app-hooks/app-hooks.service';
 import { validatePayload } from '~/helpers';
 import { NcError } from '~/helpers/catchError';
+import { assertCustomUrlAllowed } from '~/helpers/customUrlGate';
 import { Base, CustomUrl } from '~/models';
-
-// todo: load from config
-const config = {
-  dashboardPath: '/nc',
-};
 
 @Injectable()
 export class SharedBasesService {
-  constructor(
-    private readonly appHooksService: AppHooksService,
-    private configService: ConfigService<AppConfig>,
-  ) {}
+  constructor(private readonly appHooksService: AppHooksService) {}
 
   async createSharedBaseLink(
     context: NcContext,
     param: {
       baseId: string;
       roles: string;
-      password: string;
       siteUrl: string;
 
       req: NcRequest;
@@ -48,16 +39,33 @@ export class SharedBasesService {
       NcError.baseNotFound(param.baseId);
     }
 
+    if (base.is_lane_instance) {
+      NcError.badRequest(
+        'Shared links cannot be created on environment instances. Share the production base instead.',
+      );
+    }
+
     const data: any = {
       uuid: uuidv4(),
-      password: param?.password,
+      // Shared bases have no password feature (not in SharedBaseReq, not in the
+      // UI, never verified). Force null so a body-smuggled `password` can
+      // neither be stored nor later disclosed.
+      password: null,
       roles,
     };
 
     await Base.update(context, base.id, data);
 
+    // A regenerated uuid would leave an existing custom URL on the old link.
+    if (base.fk_custom_url_id) {
+      await CustomUrl.update(base.fk_custom_url_id, {
+        original_path: `/base/${data.uuid}`,
+      });
+    }
+
     data.url = this.getUrl({
       base,
+      uuid: data.uuid,
       siteUrl: param.siteUrl,
     });
 
@@ -82,7 +90,6 @@ export class SharedBasesService {
     param: {
       baseId: string;
       roles: string;
-      password: string;
       siteUrl: string;
       req: NcRequest;
       custom_url_path?: string;
@@ -101,7 +108,13 @@ export class SharedBasesService {
       NcError.baseNotFound(param.baseId);
     }
 
-    if (roles === 'editor' && process.env.NC_CLOUD === 'true') {
+    if (base.is_lane_instance) {
+      NcError.badRequest(
+        'Shared links cannot be updated on environment instances. Share the production base instead.',
+      );
+    }
+
+    if (roles === 'editor') {
       NcError.badRequest('Only viewer role is supported');
     }
 
@@ -111,10 +124,18 @@ export class SharedBasesService {
         })
       : undefined;
 
+    await assertCustomUrlAllowed(
+      context,
+      param.custom_url_path,
+      customUrl?.custom_path,
+    );
+
+    // First share of the base: mint the uuid now so the URL and custom URL use it.
+    const uuid = base.uuid || uuidv4();
+    const original_path = `/base/${uuid}`;
+
     // Update an existing custom URL if it exists
     if (customUrl?.id) {
-      const original_path = `/base/${base.uuid}`;
-
       if (param.custom_url_path) {
         // Prepare updated fields conditionally
         const updates: Partial<CustomUrl> = {
@@ -136,9 +157,6 @@ export class SharedBasesService {
       }
     } else if (param.custom_url_path) {
       // Insert a new custom URL if it doesn't exist
-
-      const original_path = `/base/${base.uuid}`;
-
       customUrl = await CustomUrl.insert({
         fk_workspace_id: base.fk_workspace_id,
         base_id: base.id,
@@ -148,8 +166,9 @@ export class SharedBasesService {
     }
 
     const data: any = {
-      uuid: base.uuid || uuidv4(),
-      password: param.password,
+      uuid,
+      // Shared bases have no password feature — force it null (see create).
+      password: null,
       roles,
       fk_custom_url_id: customUrl?.id ?? null,
     };
@@ -158,6 +177,7 @@ export class SharedBasesService {
 
     data.url = this.getUrl({
       base,
+      uuid,
       siteUrl: param.siteUrl,
     });
 
@@ -174,19 +194,24 @@ export class SharedBasesService {
     return data;
   }
 
-  private getUrl({ base, siteUrl: _siteUrl }: { base: Base; siteUrl: string }) {
+  private getUrl({
+    base,
+    uuid,
+    siteUrl: _siteUrl,
+  }: {
+    base: Base;
+    uuid: string;
+    siteUrl: string;
+  }) {
     let siteUrl = _siteUrl;
 
     const baseDomain = process.env.NC_BASE_HOST_NAME;
-    const dashboardPath = this.configService.get('dashboardPath', {
-      infer: true,
-    });
 
     if (baseDomain) {
-      siteUrl = `https://${base['fk_workspace_id']}.${baseDomain}${dashboardPath}`;
+      siteUrl = `https://${base['fk_workspace_id']}.${baseDomain}`;
     }
 
-    return `${siteUrl}${config.dashboardPath}#/base/${base.uuid}`;
+    return `${siteUrl}/base/${uuid}`;
   }
 
   async disableSharedBaseLink(
@@ -239,8 +264,7 @@ export class SharedBasesService {
       roles: base.roles,
       fk_custom_url_id: base.fk_custom_url_id,
     };
-    if (data.uuid)
-      data.url = `${param.siteUrl}${config.dashboardPath}#/base/${data.shared_base_id}`;
+    if (data.uuid) data.url = `${param.siteUrl}/base/${data.uuid}`;
 
     return data;
   }

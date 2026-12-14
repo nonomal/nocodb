@@ -4,7 +4,13 @@ import { type AttachmentUrlUploadJobData, JobTypes } from '~/interface/Jobs';
 import { EMIT_EVENT } from '~/constants';
 import Noco from '~/Noco';
 import { dataWrapper } from '~/helpers/dbHelpers';
-import { type Column } from '~/models';
+import { type Column, FileReference } from '~/models';
+import NcPluginMgrv2 from '~/helpers/NcPluginMgrv2';
+import {
+  constructFilePath,
+  getFileNameFromUrl,
+} from '~/helpers/attachmentHelpers';
+import { extractProps } from '~/helpers/extractProps';
 
 export class AttachmentUrlUploadPreparator {
   async prepareAttachmentUrlUpload(
@@ -19,12 +25,16 @@ export class AttachmentUrlUploadPreparator {
       req?: NcRequest;
     },
   ) {
-    const postInsertOps: ((rowId: any) => Promise<string>)[] = [];
-    const preInsertOps: (() => Promise<string>)[] = [];
-    const postInsertAuditOps: ((rowId: any) => Promise<void>)[] = [];
+    // Deliberately takes no `trx`: the job these ops enqueue is picked up by a
+    // worker on its own connection, so it can only see the row once the writing
+    // transaction has committed. Callers must run these AFTER commit — enqueuing
+    // from inside the transaction races the commit and, when the worker wins,
+    // its write-back matches zero rows and the cell stays `status: 'uploading'`
+    // forever.
+    const postCommitOps: ((rowId: any) => Promise<void>)[] = [];
     // return early if not v3
     if (baseModel.context.api_version !== NcApiVersion.V3) {
-      return { postInsertOps, preInsertOps, postInsertAuditOps };
+      return { postCommitOps };
     }
     for (const col of attachmentCols) {
       let attachmentData: { id?: string; url: string }[];
@@ -44,9 +54,58 @@ export class AttachmentUrlUploadPreparator {
       } catch {
         continue;
       }
+      // filter out malformed temp attachments (temp_ id without url)
+      attachmentData = attachmentData.filter(
+        (attr) => !attr.id?.startsWith('temp_') || attr.url,
+      );
+
       // only process when temp id exists
       if (attachmentData.some((attr) => attr.id?.startsWith('temp_'))) {
-        postInsertOps.push(async (recordId) => {
+        const storageAdapter = await NcPluginMgrv2.storageAdapter();
+        attachmentData = await Promise.all(
+          attachmentData.map(async (attr) => {
+            if (attr.id?.startsWith('temp_')) {
+              const filePaths = constructFilePath(baseModel.context, {
+                columnId: col.id,
+                modelId: baseModel.model.id,
+                scope: undefined,
+                ...getFileNameFromUrl({
+                  url: attr.url,
+                  scope: undefined,
+                }),
+              });
+              const uploadedPath = storageAdapter.getUploadedPath(
+                filePaths.storageDest,
+              );
+              // Step 1: Create FileReference without workspace info and mark as deleted
+              // we skip this one for now until the file is actually downloaded and size known
+              // Step 2: Create FileReference with workspace info and deleted: false
+              const id = await FileReference.insert(baseModel.context, {
+                // currently a placeholder
+                // it will be replaced after upload success
+                file_url: uploadedPath.url ?? uploadedPath.path,
+                file_size: null,
+                fk_user_id: req?.user?.id ?? 'anonymous',
+                source_id: baseModel.model.source_id,
+                fk_model_id: baseModel.model.id,
+                fk_column_id: col.id,
+                is_external: !(await baseModel.getSource()).isMeta(),
+                deleted: true,
+              });
+
+              // Use the second (workspace-aware) FileReference ID as attachment value
+              return {
+                id,
+                url: attr.url,
+                status: 'uploading',
+                ...filePaths,
+              };
+            } else {
+              return attr;
+            }
+          }),
+        );
+        postCommitOps.push(async (recordId) => {
           Noco.eventEmitter.emit(EMIT_EVENT.HANDLE_ATTACHMENT_URL_UPLOAD, {
             jobName: JobTypes.AttachmentUrlUpload,
             context: baseModel.context,
@@ -60,15 +119,19 @@ export class AttachmentUrlUploadPreparator {
               user: req.user,
             },
           } as AttachmentUrlUploadJobData);
-          return '';
         });
         const columnKeyName = dataWrapper(data).getColumnKeyName(col);
         // remove temp_ ids so it doesn't get recorded in audit
         data[columnKeyName] = JSON.stringify(
-          attachmentData.filter((dt) => !dt.id?.startsWith('temp_')),
+          attachmentData.map((attr) => {
+            if (!('status' in attr)) {
+              return attr;
+            }
+            return extractProps(attr, ['id', 'url', 'status', 'type', 'error']);
+          }),
         );
       }
     }
-    return { postInsertOps, preInsertOps, postInsertAuditOps };
+    return { postCommitOps };
   }
 }

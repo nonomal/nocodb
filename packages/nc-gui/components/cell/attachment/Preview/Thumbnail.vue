@@ -14,6 +14,7 @@ interface Props {
   attachment: Record<string, any>
   iconWidth?: number
   iconHeight?: number
+  referrerPolicy?: ReferrerPolicy
 }
 
 const props = withDefaults(defineProps<Props>(), {
@@ -42,15 +43,19 @@ const FileIcon = (icon: string) => {
   }
 }
 
+const isFailed = computed(() => isAttachmentDownloadFailed(props.attachment))
+
+// A failed item's url was never stored or signed, so don't load it.
 const srcs = computed(() => {
-  return getPossibleAttachmentSrc(props.attachment, props.thumbnail)
+  return isFailed.value ? [] : getPossibleAttachmentSrc(props.attachment, props.thumbnail)
 })
 
 const index = ref(0)
 
 const onError = async () => {
   index.value++
-  if (index.value >= srcs.value.length) {
+  // Expiry only applies to signed attachment urls; a referrer policy marks a third-party URL cover.
+  if (index.value >= srcs.value.length && !props.referrerPolicy) {
     const isURLExp = await isURLExpired(srcs.value[0])
     if (isURLExp.isExpired) {
       emit('error')
@@ -76,7 +81,16 @@ const onError = async () => {
         :class="[imageClass, { '!object-contain': props.objectFit === 'contain' }]"
         class="m-auto h-full max-h-full w-auto nc-attachment-image object-cover origin-center"
         loading="lazy"
+        :referrerpolicy="referrerPolicy"
         @error="onError"
+      />
+
+      <GeneralIcon
+        v-else-if="isFailed"
+        icon="alertTriangle"
+        class="nc-attachment-failed-icon text-nc-content-red-medium"
+        :height="Math.min(iconHeight, 24)"
+        :width="Math.min(iconWidth, 24)"
       />
 
       <component

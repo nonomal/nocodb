@@ -2,12 +2,18 @@ import { ColumnType, FilterType } from '~/lib/Api';
 
 export {
   COMPARISON_OPS,
+  COMPARISON_OPS_ALIAS,
   COMPARISON_SUB_OPS,
+  DAY_COUNT_COMPARISON_SUB_OPS,
   GROUPBY_COMPARISON_OPS,
   IS_WITHIN_COMPARISON_SUB_OPS,
 } from '~/lib/parser/queryFilter/query-filter-lexer';
 import { extractFilterFromXwhere as parserExtract } from './filterHelpers_withparser';
 import { extractFilterFromXwhere as oldExtract } from './filterHelpers_old';
+export {
+  getComputedWhereUidt,
+  validateFilterComparison,
+} from './filterHelpers_old';
 import { NcContext } from './ncTypes';
 import { NcApiVersion } from './enums';
 
@@ -58,21 +64,30 @@ export function buildFilterTree(items: FilterType[]) {
 }
 
 export function extractFilterFromXwhere(
-  context: Pick<NcContext, 'api_version'>,
+  context: Pick<NcContext, 'api_version'> & Pick<NcContext, 'timezone'>,
   str: string | string[],
   aliasColObjMap: { [columnAlias: string]: ColumnType },
   throwErrorIfInvalid = false,
   errors: FilterParseError[] = []
 ): { filters?: FilterType[]; errors?: FilterParseError[] } {
   if (context.api_version === NcApiVersion.V3) {
-    return parserExtract(str, aliasColObjMap, throwErrorIfInvalid, errors);
-  } else if (typeof str === 'string' && str.startsWith('@')) {
-    return parserExtract(
-      str.substring(1),
+    return parserExtract(context, {
+      // Strip leading '@' — it's a v1/v2 escape prefix to opt into the new
+      // parser and has no meaning in the V3 context where the new parser is
+      // always used. Passing it through causes a CST parse error.
+      str:
+        typeof str === 'string' && str.startsWith('@') ? str.substring(1) : str,
       aliasColObjMap,
       throwErrorIfInvalid,
-      errors
-    );
+      errors,
+    });
+  } else if (typeof str === 'string' && str.startsWith('@')) {
+    return parserExtract(context, {
+      str: str.substring(1),
+      aliasColObjMap,
+      throwErrorIfInvalid,
+      errors,
+    });
   } else {
     return oldExtract(str, aliasColObjMap, throwErrorIfInvalid, errors);
   }

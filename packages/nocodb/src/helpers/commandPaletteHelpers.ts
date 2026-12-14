@@ -2,6 +2,7 @@ import { ProjectRoles } from 'nocodb-sdk';
 import { CacheGetType, CacheScope, MetaTable } from '~/utils/globals';
 import Noco from '~/Noco';
 import NocoCache from '~/cache/NocoCache';
+import { trimCmdPaletteDescription } from '~/helpers/commandPaletteDescription';
 
 export async function getCommandPaletteForUserWorkspace(
   userId: string,
@@ -10,7 +11,7 @@ export async function getCommandPaletteForUserWorkspace(
 ) {
   const key = `${CacheScope.CMD_PALETTE}:${userId}:${workspaceId}`;
 
-  let cmdData = await NocoCache.get(key, CacheGetType.TYPE_OBJECT);
+  let cmdData = await NocoCache.get('root', key, CacheGetType.TYPE_OBJECT);
 
   if (!cmdData) {
     cmdData = {
@@ -27,23 +28,31 @@ export async function getCommandPaletteForUserWorkspace(
           't.type as table_type',
           't.meta as table_meta',
           't.order as table_order',
+          't.description as table_description',
           'v.id as view_id',
           'v.title as view_title',
-          'v.is_default as view_is_default',
           'v.type as view_type',
           'v.meta as view_meta',
           'v.order as view_order',
+          'v.description as view_description',
           'dm.disabled',
         )
         .innerJoin(`${MetaTable.PROJECT_USERS} as bu`, `b.id`, `bu.base_id`)
         .innerJoin(`${MetaTable.MODELS} as t`, `t.base_id`, `b.id`)
-        .innerJoin(`${MetaTable.VIEWS} as v`, `v.fk_model_id`, `t.id`)
-        .leftJoin(`${MetaTable.MODEL_ROLE_VISIBILITY} as dm`, function () {
-          this.on(`dm.fk_view_id`, `=`, `v.id`).andOn(
-            `dm.role`,
+        // VIEWS and MODEL_ROLE_VISIBILITY are keyed on [base_id, id], so both
+        // joins need base_id — on id alone, a duplicated base's views and
+        // visibility rows attach to this base's tables.
+        .innerJoin(`${MetaTable.VIEWS} as v`, function () {
+          this.on(`v.fk_model_id`, `=`, `t.id`).andOn(
+            `v.base_id`,
             `=`,
-            `bu.roles`,
+            `t.base_id`,
           );
+        })
+        .leftJoin(`${MetaTable.MODEL_ROLE_VISIBILITY} as dm`, function () {
+          this.on(`dm.fk_view_id`, `=`, `v.id`)
+            .andOn(`dm.base_id`, `=`, `v.base_id`)
+            .andOn(`dm.role`, `=`, `bu.roles`);
         })
         .where('bu.fk_user_id', userId)
         .andWhereNot('bu.roles', ProjectRoles.NO_ACCESS)
@@ -59,10 +68,17 @@ export async function getCommandPaletteForUserWorkspace(
         }),
     };
 
-    await NocoCache.set(key, cmdData);
+    for (const row of cmdData.data) {
+      row.table_description = trimCmdPaletteDescription(row.table_description);
+      row.view_description = trimCmdPaletteDescription(row.view_description);
+    }
+
+    await NocoCache.set('root', key, cmdData);
     // append to lists for later cleanup
-    await NocoCache.set(`${CacheScope.CMD_PALETTE}:ws`, [key]);
-    await NocoCache.set(`${CacheScope.CMD_PALETTE}:user:${userId}`, [key]);
+    await NocoCache.set('root', `${CacheScope.CMD_PALETTE}:ws`, [key]);
+    await NocoCache.set('root', `${CacheScope.CMD_PALETTE}:user:${userId}`, [
+      key,
+    ]);
   }
 
   return cmdData?.data?.sort((a, b) => {
@@ -81,22 +97,27 @@ export async function getCommandPaletteForUserWorkspace(
 
 export async function cleanCommandPaletteCache(_ws?: string) {
   const keys = await NocoCache.get(
+    'root',
     `${CacheScope.CMD_PALETTE}:ws`,
     CacheGetType.TYPE_ARRAY,
   );
 
   if (keys) {
-    await NocoCache.del([...keys, `${CacheScope.CMD_PALETTE}`]);
+    await NocoCache.del('root', [...keys, `${CacheScope.CMD_PALETTE}`]);
   }
 }
 
 export async function cleanCommandPaletteCacheForUser(userId: string) {
   const keys = await NocoCache.get(
+    'root',
     `${CacheScope.CMD_PALETTE}:user:${userId}`,
     CacheGetType.TYPE_ARRAY,
   );
 
   if (keys) {
-    await NocoCache.del([...keys, `${CacheScope.CMD_PALETTE}:${userId}`]);
+    await NocoCache.del('root', [
+      ...keys,
+      `${CacheScope.CMD_PALETTE}:${userId}`,
+    ]);
   }
 }

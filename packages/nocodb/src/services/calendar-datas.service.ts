@@ -5,7 +5,10 @@ import type { CalendarRangeType, FilterType } from 'nocodb-sdk';
 import type { NcContext } from '~/interface/config';
 import { CalendarRange, Column, Model, View } from '~/models';
 import { NcError } from '~/helpers/catchError';
+import { missingCalendarDateParamsMessage } from '~/helpers/calendarHelpers';
 import { DatasService } from '~/services/datas.service';
+import { sanitizePublicQuery } from '~/helpers/publicQuerySanitizer';
+import { restrictSharedViewQueryForView } from '~/helpers/sharedViewQueryHelpers';
 
 @Injectable()
 export class CalendarDatasService {
@@ -27,29 +30,31 @@ export class CalendarDatasService {
     const { viewId, query, from_date, to_date, next_date, prev_date } = param;
 
     if (!from_date || !to_date || !next_date || !prev_date)
-      NcError.badRequest('from_date and to_date are required');
+      NcError.get(context).badRequest(missingCalendarDateParamsMessage(param));
 
     if (dayjs(to_date).diff(dayjs(from_date), 'days') > 42) {
-      NcError.badRequest('Date range should not exceed 42 days');
+      NcError.get(context).badRequest('Date range should not exceed 42 days');
     }
 
     const view = await View.get(context, viewId);
 
-    if (!view) NcError.viewNotFound(viewId);
+    if (!view) NcError.get(context).viewNotFound(viewId);
 
     if (view.type !== ViewTypes.CALENDAR)
-      NcError.badRequest('View is not a calendar view');
+      NcError.get(context).badRequest('View is not a calendar view');
 
     const calendarRange = await CalendarRange.read(context, view.id);
 
-    if (!calendarRange?.ranges?.length) NcError.badRequest('No ranges found');
+    if (!calendarRange?.ranges?.length)
+      NcError.get(context).badRequest('No ranges found');
 
     const colId = calendarRange.ranges[0].fk_from_column_id;
     let isDate = false;
 
     if (colId) {
       const column = await Column.get(context, { colId });
-      if (!column) NcError.badRequest('Invalid column for calendar view');
+      if (!column)
+        NcError.get(context).badRequest('Invalid column for calendar view');
       isDate = column.uidt === UITypes.Date;
     }
 
@@ -71,9 +76,13 @@ export class CalendarDatasService {
       id: view.fk_model_id,
     });
 
+    // Deliberately no `...query` here. `dataList` reads query params from
+    // `param.query` and takes its service options (getHiddenColumns,
+    // ignoreViewFilterAndSort, ignorePagination, limitOverride…) as named
+    // siblings — so flattening the caller's query to this level let an anonymous
+    // shared-calendar visitor set those options by name.
     return await this.datasService.dataList(context, {
       ...param,
-      ...query,
       viewName: view.id,
       baseName: model.base_id,
       tableName: model.id,
@@ -93,17 +102,24 @@ export class CalendarDatasService {
       prev_date: string;
     },
   ) {
-    const { sharedViewUuid, password, query = {} } = param;
+    const { sharedViewUuid, password } = param;
+    // Strip response-shape keys before forwarding an anonymous caller's query.
+    const query = sanitizePublicQuery(param.query ?? {});
     const view = await View.getByUUID(context, sharedViewUuid);
 
-    if (!view) NcError.viewNotFound(sharedViewUuid);
+    if (!view) NcError.get(context).viewNotFound(sharedViewUuid);
     if (view.type !== ViewTypes.CALENDAR) {
-      NcError.notFound('View is not a calendar view');
+      NcError.get(context).notFound('View is not a calendar view');
     }
 
-    if (view.password && view.password !== password) {
-      return NcError.invalidSharedViewPassword();
+    if (!(await View.verifyPassword(view, password))) {
+      return NcError.get(context).invalidSharedViewPassword();
     }
+
+    // Before `getCalendarRecordCount` merges the date window into
+    // `filterArrJson` — after that the caller's entries are indistinguishable
+    // from the server's.
+    await restrictSharedViewQueryForView(context, { view, query });
 
     return this.getCalendarRecordCount(context, {
       viewId: view.id,
@@ -127,17 +143,23 @@ export class CalendarDatasService {
       prev_date: string;
     },
   ) {
-    const { sharedViewUuid, password, query = {} } = param;
+    const { sharedViewUuid, password } = param;
+    // Strip response-shape keys before forwarding an anonymous caller's query.
+    const query = sanitizePublicQuery(param.query ?? {});
     const view = await View.getByUUID(context, sharedViewUuid);
 
-    if (!view) NcError.viewNotFound(sharedViewUuid);
+    if (!view) NcError.get(context).viewNotFound(sharedViewUuid);
     if (view.type !== ViewTypes.CALENDAR) {
-      NcError.notFound('View is not a calendar view');
+      NcError.get(context).notFound('View is not a calendar view');
     }
 
-    if (view.password && view.password !== password) {
-      return NcError.invalidSharedViewPassword();
+    if (!(await View.verifyPassword(view, password))) {
+      return NcError.get(context).invalidSharedViewPassword();
     }
+
+    // Before `getCalendarDataList` merges the date window into `filterArrJson` —
+    // after that the caller's entries are indistinguishable from the server's.
+    await restrictSharedViewQueryForView(context, { view, query });
 
     return this.getCalendarDataList(context, {
       viewId: view.id,
@@ -163,29 +185,31 @@ export class CalendarDatasService {
     const { viewId, query, from_date, to_date, next_date, prev_date } = param;
 
     if (!from_date || !to_date || !next_date || !prev_date)
-      NcError.badRequest('from_date and to_date are required');
+      NcError.get(context).badRequest(missingCalendarDateParamsMessage(param));
 
     if (dayjs(to_date).diff(dayjs(from_date), 'days') > 395) {
-      NcError.badRequest('Date range should not exceed 395 days');
+      NcError.get(context).badRequest('Date range should not exceed 395 days');
     }
 
     const view = await View.get(context, viewId);
 
-    if (!view) NcError.viewNotFound(viewId);
+    if (!view) NcError.get(context).viewNotFound(viewId);
 
     if (view.type !== ViewTypes.CALENDAR)
-      NcError.badRequest('View is not a calendar view');
+      NcError.get(context).badRequest('View is not a calendar view');
 
     const ranges = await CalendarRange.read(context, view.id);
 
-    if (!ranges?.ranges.length) NcError.badRequest('No ranges found');
+    if (!ranges?.ranges.length)
+      NcError.get(context).badRequest('No ranges found');
 
     const colId = ranges.ranges[0].fk_from_column_id;
     let isDate = false;
 
     if (colId) {
       const column = await Column.get(context, { colId });
-      if (!column) NcError.badRequest('Invalid column for calendar view');
+      if (!column)
+        NcError.get(context).badRequest('Invalid column for calendar view');
       isDate = column.uidt === UITypes.Date;
     }
 
@@ -209,16 +233,18 @@ export class CalendarDatasService {
 
     const data = await this.datasService.dataList(context, {
       ...param,
+      view,
+      viewName: view.id,
       baseName: model.base_id,
       tableName: model.id,
       ignorePagination: true,
     });
 
-    if (!data) NcError.notFound('Data not found');
+    if (!data) NcError.get(context).notFound('Data not found');
 
     const dates: Array<string> = [];
 
-    const columns = await model.getColumns(context);
+    const columns = await model.getColumns();
 
     ranges?.ranges?.forEach((range: CalendarRangeType) => {
       const fromCol = columns.find(
@@ -244,6 +270,7 @@ export class CalendarDatasService {
     context: NcContext,
     {
       viewId,
+      from_date,
       next_date,
       prev_date,
       isDate,
@@ -257,7 +284,8 @@ export class CalendarDatasService {
     },
   ): Promise<Array<FilterType>> {
     const calendarRange = await CalendarRange.read(context, viewId);
-    if (!calendarRange?.ranges?.length) NcError.badRequest('No ranges found');
+    if (!calendarRange?.ranges?.length)
+      NcError.get(context).badRequest('No ranges found');
 
     const filterArr: FilterType = {
       is_group: true,
@@ -268,7 +296,10 @@ export class CalendarDatasService {
     if (isDate) {
       const regex = /^\d{4}-\d{2}-\d{2}/;
       next_date = next_date.match(regex)?.[0] || next_date;
-      prev_date = prev_date.match(regex)?.[0] || prev_date;
+      // Date-only columns lose the time portion when stripped, so `>= prev_date`
+      // would include the entire day BEFORE the visible range. Use the stripped
+      // from_date (first day of the range) as the inclusive lower bound instead.
+      prev_date = from_date.match(regex)?.[0] || from_date;
     }
 
     calendarRange?.ranges.forEach((range: CalendarRange) => {
@@ -284,7 +315,7 @@ export class CalendarDatasService {
           },
           {
             fk_column_id: fromColumn,
-            comparison_op: 'gt',
+            comparison_op: 'gte',
             comparison_sub_op: 'exactDate',
             value: prev_date as string,
           },

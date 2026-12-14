@@ -4,6 +4,7 @@ import isEmpty from 'lodash/isEmpty';
 import mapKeys from 'lodash/mapKeys';
 import find from 'lodash/find';
 import { ncIsNullOrUndefined, UITypes } from 'nocodb-sdk';
+import debug from 'debug';
 import KnexClient from '~/db/sql-client/lib/KnexClient';
 import Debug from '~/db/util/Debug';
 import Result from '~/db/util/Result';
@@ -13,9 +14,11 @@ import {
   generateCastQuery,
 } from '~/db/sql-client/lib/pg/typeCast';
 import pgQueries from '~/db/sql-client/lib/pg/pg.queries';
+import { applyPgGeneratedColumnProps } from '~/db/sql-client/lib/pg/generatedColumn';
 import deepClone from '~/helpers/deepClone';
 
 const log = new Debug('PGClient');
+const debugTableUpdateQuery = debug('nc:db:query:PGClient:tableUpdate');
 
 class PGClient extends KnexClient {
   constructor(connectionConfig) {
@@ -255,23 +258,31 @@ class PGClient extends KnexClient {
     try {
       await this.raw('SELECT 1+1 as data');
     } catch (e1) {
-      const connectionParamsWithoutDb = deepClone(this.connectionConfig);
-      connectionParamsWithoutDb.connection.password =
-        this.connectionConfig.connection.password;
-      connectionParamsWithoutDb.connection.database = 'postgres';
-      const tempSqlClient = knex({
-        ...connectionParamsWithoutDb,
-        pool: { min: 0, max: 1 },
-      });
-      try {
-        await tempSqlClient.raw('SELECT 1+1 as data');
-        await tempSqlClient.destroy();
-      } catch (e) {
-        if (!/^database "[\w\d_]+" does not exist$/.test(e.message)) {
-          log.ppe(e);
-          result.code = -1;
-          // send back original error message
-          result.message = e1.message;
+      // Opt-in: other callers may create the database later, so a missing one passes for them.
+      if (args.requireDatabase && e1?.code === '3D000') {
+        result.code = -1;
+        result.message = e1.message;
+        result.sql_code = e1.code;
+      } else {
+        const connectionParamsWithoutDb = deepClone(this.connectionConfig);
+        connectionParamsWithoutDb.connection.password =
+          this.connectionConfig.connection.password;
+        connectionParamsWithoutDb.connection.database = 'postgres';
+        const tempSqlClient = knex({
+          ...connectionParamsWithoutDb,
+          pool: { min: 0, max: 1 },
+        });
+        try {
+          await tempSqlClient.raw('SELECT 1+1 as data');
+        } catch (e) {
+          if (!/^database "[\w\d_]+" does not exist$/.test(e.message)) {
+            log.ppe(e);
+            result.code = -1;
+            // send back original error message
+            result.message = e1.message;
+          }
+        } finally {
+          await tempSqlClient.destroy();
         }
       }
     } finally {
@@ -533,12 +544,13 @@ class PGClient extends KnexClient {
     const result = new Result();
     log.api(`${_func}:args:`, args);
 
+    let tempSqlClient;
     try {
       const connectionParamsWithoutDb = deepClone(this.connectionConfig);
       connectionParamsWithoutDb.connection.password =
         this.connectionConfig.connection.password;
       connectionParamsWithoutDb.connection.database = 'postgres';
-      const tempSqlClient = knex({
+      tempSqlClient = knex({
         ...connectionParamsWithoutDb,
         pool: { min: 0, max: 1 },
       });
@@ -554,10 +566,13 @@ class PGClient extends KnexClient {
 
       log.debug('dropping database:', args);
       await tempSqlClient.raw(`DROP DATABASE ??;`, [args.database]);
-      await tempSqlClient.destroy();
     } catch (e) {
       log.ppe(e, _func);
       // throw e;
+    } finally {
+      if (tempSqlClient) {
+        await tempSqlClient.destroy();
+      }
     }
 
     log.api(`${_func}: result`, result);
@@ -838,6 +853,7 @@ class PGClient extends KnexClient {
                     -- c.collation_name as clnn,
                     pk.ordinal_position as pk_ordinal_position, pk.constraint_name as pk_constraint_name,
                     c.udt_name,
+                    c.udt_schema,
                     ${identitySelector}
 
        (SELECT count(*)
@@ -854,8 +870,13 @@ class PGClient extends KnexClient {
         FROM "pg_enum" "e"
         INNER JOIN "pg_type" "t" ON "t"."oid" = "e"."enumtypid"
         INNER JOIN "pg_namespace" "n" ON "n"."oid" = "t"."typnamespace"
-        WHERE "n"."nspname" = table_schema AND "t"."typname"=udt_name
-                ) enum_values
+        WHERE "n"."nspname" = c.udt_schema AND "t"."typname"=c.udt_name
+                ) enum_values,
+                (SELECT t.typtype
+        FROM "pg_type" "t"
+        INNER JOIN "pg_namespace" "n" ON "n"."oid" = "t"."typnamespace"
+        WHERE "n"."nspname" = c.udt_schema AND "t"."typname"=c.udt_name
+                ) udt_typtype
 
 
             from information_schema.columns c
@@ -878,6 +899,10 @@ class PGClient extends KnexClient {
           table: args.tn,
         },
       );
+
+      if (!response.rows.length) {
+        response.rows = await this.materializedViewColumnRows(args);
+      }
 
       const columns = [];
 
@@ -931,8 +956,25 @@ class PGClient extends KnexClient {
         column.dtxs = response.rows[i].ns;
         column.au = response.rows[i].au;
         column.data_type_custom = response.rows[i].udt_name;
+        column.udt_typtype = response.rows[i].udt_typtype;
         if (column.dt === 'USER-DEFINED') {
           column.dtxp = response.rows[i].enum_values;
+          // Bind the column to its native PG enum type so columnUpdate can
+          // emit ALTER TYPE for option add/rename instead of touching cell
+          // data. Both name and schema are captured (the enum can live in a
+          // different schema from the table) and we require both — partial
+          // metadata would force callers to guess the schema later.
+          if (
+            column.udt_typtype === 'e' &&
+            response.rows[i].udt_name &&
+            response.rows[i].udt_schema
+          ) {
+            column.internal_meta = {
+              ...(column.internal_meta || {}),
+              pg_enum_type_name: response.rows[i].udt_name,
+              pg_enum_schema_name: response.rows[i].udt_schema,
+            };
+          }
         }
 
         // handle identity column
@@ -941,6 +983,11 @@ class PGClient extends KnexClient {
             column.ai = true;
           }
         }
+
+        applyPgGeneratedColumnProps(
+          column,
+          response.rows[i].generation_expression,
+        );
 
         columns.push(column);
       }
@@ -955,6 +1002,150 @@ class PGClient extends KnexClient {
 
     return result;
   }
+
+  /**
+   * information_schema.columns has no rows for materialized views, so read them
+   * from pg_catalog in the same row shape columnList maps.
+   */
+  protected async materializedViewColumnRows(args: any = {}) {
+    const { rows } = await this.sqlClient.raw(
+      `select
+          c.relname as tn,
+          a.attname as cn,
+          case
+            when t.typtype = 'd' then
+              case
+                when bt.typelem <> 0 and bt.typlen = -1 then 'ARRAY'
+                when nbt.nspname = 'pg_catalog' then format_type(t.typbasetype, null)
+                else 'USER-DEFINED'
+              end
+            else
+              case
+                when t.typelem <> 0 and t.typlen = -1 then 'ARRAY'
+                when nt.nspname = 'pg_catalog' then format_type(a.atttypid, null)
+                else 'USER-DEFINED'
+              end
+          end as dt,
+          false as au,
+          information_schema._pg_char_max_length(information_schema._pg_truetypid(a.*, t.*), information_schema._pg_truetypmod(a.*, t.*)) as clen,
+          information_schema._pg_numeric_precision(information_schema._pg_truetypid(a.*, t.*), information_schema._pg_truetypmod(a.*, t.*)) as np,
+          information_schema._pg_numeric_scale(information_schema._pg_truetypid(a.*, t.*), information_schema._pg_truetypmod(a.*, t.*)) as ns,
+          information_schema._pg_datetime_precision(information_schema._pg_truetypid(a.*, t.*), information_schema._pg_truetypmod(a.*, t.*)) as dp,
+          a.attnum as cop,
+          case when a.attnotnull then 'NO' else 'YES' end as nrqd,
+          null as cdf,
+          null as generation_expression,
+          null as csn,
+          null as pk_constraint_name,
+          null as pk_constraint_name1,
+          coalesce(bt.typname, t.typname) as udt_name,
+          coalesce(nbt.nspname, nt.nspname) as udt_schema,
+          'NO' as ii,
+          0 as is_unique,
+          (select string_agg(e.enumlabel, ',' order by e.enumsortorder)
+             from pg_enum e
+            where e.enumtypid = coalesce(bt.oid, t.oid)) as enum_values,
+          coalesce(bt.typtype, t.typtype) as udt_typtype
+        from pg_attribute a
+          join pg_class c on c.oid = a.attrelid
+          join pg_namespace n on n.oid = c.relnamespace
+          join pg_type t on t.oid = a.atttypid
+          join pg_namespace nt on nt.oid = t.typnamespace
+          left join (pg_type bt join pg_namespace nbt on nbt.oid = bt.typnamespace)
+            on t.typtype = 'd' and t.typbasetype = bt.oid
+        where c.relkind = 'm'
+          and n.nspname = :schema
+          and c.relname = :table
+          and a.attnum > 0
+          and not a.attisdropped
+        order by a.attnum`,
+      { schema: this.getEffectiveSchema(args), table: args.tn },
+    );
+    return rows;
+  }
+
+  /**
+   * Materialized views are not in information_schema.views.
+   */
+  protected async materializedViewList(schema: string) {
+    const { rows } = await this.sqlClient.raw(
+      `select
+          m.matviewname as table_name,
+          m.schemaname as table_schema,
+          m.definition as view_definition,
+          true as is_materialized
+        from pg_matviews m
+        where m.schemaname = :schema
+          and has_table_privilege(format('%I.%I', m.schemaname, m.matviewname), 'SELECT')
+        order by m.matviewname`,
+      { schema },
+    );
+    return rows;
+  }
+
+  /**
+   * Find columns referencing a given user-defined type. Used to decide
+   * whether mutating a native enum in place is safe (sole owner) vs.
+   * requires forking into a new type (shared with other columns).
+   *
+   * @param args.typeSchema    Schema the type lives in (e.g. 'public').
+   * @param args.typeName      Type name (e.g. 'mood').
+   * @param args.excludeTableSchema  Optional — schema of a column to exclude.
+   * @param args.excludeTableName    Optional — table of a column to exclude.
+   * @param args.excludeColumnName   Optional — name of a column to exclude.
+   *                                 The three excludeX args go together: pass
+   *                                 all three to skip the calling column, or
+   *                                 none to list every reference.
+   * @returns Array of {table_schema, table_name, column_name} references.
+   */
+  async findColumnsUsingType(args: {
+    typeSchema: string;
+    typeName: string;
+    excludeTableSchema?: string;
+    excludeTableName?: string;
+    excludeColumnName?: string;
+  }): Promise<
+    {
+      table_schema: string;
+      table_name: string;
+      column_name: string;
+    }[]
+  > {
+    const hasExclude =
+      !!args.excludeTableSchema &&
+      !!args.excludeTableName &&
+      !!args.excludeColumnName;
+    const excludeClause = hasExclude
+      ? 'AND NOT (n_tbl.nspname = ? AND cls.relname = ? AND attr.attname = ?)'
+      : '';
+    const params: any[] = [args.typeSchema, args.typeName];
+    if (hasExclude) {
+      params.push(
+        args.excludeTableSchema,
+        args.excludeTableName,
+        args.excludeColumnName,
+      );
+    }
+    const { rows } = await this.sqlClient.raw(
+      `SELECT n_tbl.nspname AS table_schema,
+              cls.relname     AS table_name,
+              attr.attname    AS column_name
+       FROM pg_attribute attr
+       JOIN pg_class cls ON cls.oid = attr.attrelid
+       JOIN pg_namespace n_tbl ON n_tbl.oid = cls.relnamespace
+       JOIN pg_type typ ON typ.oid = attr.atttypid
+       JOIN pg_namespace n_typ ON n_typ.oid = typ.typnamespace
+       WHERE n_typ.nspname = ?
+         AND typ.typname = ?
+         AND cls.relkind IN ('r', 'p')
+         AND attr.attnum > 0
+         AND NOT attr.attisdropped
+         ${excludeClause}`,
+      params,
+    );
+    return rows;
+  }
+
   /**
    *
    * @param {Object} - args - Input arguments
@@ -1553,6 +1744,10 @@ class PGClient extends KnexClient {
            from INFORMATION_SCHEMA.views
            WHERE table_schema = ?;`,
         [this.getEffectiveSchema(args)],
+      );
+
+      rows.push(
+        ...(await this.materializedViewList(this.getEffectiveSchema(args))),
       );
 
       for (let i = 0; i < rows.length; ++i) {
@@ -2476,49 +2671,111 @@ class PGClient extends KnexClient {
       let upQuery = '';
       let downQuery = '';
 
+      // Detect soft-delete column for partial unique index support
+      const deletedCol = args.columns.find((c) => c.uidt === UITypes.Deleted);
+      const softDeleteColumnName = deletedCol?.cn || deletedCol?.column_name;
+
       for (let i = 0; i < args.columns.length; ++i) {
+        // Set table name on column object (needed for functions that don't take table parameter)
+        args.columns[i].tn = args.table;
         const oldColumn = find(originalColumns, {
           cn: args.columns[i].cno,
         });
+        // Set table name on old column object as well
+        if (oldColumn) {
+          oldColumn.tn = args.table;
+        }
+
+        // If dropping unique constraint and constraint name is missing, query database
+        if (
+          oldColumn &&
+          (args.columns[i].altered & 2 || args.columns[i].altered & 8)
+        ) {
+          const nIsUnique = !!args.columns[i].unique;
+          const oIsUnique = !!oldColumn.unique;
+
+          // Dropping unique constraint (was unique, now not unique)
+          if (oIsUnique && !nIsUnique) {
+            // Check if constraint name exists in internal_meta
+            let constraintName: string | null = null;
+            if (oldColumn.internal_meta) {
+              let internalMeta = oldColumn.internal_meta;
+              if (typeof internalMeta === 'string') {
+                try {
+                  internalMeta = JSON.parse(internalMeta);
+                } catch {
+                  internalMeta = {};
+                }
+              }
+              constraintName = internalMeta?.unique_constraint_name || null;
+            }
+
+            // If constraint name is missing, query database
+            if (!constraintName) {
+              const columnName = oldColumn.cn || oldColumn.cno;
+              if (columnName) {
+                const queriedName = await this.queryUniqueConstraintName(
+                  args.table,
+                  columnName,
+                  args.schema,
+                );
+                if (queriedName) {
+                  // Store in oldColumn.internal_meta for use in alterTableColumn
+                  if (!oldColumn.internal_meta) {
+                    oldColumn.internal_meta = {};
+                  }
+                  if (typeof oldColumn.internal_meta === 'string') {
+                    try {
+                      oldColumn.internal_meta = JSON.parse(
+                        oldColumn.internal_meta,
+                      );
+                    } catch {
+                      oldColumn.internal_meta = {};
+                    }
+                  }
+                  oldColumn.internal_meta.unique_constraint_name = queriedName;
+                }
+              }
+            }
+          }
+        }
 
         if (args.columns[i].altered & 4) {
           // col remove
           upQuery += this.alterTableRemoveColumn(
-            args.table,
             args.columns[i],
             oldColumn,
             upQuery,
           );
           downQuery += this.alterTableAddColumn(
-            args.table,
             oldColumn,
             args.columns[i],
             downQuery,
+            softDeleteColumnName,
           );
         } else if (args.columns[i].altered & 2 || args.columns[i].altered & 8) {
           // col edit
           upQuery += this.alterTableChangeColumn(
-            args.table,
             args.columns[i],
             oldColumn,
             upQuery,
+            softDeleteColumnName,
           );
           downQuery += this.alterTableChangeColumn(
-            args.table,
             oldColumn,
             args.columns[i],
             downQuery,
+            softDeleteColumnName,
           );
         } else if (args.columns[i].altered & 1) {
           // col addition
           upQuery += this.alterTableAddColumn(
-            args.table,
             args.columns[i],
             oldColumn,
             upQuery,
+            softDeleteColumnName,
           );
           downQuery += this.alterTableRemoveColumn(
-            args.table,
             args.columns[i],
             oldColumn,
             downQuery,
@@ -2547,8 +2804,10 @@ class PGClient extends KnexClient {
         //upQuery = `ALTER TABLE "${args.columns[0].tn}" ${upQuery};`;
         //downQuery = `ALTER TABLE "${args.columns[0].tn}" ${downQuery};`;
       }
-
-      if (upQuery !== '') await this.sqlClient.raw(upQuery);
+      if (upQuery && upQuery !== '') {
+        debugTableUpdateQuery(upQuery);
+        await this.sqlClient.raw(upQuery);
+      }
 
       // console.log(upQuery);
 
@@ -2676,9 +2935,14 @@ class PGClient extends KnexClient {
       this.emit(`Success : ${upStatement}`);
 
       /** ************** drop tn *************** */
+      // IF EXISTS keeps the drop idempotent — a table already gone (out-of-band
+      // drop or a prior partial cleanup) must not abort, otherwise trash-cleanup
+      // retries loop forever on the missing table.
       await this.sqlClient.raw(
         this.sqlClient.schema
-          .dropTable(args.schema ? `${args.schema}.${args.tn}` : args.tn)
+          .dropTableIfExists(
+            args.schema ? `${args.schema}.${args.tn}` : args.tn,
+          )
           .toQuery(),
       );
 
@@ -2948,45 +3212,89 @@ class PGClient extends KnexClient {
     return query;
   }
 
-  alterTableRemoveColumn(t, n, _o, existingQuery) {
+  alterTableRemoveColumn(n, _o, existingQuery) {
     const shouldSanitize = true;
+    const tableName = n.tn;
     let query = existingQuery ? ',' : '';
+    // IF EXISTS makes the drop idempotent — a column already removed out-of-band
+    // (manual ALTER, prior partial cleanup, or never physically created) must
+    // not abort the statement. Mirrors the `drop constraint IF EXISTS` above and
+    // unblocks trash-cleanup retries that loop forever on a missing column.
     query += this.genQuery(
-      `ALTER TABLE ?? DROP COLUMN ??`,
-      [t, n.cn],
+      `ALTER TABLE ?? DROP COLUMN IF EXISTS ??`,
+      [tableName, n.cn],
       shouldSanitize,
     );
     return query;
   }
 
-  createTableColumn(t, n, o, existingQuery) {
-    return this.alterTableColumn(t, n, o, existingQuery, 0);
+  createTableColumn(n, o, existingQuery, softDeleteColumnName?: string) {
+    return this.alterTableColumn(n, o, existingQuery, 0, softDeleteColumnName);
   }
 
-  alterTableAddColumn(t, n, o, existingQuery) {
-    return this.alterTableColumn(t, n, o, existingQuery, 1);
+  alterTableAddColumn(n, o, existingQuery, softDeleteColumnName?: string) {
+    return this.alterTableColumn(n, o, existingQuery, 1, softDeleteColumnName);
   }
 
-  alterTableChangeColumn(t, n, o, existingQuery) {
-    return this.alterTableColumn(t, n, o, existingQuery, 2);
+  alterTableChangeColumn(n, o, existingQuery, softDeleteColumnName?: string) {
+    return this.alterTableColumn(n, o, existingQuery, 2, softDeleteColumnName);
   }
 
   createTable(table, args) {
     let query = '';
 
+    // Mirrors alterTable: on a soft-delete-aware table, unique columns get a
+    // partial unique index appended below instead of an inline UNIQUE, so
+    // trashed rows don't reserve values from live ones. nocohub#10873
+    const deletedCol = args.columns.find((c) => c.uidt === UITypes.Deleted);
+    const softDeleteColumnName = deletedCol?.cn || deletedCol?.column_name;
+
     for (let i = 0; i < args.columns.length; ++i) {
-      query += this.createTableColumn(table, args.columns[i], null, query);
+      query += this.createTableColumn(
+        args.columns[i],
+        null,
+        query,
+        softDeleteColumnName,
+      );
     }
 
     query += this.alterTablePK(table, args.columns, [], query, true);
 
-    query = this.genQuery(`CREATE TABLE ?? (${query});`, [
-      args.schema ? `${args.schema}.${args.tn}` : args.tn,
-    ]);
+    // Keep `?` escaped: knex reads a bare one as a binding here, and pg
+    // rewrites it to `$n` when the statement runs.
+    query = this.genQuery(
+      `CREATE TABLE ?? (${this.sanitize(query)});`,
+      [args.schema ? `${args.schema}.${args.tn}` : args.tn],
+      true,
+    );
+
+    if (softDeleteColumnName) {
+      const tn = args.schema ? `${args.schema}.${args.tn}` : args.tn;
+      for (const column of args.columns) {
+        if (column.unique && !column.pk && !column.ai) {
+          query = this.addUniqueConstraintToQuery(
+            column,
+            tn,
+            query,
+            true,
+            softDeleteColumnName,
+          );
+        }
+      }
+    }
+
     return query;
   }
 
-  alterTableColumn(t, n, o, existingQuery, change = 2) {
+  alterTableColumn(
+    n,
+    o,
+    existingQuery,
+    change = 2,
+    softDeleteColumnName?: string,
+  ) {
+    // Get table name from column object (like MySQL pattern)
+    const t = n.tn || o?.tn;
     let query = '';
 
     let defaultValue = this.sanitiseDefaultValue(n.cdf);
@@ -3021,23 +3329,77 @@ class PGClient extends KnexClient {
         );
         query += n.rqd ? ' NOT NULL' : ' NULL';
         query += defaultValue ? ` DEFAULT ${defaultValue}` : '';
-        query += n.unique ? ` UNIQUE` : '';
+
+        // For change === 0 (CREATE TABLE), add UNIQUE inline — unless the
+        // table is soft-delete aware, where createTable appends a partial
+        // unique index after the statement instead. nocohub#10873
+        if (n.unique && !(softDeleteColumnName && !n.pk && !n.ai)) {
+          query += ' UNIQUE';
+        }
       }
     } else if (change === 1) {
-      query += this.genQuery(
-        ` ADD ?? ${this.sanitiseDataType(n.dt)}`,
-        [n.cn],
+      if (n.ai) {
+        // AutoNumber / auto-increment: use serial types so PG creates
+        // a sequence + DEFAULT nextval() automatically.
+        let serialType: string;
+        if (n.dt === 'int8' || n.dt.indexOf('bigint') > -1) {
+          serialType = 'bigserial';
+        } else if (n.dt === 'int2' || n.dt.indexOf('smallint') > -1) {
+          serialType = 'smallserial';
+        } else {
+          serialType = 'serial';
+        }
+        query += this.genQuery(` ADD ?? ${serialType}`, [n.cn], shouldSanitize);
+      } else {
+        // Add column first (without UNIQUE constraint)
+        query += this.genQuery(
+          ` ADD ?? ${this.sanitiseDataType(n.dt)}`,
+          [n.cn],
+          shouldSanitize,
+        );
+        query += n.rqd ? ' NOT NULL' : ' NULL';
+        query += defaultValue ? ` DEFAULT ${defaultValue}` : '';
+      }
+      query = this.genQuery(
+        `ALTER TABLE ?? ?;`,
+        [t, this.sqlClient.raw(query)],
         shouldSanitize,
       );
-      query += n.rqd ? ' NOT NULL' : ' NULL';
-      query += defaultValue ? ` DEFAULT ${defaultValue}` : '';
-      query += n.unique ? ` UNIQUE` : '';
-      query = this.genQuery(`ALTER TABLE ?? ${query};`, [t], shouldSanitize);
+      // For change === 1, use addUniqueConstraintToQuery
+      query = this.addUniqueConstraintToQuery(
+        n,
+        t,
+        query,
+        shouldSanitize,
+        softDeleteColumnName,
+      );
     } else {
-      if (n.cn !== o.cn) {
+      // Ensure column name is set - use n.cn if available, otherwise fall back to o.cn or o.cno
+      // This ensures all subsequent operations have a valid column name
+      // IMPORTANT: If column is not being renamed, n.cn should match o.cno (original column name)
+      const oldColumnName = o.cno || o.cn;
+      const newColumnName = n.cn;
+
+      // If n.cn is not set or is the same as the old name, use the old name
+      // This prevents accidental renames when only updating other properties
+      const columnName =
+        newColumnName && newColumnName !== oldColumnName
+          ? newColumnName
+          : oldColumnName;
+
+      if (!columnName) {
+        throw new Error('Column name is required for column update operations');
+      }
+
+      // Set n.cn to the correct column name for all subsequent operations
+      n.cn = columnName;
+
+      // Only rename column if both names are set and they're explicitly different
+      // This ensures we don't accidentally rename when only updating other properties
+      if (oldColumnName && newColumnName && oldColumnName !== newColumnName) {
         query += this.genQuery(
           `\nALTER TABLE ?? RENAME COLUMN ?? TO ?? ;\n`,
-          [t, o.cn, n.cn],
+          [t, oldColumnName, newColumnName],
           shouldSanitize,
         );
       }
@@ -3060,6 +3422,14 @@ class PGClient extends KnexClient {
           query += pgQueries.dateConversionFunction.default.sql;
         }
 
+        if ([UITypes.Decimal, UITypes.Currency].includes(n.uidt)) {
+          query += pgQueries.localeNumberFunction.default.sql;
+        }
+
+        if (n.uidt === UITypes.JSON) {
+          query += pgQueries.jsonConversionFunction.default.sql;
+        }
+
         query += this.genQuery(
           `\nALTER TABLE ?? ALTER COLUMN ?? TYPE ${this.sanitiseDataType(
             n.dt,
@@ -3068,20 +3438,29 @@ class PGClient extends KnexClient {
           shouldSanitize,
         );
 
-        const castedColumn = formatColumn(
-          this.genQuery('??', [n.cn], shouldSanitize),
-          o.uidt,
-        );
-        const limit = typeof n.dtxp === 'number' ? n.dtxp : null;
-        const castQuery = generateCastQuery(
-          n.uidt,
-          n.dt,
-          castedColumn,
-          limit,
-          n.meta?.date_format || 'YYYY-MM-DD',
-        );
+        // AutoNumber: backfill overwrites all values, so just cast to 0
+        if (n.uidt === UITypes.AutoNumber && n.ai && !o.ai) {
+          query += this.genQuery(`0::bigint;\n`, [], shouldSanitize);
+        } else {
+          const rawColumn = this.genQuery('??', [n.cn], shouldSanitize);
+          const castedColumn = formatColumn(rawColumn, o.uidt);
+          const limit = typeof n.dtxp === 'number' ? n.dtxp : null;
+          const castQuery = generateCastQuery({
+            uidt: n.uidt,
+            dt: n.dt,
+            source: castedColumn,
+            limit,
+            format: n.meta?.date_format || 'YYYY-MM-DD',
+            durationType: n.meta?.duration ?? 0,
+            meta: n.meta,
+            sourceUidt: o.uidt,
+            rawSource: rawColumn,
+            sourceDt: o.dt,
+            sourceMeta: o.meta,
+          });
 
-        query += this.genQuery(castQuery, [], shouldSanitize);
+          query += this.genQuery(castQuery, [], shouldSanitize);
+        }
       }
 
       if (n.rqd !== o.rqd) {
@@ -3101,7 +3480,316 @@ class PGClient extends KnexClient {
         );
         query += n.cdf ? ` SET DEFAULT ${defaultValue};\n` : ` DROP DEFAULT;\n`;
       }
+
+      // Handle auto-increment change (e.g. converting text/number → AutoNumber)
+      if (n.ai && !o.ai) {
+        const schema = t.includes('.') ? t.split('.')[0] : null;
+        const tableNameOnly = t.includes('.') ? t.split('.').pop() : t;
+        const seqNameOnly = `${tableNameOnly}_${n.cn}_seq`;
+        const seqName = schema ? `${schema}.${seqNameOnly}` : seqNameOnly;
+        // Regclass string for nextval() — double quotes inside single quotes
+        // so PG preserves case and separates schema from name
+        const seqRegclass = schema
+          ? `"${schema}"."${seqNameOnly}"`
+          : `"${seqNameOnly}"`;
+
+        query += this.genQuery(
+          `\nCREATE SEQUENCE IF NOT EXISTS ?? OWNED BY ??.??;\n`,
+          [seqName, t, n.cn],
+          shouldSanitize,
+        );
+        query += this.genQuery(
+          `\nALTER TABLE ?? ALTER COLUMN ?? SET DEFAULT nextval(?);\n`,
+          [t, n.cn, seqRegclass],
+          shouldSanitize,
+        );
+      } else if (!n.ai && o.ai) {
+        // Removing auto-increment — drop the sequence default
+        query += this.genQuery(
+          `\nALTER TABLE ?? ALTER COLUMN ?? DROP DEFAULT;\n`,
+          [t, n.cn],
+          shouldSanitize,
+        );
+        // `serial` is `NOT NULL DEFAULT nextval(...)`, but it is added via the
+        // `n.ai` branch which never emits a NOT NULL clause — so metadata keeps
+        // rqd=false and the `n.rqd !== o.rqd` diff above can't see the
+        // constraint. Dropping the default without it leaves a NOT NULL column
+        // that nothing populates, breaking every insert on the table.
+        if (!n.rqd) {
+          query += this.genQuery(
+            `\nALTER TABLE ?? ALTER COLUMN ?? DROP NOT NULL;\n`,
+            [t, n.cn],
+            shouldSanitize,
+          );
+        }
+      }
+
+      // Handle unique constraint changes
+      // Use ADD CONSTRAINT / DROP CONSTRAINT instead of manually creating indexes
+      // PostgreSQL will automatically create a unique index when a UNIQUE constraint is added
+      const nIsUnique = !!n.unique;
+      const oIsUnique = !!o.unique;
+      if (nIsUnique !== oIsUnique) {
+        if (nIsUnique) {
+          // Adding unique constraint
+          const columnName = n.cn || o.cn || n.cno || o.cno;
+          if (!columnName) {
+            throw new Error('Column name is required to add unique constraint');
+          }
+          if (!n.cn) {
+            n.cn = columnName;
+          }
+
+          query = this.addUniqueConstraintToQuery(
+            n,
+            t,
+            query,
+            shouldSanitize,
+            softDeleteColumnName,
+          );
+        } else {
+          // Dropping unique constraint (may be a constraint or a partial index)
+          const constraintName = this.getUniqueConstraintName(o, t);
+
+          // Drop both constraint and index to handle both cases. Qualify the
+          // DROP INDEX with the table's schema — an unqualified drop only
+          // searches the current search_path and silently misses the index
+          // when the table lives in a workspace schema, causing the next
+          // CREATE INDEX to fail with "already exists".
+          const dropIndexSchema = t.includes('.') ? t.split('.')[0] : null;
+          const qualifiedIndexName = dropIndexSchema
+            ? `${dropIndexSchema}.${constraintName}`
+            : constraintName;
+          query += this.genQuery(
+            `\nALTER TABLE ?? DROP CONSTRAINT IF EXISTS ??;\n`,
+            [t, constraintName],
+            shouldSanitize,
+          );
+          query += this.genQuery(
+            `\nDROP INDEX IF EXISTS ??;\n`,
+            [qualifiedIndexName],
+            shouldSanitize,
+          );
+        }
+      }
     }
+    return query;
+  }
+
+  /**
+   * Queries PostgreSQL to find unique constraint name by table and column name
+   * @param tableName - Table name
+   * @param columnName - Column name
+   * @param schema - Schema name (optional)
+   * @returns Constraint name or null if not found
+   */
+  private async queryUniqueConstraintName(
+    tableName: string,
+    columnName: string,
+    schema?: string,
+  ): Promise<string | null> {
+    try {
+      const schemaName = schema || this.schema;
+      // Extract table name without schema prefix if present
+      const tableOnly = tableName.includes('.')
+        ? tableName.split('.').pop()
+        : tableName;
+
+      const result = await this.sqlClient.raw(
+        `
+        SELECT conname as constraint_name
+        FROM pg_constraint pc
+        JOIN pg_namespace n ON n.oid = pc.connamespace
+        JOIN pg_class rel ON rel.oid = pc.conrelid
+        JOIN pg_attribute attr ON attr.attrelid = pc.conrelid
+        WHERE pc.contype = 'u'
+          AND n.nspname = ?
+          AND rel.relname = ?
+          AND attr.attname = ?
+          AND array_length(pc.conkey, 1) = 1
+          AND pc.conkey[1] = attr.attnum
+        LIMIT 1
+        `,
+        [schemaName, tableOnly, columnName],
+      );
+
+      if (result.rows && result.rows.length > 0) {
+        return result.rows[0].constraint_name;
+      }
+
+      // A soft-delete partial unique index isn't a constraint, so it's only
+      // visible in pg_index.
+      const indexResult = await this.sqlClient.raw(
+        `
+        SELECT idx.relname as constraint_name
+        FROM pg_index pi
+        JOIN pg_class idx ON idx.oid = pi.indexrelid
+        JOIN pg_class rel ON rel.oid = pi.indrelid
+        JOIN pg_namespace n ON n.oid = rel.relnamespace
+        JOIN pg_attribute attr ON attr.attrelid = pi.indrelid
+        WHERE pi.indisunique
+          AND NOT pi.indisprimary
+          AND n.nspname = ?
+          AND rel.relname = ?
+          AND attr.attname = ?
+          AND pi.indnatts = 1
+          AND pi.indkey[0] = attr.attnum
+        LIMIT 1
+        `,
+        [schemaName, tableOnly, columnName],
+      );
+
+      if (indexResult.rows && indexResult.rows.length > 0) {
+        return indexResult.rows[0].constraint_name;
+      }
+      return null;
+    } catch (e) {
+      log.api('Error querying unique constraint name:', e);
+      return null;
+    }
+  }
+
+  /**
+   * Generates a unique constraint name from column metadata or generates a random one
+   * @param n - Column object
+   * @param tableName - Optional table name (can be extracted from n.tn)
+   * @returns Constraint name
+   */
+  private getUniqueConstraintName(n: any, tableName?: string): string {
+    // Try to get constraint name from internal_meta first
+    if (n.internal_meta) {
+      let internalMeta = n.internal_meta;
+      if (typeof internalMeta === 'string') {
+        try {
+          internalMeta = JSON.parse(internalMeta);
+        } catch {
+          internalMeta = {};
+        }
+      }
+      if (internalMeta?.unique_constraint_name) {
+        return internalMeta.unique_constraint_name;
+      }
+    }
+
+    // Generate constraint name using IDs if available
+    if (n.base_id && n.fk_model_id && n.id) {
+      return `uk_${n.base_id}_${n.fk_model_id}_${n.id}`;
+    }
+
+    // Fallback: use table and column name, or generate random name
+    const columnName = n.cn || n.cno || 'col';
+    const tName = tableName || n.tn || 'table';
+    const baseName = `uk_${tName}_${columnName}`
+      .replace(/[^a-zA-Z0-9_]/g, '_')
+      .slice(0, 50); // Leave room for random suffix
+
+    // Generate random suffix to ensure uniqueness
+    const randomSuffix = Math.random().toString(36).substring(2, 8);
+    return `${baseName}_${randomSuffix}`.slice(0, 63); // PostgreSQL identifier limit is 63 characters
+  }
+
+  /**
+   * Stores constraint name in column's internal_meta
+   * @param n - Column object
+   * @param constraintName - Constraint name to store
+   */
+  private storeUniqueConstraintName(n: any, constraintName: string): void {
+    if (!n.internal_meta || !n.internal_meta.unique_constraint_name) {
+      if (!n.internal_meta) n.internal_meta = {};
+      if (typeof n.internal_meta === 'string') {
+        try {
+          n.internal_meta = JSON.parse(n.internal_meta);
+        } catch {
+          n.internal_meta = {};
+        }
+      }
+      n.internal_meta.unique_constraint_name = constraintName;
+    }
+  }
+
+  /**
+   * Adds unique constraint SQL to the query.
+   * When softDeleteColumnName is provided, creates a partial unique index
+   * that excludes soft-deleted rows so trashed records don't block active values.
+   * @param n - Column object
+   * @param tableName - Optional table name (can be extracted from n.tn)
+   * @param query - Existing query string
+   * @param shouldSanitize - Whether to sanitize the query
+   * @param softDeleteColumnName - Name of the soft-delete boolean column (e.g. __nc_deleted)
+   * @returns Updated query string
+   */
+  private addUniqueConstraintToQuery(
+    n: any,
+    tableName?: string,
+    query: string = '',
+    shouldSanitize: boolean = true,
+    softDeleteColumnName?: string,
+  ): string {
+    // Check n.unique for unique constraint
+    if (!n.unique) {
+      return query;
+    }
+
+    const columnName = n.cn || n.cno;
+    if (!columnName) {
+      throw new Error('Column name is required to add unique constraint');
+    }
+
+    // Get table name from parameter or column object
+    const t = tableName || n.tn;
+    if (!t) {
+      throw new Error('Table name is required to add unique constraint');
+    }
+
+    // Generate or get constraint name
+    const constraintName = this.getUniqueConstraintName(n, t);
+
+    // Store constraint name in internal_meta
+    this.storeUniqueConstraintName(n, constraintName);
+
+    // Drop existing constraint/index first
+    query += this.genQuery(
+      `\nALTER TABLE ?? DROP CONSTRAINT IF EXISTS ??;\n`,
+      [t, constraintName],
+      shouldSanitize,
+    );
+    // Also drop index in case it was created as a partial unique index.
+    // Qualify with the table's schema — see comment in the drop-branch
+    // above; unqualified DROP INDEX silently misses indexes in non-default
+    // schemas and causes the subsequent CREATE to fail.
+    const dropIndexSchema = t.includes('.') ? t.split('.')[0] : null;
+    const qualifiedIndexName = dropIndexSchema
+      ? `${dropIndexSchema}.${constraintName}`
+      : constraintName;
+    query += this.genQuery(
+      `\nDROP INDEX IF EXISTS ??;\n`,
+      [qualifiedIndexName],
+      shouldSanitize,
+    );
+
+    // If table has a soft-delete column, use a partial unique index
+    // so that deleted records don't block unique values for active records.
+    // PK and auto-increment columns keep unconditional unique constraints.
+    if (softDeleteColumnName && !n.pk && !n.ai) {
+      query += this.genQuery(
+        `\nCREATE UNIQUE INDEX ?? ON ?? (??) WHERE (?? IS NULL OR ?? = false);\n`,
+        [
+          constraintName,
+          t,
+          columnName,
+          softDeleteColumnName,
+          softDeleteColumnName,
+        ],
+        shouldSanitize,
+      );
+    } else {
+      query += this.genQuery(
+        `\nALTER TABLE ?? ADD CONSTRAINT ?? UNIQUE (??);\n`,
+        [t, constraintName, columnName],
+        shouldSanitize,
+      );
+    }
+
     return query;
   }
 

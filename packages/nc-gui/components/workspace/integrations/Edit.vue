@@ -9,12 +9,12 @@ const { pageMode, IntegrationsPageMode, activeIntegration, activeIntegrationItem
       <div class="flex items-center p-6">
         <div class="cursor-pointer text-primary mr-4" @click="pageMode = IntegrationsPageMode.LIST">
           <GeneralIcon icon="arrowLeft" />
-          Back
+          {{ $t('general.back') }}
         </div>
         <WorkspaceIntegrationsIcon :integration-item="activeIntegrationItem" size="sm" />
         <div class="text-md font-bold">New {{ activeIntegration.title }}</div>
       </div>
-      <div class="border-b-1 border-gray-200 mx-4"></div>
+      <div class="border-b-1 border-nc-border-gray-medium mx-4"></div>
     </div>
     <div class="panel-view">
       <div class="panel-indices">
@@ -36,7 +36,7 @@ const { pageMode, IntegrationsPageMode, activeIntegration, activeIntegrationItem
 
 <style lang="scss" scoped>
 .logo-wrapper {
-  @apply bg-gray-200 p-2 mr-2 rounded-lg flex items-center justify-center;
+  @apply bg-nc-bg-gray-medium p-2 mr-2 rounded-lg flex items-center justify-center;
   width: 32px;
   height: 32px;
   font-size: 2rem;

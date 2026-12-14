@@ -3,33 +3,53 @@ import ErrorBoundary from './components/nc/ErrorBoundary.vue'
 
 const router = useRouter()
 
+useUpdateChecker()
+
 const route = router.currentRoute
 
+// Shared/public pages route external link clicks through the /leaving interstitial.
+watch(
+  () =>
+    isSharedBaseOrErdOrViewRoute(route.value) ||
+    isSharedDashboardRoute(route.value) ||
+    isSharedInterfaceRoute(route.value) ||
+    // Ambient embed is the builder preview on the user's own session, framed by the console.
+    (isInterfaceEmbedRoute(route.value) && route.value.query.ambient !== '1'),
+  (isShared) => addConfirmPageLeavingRedirectToWindow(!isShared),
+  { immediate: true },
+)
+
 const { showOnboardingFlow } = useOnboardingFlow()
+
+const { hideSharedBaseBtn } = storeToRefs(useConfigStore())
 
 const disableBaseLayout = computed(
   () => route.value.path.startsWith('/nc/view') || route.value.path.startsWith('/nc/form') || showOnboardingFlow.value,
 )
 
-const { isExperimentalFeatureModalOpen, initializeFeatures, isFeatureEnabled } = useBetaFeatureToggle()
+const { isExperimentalFeatureModalOpen, initializeFeatures } = useBetaFeatureToggle()
 
 initializeFeatures()
 
 useAntDvTheme()
 
-const isDarkModeEnabled = computed(() => isFeatureEnabled(FEATURE_FLAG.DARK_MODE))
+useBrandingApply()
 
-if (isDarkModeEnabled.value) {
-  useTheme()
-}
+const { isRtl } = useRtl()
 
-const { commandPalette, cmdData, cmdPlaceholder, activeScope, loadTemporaryScope } = useCommandPalette()
+const antDirection = computed(() => (isRtl.value ? 'rtl' : 'ltr'))
+
+const { commandPalette } = useCommandPalette()
 
 const { cmdK, cmdL, cmdJ, setActiveCmdView } = useCommand()
+
+const { user } = useGlobal()
 
 useUserSync()
 
 useRealtime()
+
+useUndoRedo()
 
 applyNonSelectable()
 
@@ -37,11 +57,43 @@ const { chatwootInit } = useProvideChatwoot()
 
 onMounted(() => {
   window.addEventListener('chatwoot:ready', chatwootInit)
+
+  if (route.value.query.hideSharedBaseBtn === 'true') {
+    hideSharedBaseBtn.value = true
+  }
 })
 
 onBeforeUnmount(() => {
   window.removeEventListener('chatwoot:ready', chatwootInit)
 })
+
+// Capture phase: editors such as Monaco (scripts) bind Cmd+K/L/J and stop them bubbling.
+// Propagation is left alone so editors that use the keys still see them. An open Cmd+L
+// cycles on its own Cmd+L, so only opening happens here.
+useEventListener(
+  document,
+  'keydown',
+  (e: KeyboardEvent) => {
+    const cmdOrCtrl = isMac() ? e.metaKey : e.ctrlKey
+    if (!cmdOrCtrl || e.altKey || !user.value) return
+
+    const key = e.key.toLowerCase()
+    if (key === 'k' && !e.shiftKey) {
+      e.preventDefault()
+      setActiveCmdView('cmd-k')
+    } else if (key === 'l' && !cmdL.value) {
+      e.preventDefault()
+      setActiveCmdView('cmd-l')
+    } else if (key === 'j' && !e.shiftKey) {
+      // Rich-text editors bind Mod-J to insert a link; ProseMirror ignores default-prevented keys.
+      if (e.target instanceof Element && e.target.closest('.ProseMirror')) return
+      e.preventDefault()
+      if (cmdJ.value) cmdJ.value = false
+      else setActiveCmdView('cmd-j')
+    }
+  },
+  { capture: true },
+)
 
 useEventListener(document, 'keydown', async (e: KeyboardEvent) => {
   const cmdOrCtrl = isMac() ? e.metaKey : e.ctrlKey
@@ -52,10 +104,6 @@ useEventListener(document, 'keydown', async (e: KeyboardEvent) => {
         if (!['input', 'textarea'].includes((e.target as any).nodeName.toLowerCase())) {
           e.preventDefault()
         }
-        break
-      case 'k':
-        e.preventDefault()
-        commandPalette.value?.open?.()
         break
       case 'l':
         e.preventDefault()
@@ -92,12 +140,6 @@ if (typeof window !== 'undefined') {
   window.__ncvue = true
 }
 
-function onScope(scope: string) {
-  if (scope === 'root' && isEeUI) {
-    loadTemporaryScope({ scope: 'root', data: {} })
-  }
-}
-
 // ref: https://github.com/vuejs/vue-cli/issues/7431#issuecomment-1793385162
 // Stop error resizeObserver
 const debounce = (callback: (...args: any[]) => void, delay: number) => {
@@ -121,7 +163,7 @@ const _ = (window as any).ResizeObserver
 </script>
 
 <template>
-  <a-config-provider>
+  <a-config-provider :direction="antDirection">
     <NuxtLayout :name="disableBaseLayout ? false : 'base'">
       <ErrorBoundary>
         <NuxtPage :key="key" :transition="false" />
@@ -134,22 +176,20 @@ const _ = (window as any).ResizeObserver
       <!-- Page Loading Indicator -->
       <NcNuxtLoadingIndicator />
 
-      <!-- Command Menu -->
-      <CmdK
-        ref="commandPalette"
-        v-model:open="cmdK"
-        :scope="activeScope.scope"
-        :data="cmdData"
-        :placeholder="cmdPlaceholder"
-        :load-temporary-scope="loadTemporaryScope"
-        :set-active-cmd-view="setActiveCmdView"
-        @scope="onScope"
-      />
+      <!-- Command Menu. Keyed by user: sign-out disposes the Pinia stores these hold, so a new user remounts them. -->
+      <CmdK :key="user?.id" ref="commandPalette" v-model:open="cmdK" :set-active-cmd-view="setActiveCmdView" />
       <!-- Recent Views. Cycles through recently visited Views -->
-      <CmdL v-model:open="cmdL" :set-active-cmd-view="setActiveCmdView" />
+      <CmdL :key="user?.id" v-model:open="cmdL" :set-active-cmd-view="setActiveCmdView" />
       <!-- Documentation. Integrated NocoDB Docs directly inside the Product -->
       <CmdJ v-model:open="cmdJ" :set-active-cmd-view="setActiveCmdView" />
       <DashboardFeatureExperimentation v-model:value="isExperimentalFeatureModalOpen" />
     </div>
   </ErrorBoundary>
+
+  <LazyDashboardThemeConfig />
+  <LazyChatPanel />
+  <LazyChatFab />
+  <LazyTourHost />
+  <!-- `?mcp` opens the AI setup dialog over any page (EE). -->
+  <LazyConnectAiHost />
 </template>

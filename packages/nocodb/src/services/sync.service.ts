@@ -5,6 +5,14 @@ import { AppHooksService } from '~/services/app-hooks/app-hooks.service';
 import { NcError } from '~/helpers/catchError';
 import { PagedResponseImpl } from '~/helpers/PagedResponse';
 import { Base, SyncSource } from '~/models';
+import { maskSyncDetails, SYNC_SECRET_MASK } from '~/models/SyncSource';
+
+const maskDetails = (sync: SyncSource) => {
+  if (sync?.details?.apiKey) {
+    sync.details = maskSyncDetails(sync.details);
+  }
+  return sync;
+};
 
 @Injectable()
 export class SyncService {
@@ -14,9 +22,9 @@ export class SyncService {
     context: NcContext,
     param: { baseId: string; sourceId?: string },
   ) {
-    return new PagedResponseImpl(
-      await SyncSource.list(context, param.baseId, param.sourceId),
-    );
+    const list = await SyncSource.list(context, param.baseId, param.sourceId);
+
+    return new PagedResponseImpl(list.map(maskDetails));
   }
 
   async syncCreate(
@@ -39,12 +47,12 @@ export class SyncService {
     });
 
     this.appHooksService.emit(AppEvents.SYNC_SOURCE_CREATE, {
-      syncSource: sync,
+      syncSource: maskDetails(new SyncSource({ ...sync })),
       req: param.req,
       context,
     });
 
-    return sync;
+    return maskDetails(new SyncSource({ ...sync }));
   }
 
   async syncDelete(
@@ -54,13 +62,13 @@ export class SyncService {
     const syncSource = await SyncSource.get(context, param.syncId);
 
     if (!syncSource) {
-      NcError.badRequest('Sync source not found');
+      NcError.get(context).badRequest('Sync source not found');
     }
 
     const res = await SyncSource.delete(context, param.syncId);
 
     this.appHooksService.emit(AppEvents.SYNC_SOURCE_DELETE, {
-      syncSource,
+      syncSource: maskDetails(new SyncSource({ ...syncSource })),
       req: param.req,
       context,
     });
@@ -78,21 +86,26 @@ export class SyncService {
     const syncSource = await SyncSource.get(context, param.syncId);
 
     if (!syncSource) {
-      NcError.badRequest('Sync source not found');
+      NcError.get(context).badRequest('Sync source not found');
     }
 
-    const res = await SyncSource.update(
-      context,
-      param.syncId,
-      param.syncPayload,
-    );
+    let syncPayload = param.syncPayload;
+
+    if (syncPayload?.details?.apiKey === SYNC_SECRET_MASK) {
+      syncPayload = {
+        ...syncPayload,
+        details: { ...syncPayload.details, apiKey: syncSource.details?.apiKey },
+      };
+    }
+
+    const res = await SyncSource.update(context, param.syncId, syncPayload);
 
     this.appHooksService.emit(AppEvents.SYNC_SOURCE_UPDATE, {
-      syncSource,
+      syncSource: maskDetails(new SyncSource({ ...syncSource })),
       req: param.req,
       context,
     });
 
-    return res;
+    return maskDetails(res);
   }
 }

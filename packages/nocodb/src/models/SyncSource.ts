@@ -1,9 +1,63 @@
+import { Logger } from '@nestjs/common';
 import type { NcContext } from '~/interface/config';
 import User from '~/models/User';
 import { NcError } from '~/helpers/catchError';
 import Noco from '~/Noco';
 import { extractProps } from '~/helpers/extractProps';
 import { MetaTable } from '~/utils/globals';
+import { isReplay } from '~/helpers/replayScope';
+import { decryptPropIfRequired, encryptPropIfRequired } from '~/utils';
+import { sha256Hex } from '~/helpers/sha256';
+
+const logger = new Logger('SyncSource');
+
+// Rows written before encryption hold plain JSON, so anything that parses is
+// read as-is and the rest is ciphertext.
+const parseDetails = (details: unknown) => {
+  if (!details || typeof details !== 'string') return details;
+
+  try {
+    return JSON.parse(details);
+  } catch {}
+
+  try {
+    return decryptPropIfRequired({ data: { details }, prop: 'details' });
+  } catch {
+    logger.warn('Failed to decrypt sync source details');
+    return null;
+  }
+};
+
+// Stands in for the Airtable token in every copy that leaves the row; saved back, it keeps the token.
+export const SYNC_SECRET_MASK = '********';
+
+// Recorded sandbox edits carry the mask plus this short hash of the token they typed.
+export const SYNC_TOKEN_FINGERPRINT = '__nc_recorded_token_fp';
+
+export const syncTokenFingerprint = (token: string) =>
+  sha256Hex(token).slice(0, 12);
+
+const serializeDetails = (details: unknown) => {
+  if (details && typeof details === 'object') {
+    const { [SYNC_TOKEN_FINGERPRINT]: _fp, ...rest } = details as Record<
+      string,
+      unknown
+    >;
+    details = rest;
+  }
+  return encryptPropIfRequired({ data: { details }, prop: 'details' });
+};
+
+export const maskSyncDetails = <T extends { apiKey?: unknown } | undefined>(
+  details: T,
+): T => (details?.apiKey ? { ...details, apiKey: SYNC_SECRET_MASK } : details);
+
+// Stored details are free-form: pass on only the fields the import job reads.
+// The token stays out; the processor reads it from the sync source.
+export const atImportJobOptions = (details?: Record<string, unknown>) => {
+  const { shareId, appId, options } = details ?? {};
+  return { shareId, appId, options };
+};
 
 export default class SyncSource {
   id?: string;
@@ -36,12 +90,9 @@ export default class SyncSource {
       MetaTable.SYNC_SOURCE,
       syncSourceId,
     );
-    if (syncSource.details && typeof syncSource.details === 'string') {
-      try {
-        syncSource.details = JSON.parse(syncSource.details);
-      } catch {}
-    }
-    return syncSource && new SyncSource(syncSource);
+    if (!syncSource) return null;
+    syncSource.details = parseDetails(syncSource.details);
+    return new SyncSource(syncSource);
   }
 
   static async list(
@@ -66,11 +117,7 @@ export default class SyncSource {
     );
 
     for (const syncSource of syncSources) {
-      if (syncSource.details && typeof syncSource.details === 'string') {
-        try {
-          syncSource.details = JSON.parse(syncSource.details);
-        } catch {}
-      }
+      syncSource.details = parseDetails(syncSource.details);
     }
     return syncSources?.map((h) => new SyncSource(h));
   }
@@ -81,7 +128,6 @@ export default class SyncSource {
     ncMeta = Noco.ncMeta,
   ) {
     const insertObj = extractProps(syncSource, [
-      'id',
       'title',
       'type',
       'details',
@@ -90,8 +136,13 @@ export default class SyncSource {
       'fk_user_id',
     ]);
 
-    if (insertObj.details && typeof insertObj.details === 'object') {
-      insertObj.details = JSON.stringify(insertObj.details);
+    // Replay-only: preserve sandbox / undo-redo entity ID for idempotent merge.
+    if (isReplay() && syncSource.id) {
+      insertObj.id = syncSource.id;
+    }
+
+    if (insertObj.details) {
+      insertObj.details = serializeDetails(insertObj.details);
     }
 
     const { id } = await ncMeta.metaInsert2(
@@ -111,18 +162,14 @@ export default class SyncSource {
     ncMeta = Noco.ncMeta,
   ) {
     const updateObj = extractProps(syncSource, [
-      'id',
       'title',
       'type',
       'details',
-      'deleted',
       'order',
-      'base_id',
-      'source_id',
     ]);
 
-    if (updateObj.details && typeof updateObj.details === 'object') {
-      updateObj.details = JSON.stringify(updateObj.details);
+    if (updateObj.details) {
+      updateObj.details = serializeDetails(updateObj.details);
     }
 
     // set meta

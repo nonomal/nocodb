@@ -5,14 +5,26 @@ import type { SourceType } from 'nocodb-sdk'
 const router = useRouter()
 const route = router.currentRoute
 
+// The HTML shell doesn't prefetch async chunks, so load the table screen once the browser is idle.
+// Params are read now: by idle time the user may have left this route.
+const { typeOrId, baseId } = route.value.params
+onNuxtReady(() => {
+  if (!typeOrId || !baseId) return
+  preloadRouteComponents(
+    {
+      name: 'index-typeOrId-baseId-index-index-viewId-viewTitle',
+      params: { typeOrId, baseId, viewId: '_' },
+    },
+    router,
+  )
+})
+
 const baseStore = useBase()
 const { base, sources, isSharedBase } = storeToRefs(baseStore)
 
 const tablesStore = useTablesStore()
 const { openTable } = tablesStore
 const { activeTables } = storeToRefs(tablesStore)
-
-const { isMobileMode } = useGlobal()
 
 const { files, reset } = useFileDialog()
 
@@ -123,7 +135,7 @@ function openQuickImportDialog(type: QuickImportTypes, file: File) {
 }
 
 const hideProjectViewPage = computed(() => {
-  return isSharedBase.value || isMobileMode.value
+  return isSharedBase.value
 })
 
 const showEmptySkeleton = ref(true)
@@ -145,9 +157,18 @@ watch(
     () => isSharedBase.value,
     () => activeTables.value.length,
     () => isUIAllowed('projectOverviewTab'),
-    () => route.value.query.page,
+    () => route.value.query.openTable === 'true',
+    () => !!resolveBaseSettingsTab(route.value.query.settings),
   ],
-  ([newIsSharedBase, newActiveTablesLength, isOverviewTabVisible, newPage]) => {
+  ([newIsSharedBase, newActiveTablesLength, isOverviewTabVisible, newOpenTable, isSettingsOpen]) => {
+    // Base settings is an overlay carried by `?settings=`, and opening a table
+    // navigates by path with no query — auto-opening one here would strip the
+    // param and close the modal before it ever painted. Hold until it closes.
+    if (isSettingsOpen) {
+      hideEmptySkeleton()
+      return
+    }
+
     // If no tables are active or if new sidebar is not enabled then return
     if (!newActiveTablesLength || !activeTables.value[0]?.base_id) {
       hideEmptySkeleton()
@@ -155,12 +176,12 @@ watch(
     }
 
     // If page is defined or overview tab is visible then return
-    if (!newIsSharedBase && (newPage || isOverviewTabVisible)) {
+    if (!newIsSharedBase && isOverviewTabVisible && !newOpenTable) {
       hideEmptySkeleton()
       return
     }
 
-    openTable(activeTables.value[0]!, true, extractAiBaseCreateQueryParams(route.value.query))
+    openTable(activeTables.value[0]!, true)
   },
   {
     immediate: true,

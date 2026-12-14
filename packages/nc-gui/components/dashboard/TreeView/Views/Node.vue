@@ -1,12 +1,14 @@
 <script lang="ts" setup>
 import { type TableType, ViewLockType, type ViewType, type ViewTypes } from 'nocodb-sdk'
 import type { WritableComputedRef } from '@vue/reactivity'
-import { LockType, isDefaultBase } from '#imports'
+import { LockType } from '#imports'
 
 interface Props {
   view: ViewType
   table: TableType
   onValidate: (view: ViewType) => boolean | string
+  isDragging?: boolean
+  isInSection?: boolean
 }
 
 interface Emits {
@@ -14,7 +16,7 @@ interface Emits {
 
   (event: 'selectIcon', icon: string): void
 
-  (event: 'changeView', view: Record<string, any>): void
+  (event: 'changeView', view: Record<string, any>, newTab?: boolean): void
 
   (event: 'rename', view: ViewType, title: string | undefined): void
 
@@ -30,17 +32,13 @@ const props = defineProps<Props>()
 
 const emits = defineEmits<Emits>()
 
-const vModel = useVModel(props, 'view', emits) as WritableComputedRef<
-  ViewType & { alias?: string; is_default: boolean; created_by?: string }
->
+const vModel = useVModel(props, 'view', emits) as WritableComputedRef<ViewType & { alias?: string; created_by?: string }>
 
 const { $e } = useNuxtApp()
 
 const { t } = useI18n()
 
 const { isMobileMode, user } = useGlobal()
-
-const { isUIAllowed } = useRoles()
 
 const base = inject(ProjectInj, ref())
 
@@ -60,18 +58,46 @@ provide(MetaInj, injectedTable)
 
 const isLocked = inject(IsLockedInj, ref(false))
 
+// Shallow indent iff the owning table renders at the sidebar root, i.e. it
+// belongs to the base's own source — a single external source does not.
 const isDefaultBaseLocal = computed(() => {
-  if (base.value?.sources?.length === 1) return true
+  const ownSourceId = baseOwnSourceId(base.value?.sources)
+  return !!ownSourceId && vModel.value.source_id === ownSourceId
+})
 
-  const source = base.value?.sources?.find((b) => b.id === vModel.value.source_id)
-  if (!source) return false
+const { isRtl } = useRtl()
 
-  return isDefaultBase(source)
+/** Extra indent when the owning table sits inside a base-level section — the
+ *  table node provides it, and the views step in by the same amount so they
+ *  stay one level below their table. */
+const sectionIndentPx = inject(SidebarSectionIndentInj, ref(0))
+
+/**
+ * A table row renders a leading chevron on mobile only, which shifts its icon
+ * right by this much. View rows have no chevron, so without matching it they
+ * line up WITH the table icon instead of one level below it.
+ */
+const MOBILE_TABLE_CHEVRON_PX = 20
+
+/**
+ * Left indent by context, in px. A computed style rather than the utility
+ * classes this replaces, because both corrections are dynamic: the section
+ * offset is viewport-dependent (22px desktop, 12px mobile) and the chevron
+ * compensation applies only on mobile.
+ */
+const indentStyle = computed(() => {
+  const base = props.isInSection ? (isDefaultBaseLocal.value ? 54 : 82) : isDefaultBaseLocal.value ? 30 : 56
+
+  const padding = `${base + (isMobileMode.value ? MOBILE_TABLE_CHEVRON_PX : 0) + sectionIndentPx.value}px`
+
+  return isRtl.value ? { paddingRight: padding, paddingLeft: '0px' } : { paddingLeft: padding }
 })
 
 const { openViewDescriptionDialog: _openViewDescriptionDialog } = inject(TreeViewInj)!
 
 const input = ref<HTMLInputElement>()
+
+const emojiPickerRef = ref<HTMLElement>()
 
 const isDropdownOpen = ref(false)
 
@@ -90,6 +116,8 @@ const isViewOwner = computed(() => {
   return vModel.value?.owned_by === user.value?.id
 })
 
+const { canModifyView } = usePersonalViewPermissions(vModel)
+
 const idUserMap = computed(() => {
   return (basesUser.value.get(base.value?.id) || []).reduce((acc, user) => {
     acc[user.id] = user
@@ -103,13 +131,13 @@ const onClick = useDebounceFn(() => {
   emits('changeView', vModel.value)
 }, 250)
 
-const handleOnClick = () => {
+const handleOnClick = (e?: MouseEvent) => {
   if (isEditing.value || isStopped.value) return
 
   const cmdOrCtrl = isMac() ? metaKey.value : control.value
 
-  if (cmdOrCtrl) {
-    emits('changeView', vModel.value)
+  if (cmdOrCtrl || isNewTabClick(e)) {
+    emits('changeView', vModel.value, true)
   } else {
     onClick()
   }
@@ -124,7 +152,7 @@ const focusInput = () => {
 
 /** Enable editing view name on dbl click */
 function onDblClick() {
-  if (isMobileMode.value || !isUIAllowed('viewCreateOrEdit')) return
+  if (isMobileMode.value || !canModifyView.value) return
 
   if (!isEditing.value) {
     isEditing.value = true
@@ -169,9 +197,12 @@ onKeyStroke('Enter', (event) => {
 })
 
 const onRenameMenuClick = () => {
-  if (isMobileMode.value || !isUIAllowed('viewCreateOrEdit')) return
+  if (isMobileMode.value || !canModifyView.value) return
 
   if (!isEditing.value) {
+    // close dropdown when rename menu is clicked and show inline view rename input
+    isDropdownOpen.value = false
+
     isEditing.value = true
     _title.value = vModel.value.title
     $e('c:view:rename', { view: vModel.value?.type })
@@ -180,6 +211,13 @@ const onRenameMenuClick = () => {
       focusInput()
     })
   }
+}
+
+const onChangeIcon = () => {
+  isDropdownOpen.value = false
+  nextTick(() => {
+    emojiPickerRef.value?.querySelector<HTMLElement>('.nc-emoji')?.click()
+  })
 }
 
 /** Rename a view */
@@ -194,13 +232,13 @@ async function onRename() {
   const isValid = props.onValidate({ ...vModel.value, title: _title.value! })
 
   if (isValid !== true) {
-    message.error(isValid)
+    message.toast(isValid)
 
     onCancel()
     return
   }
 
-  if (vModel.value.title === '' || vModel.value.title === _title.value) {
+  if (vModel.value.title === '' || vModel.value.title?.trim() === _title.value) {
     onCancel()
     return
   }
@@ -254,7 +292,7 @@ const viewModeInfo = computed(() => {
         isViewOwner.value
           ? `(${t('general.you')})`
           : vModel.value?.owned_by && idUserMap.value[vModel.value.owned_by]
-          ? `(${idUserMap.value[vModel.value.owned_by]?.display_name || idUserMap.value[vModel.value.owned_by]?.email})`
+          ? `(${extractUserDisplayNameOrEmail(idUserMap.value[vModel.value.owned_by])})`
           : ''
       }`
     case ViewLockType.Locked:
@@ -278,67 +316,80 @@ const viewModeInfo = computed(() => {
 watch(isDropdownOpen, async () => {
   if (!isDropdownOpen.value) return
 
-  injectedTable.value = (await getMeta(table.value.id!)) as any
+  injectedTable.value = (await getMeta({ baseId: table.value.base_id!, tableIdOrTitle: table.value.id! })) as any
 })
 </script>
 
 <template>
-  <a-menu-item
-    class="nc-sidebar-node !min-h-7 !max-h-7 !my-0.5 select-none group text-nc-content-gray-subtle !flex !items-center hover:(!bg-nc-bg-gray-medium !text-nc-content-gray-subtle) cursor-pointer"
-    :class="{
-      '!pl-7.5 !xs:(pl-7.5)': isDefaultBaseLocal,
-      '!pl-14': !isDefaultBaseLocal,
-    }"
+  <div
+    class="nc-sidebar-node !min-h-7 !max-h-7 !my-0.5 select-none group text-nc-content-gray-subtle text-bodyDefaultSm !flex !items-center hover:(!bg-nc-bg-gray-medium !text-nc-content-gray) cursor-pointer"
+    :style="indentStyle"
     :data-testid="`view-sidebar-view-${vModel.alias || vModel.title}`"
     @click.prevent="handleOnClick"
+    @auxclick.middle.prevent="handleOnClick"
   >
     <NcTooltip
       :tooltip-style="{ width: '240px', zIndex: '1049' }"
       :overlay-inner-style="{ width: '240px' }"
+      :mouse-enter-delay="0.5"
+      class="w-full"
       trigger="hover"
       placement="right"
-      :disabled="isEditing || isDropdownOpen || !showViewNodeTooltip"
+      :disabled="isEditing || isDropdownOpen || !showViewNodeTooltip || isMobileMode || isDragging"
     >
       <template #title>
         <div class="flex flex-col gap-3">
           <div>
-            <div class="text-[10px] leading-[14px] text-nc-content-brand-hover uppercase mb-1">{{ $t('labels.viewName') }}</div>
+            <div class="text-[10px] leading-[14px] text-nc-content-brand-hover dark:text-nc-content-gray-muted uppercase mb-1">
+              {{ $t('labels.viewName') }}
+            </div>
             <div class="text-small leading-[18px]">{{ vModel.alias || vModel.title }}</div>
             <div class="mt-1 text-xs whitespace-pre-wrap break-words">{{ vModel.description }}</div>
           </div>
 
           <div v-if="vModel?.created_by && idUserMap[vModel?.created_by]">
-            <div class="text-[10px] leading-[14px] text-nc-content-brand-hover uppercase mb-1">{{ $t('labels.createdBy') }}</div>
+            <div class="text-[10px] leading-[14px] text-nc-content-brand-hover dark:text-nc-content-gray-muted uppercase mb-1">
+              {{ $t('labels.createdBy') }}
+            </div>
             <div class="text-xs">
               {{
                 idUserMap[vModel?.created_by]?.id === user?.id
                   ? $t('general.you')
-                  : idUserMap[vModel?.created_by]?.display_name || idUserMap[vModel?.created_by]?.email
+                  : extractUserDisplayNameOrEmail(idUserMap[vModel?.created_by])
               }}
             </div>
           </div>
           <div>
-            <div class="text-[10px] leading-[14px] text-nc-content-brand-hover uppercase mb-1">{{ $t('labels.viewMode') }}</div>
+            <div class="text-[10px] leading-[14px] text-nc-content-brand-hover dark:text-nc-content-gray-muted uppercase mb-1">
+              {{ $t('labels.viewMode') }}
+            </div>
             <div class="text-xs flex items-start gap-2">
               {{ viewModeInfo }}
             </div>
           </div>
         </div>
       </template>
-      <div v-e="['a:view:open', { view: vModel.type }]" class="text-sm flex items-center w-full gap-1" data-testid="view-item">
+      <div
+        v-e="['a:view:open', { view: vModel.type }]"
+        class="text-bodyDefaultSm font-medium flex items-center w-full gap-1"
+        data-testid="view-item"
+      >
+        <!-- pointer-events-none is intentional — icon changes are triggered via the
+             "Change Icon" context menu item which programmatically opens the picker. -->
         <div
+          ref="emojiPickerRef"
           v-e="['c:view:emoji-picker']"
-          class="flex min-w-6"
+          class="flex min-w-6 pointer-events-none"
           :data-testid="`view-sidebar-drag-handle-${vModel.alias || vModel.title}`"
           @mouseenter="showViewNodeTooltip = false"
           @mouseleave="showViewNodeTooltip = true"
         >
           <LazyGeneralEmojiPicker
-            class="nc-table-icon"
+            class="nc-view-icon-parent"
             :emoji="props.view?.meta?.icon"
             size="small"
             :clearable="true"
-            :readonly="isMobileMode || !isUIAllowed('viewCreateOrEdit')"
+            :readonly="isLocked || isMobileMode || !canModifyView"
             @emoji-selected="emits('selectIcon', $event)"
           >
             <template #default>
@@ -351,9 +402,10 @@ watch(isDropdownOpen, async () => {
           v-if="isEditing"
           ref="input"
           v-model:value="_title"
+          :maxlength="255"
           class="!bg-transparent !pr-1.5 !flex-1 mr-4 !rounded-md !h-6 animate-sidebar-node-input-padding"
           :class="{
-            '!font-semibold !text-nc-content-brand-disabled': activeView?.id === vModel.id,
+            '!font-medium !text-nc-content-brand-disabled': activeView?.id === vModel.id,
           }"
           :style="{
             fontWeight: 'inherit',
@@ -374,7 +426,7 @@ watch(isDropdownOpen, async () => {
           <div
             data-testid="sidebar-view-title"
             :class="{
-              'font-semibold text-nc-content-brand-disabled': activeView?.id === vModel.id,
+              'font-medium text-nc-content-brand-disabled': activeView?.id === vModel.id,
             }"
             :style="{ wordBreak: 'keep-all', whiteSpace: 'nowrap', display: 'inline' }"
             @dblclick.stop="onDblClick"
@@ -382,9 +434,26 @@ watch(isDropdownOpen, async () => {
             {{ vModel.alias || vModel.title }}
           </div>
         </NcTooltip>
-        <div v-if="!isEditing && [LockType.Locked, ViewLockType.Personal].includes(vModel?.lock_type)" class="flex-1 flex">
+        <div v-if="!isEditing && [LockType.Locked, ViewLockType.Personal].includes(vModel?.lock_type)" class="flex-1 flex mx-0.5">
+          <div
+            v-if="vModel.lock_type === ViewLockType.Personal && vModel.owned_by && idUserMap[vModel.owned_by]"
+            class="flex items-center justify-center"
+          >
+            <GeneralUserIcon
+              :user="idUserMap[vModel.owned_by]"
+              :initials-length="1"
+              size="auto"
+              class="flex-none !h-[14px] !min-h-[14px]"
+              :class="{
+                '!text-[8px]': !parseProp(idUserMap[vModel.owned_by]?.meta).iconType,
+                '!text-tiny': parseProp(idUserMap[vModel.owned_by]?.meta).iconType,
+              }"
+            />
+          </div>
+
           <component
             :is="viewLockIcons[vModel.lock_type].icon"
+            v-else
             class="ml-1 flex-none w-3.5 h-3.5"
             :class="{
               'text-nc-brand-400': vModel?.lock_type === ViewLockType.Personal && isViewOwner,
@@ -396,6 +465,7 @@ watch(isDropdownOpen, async () => {
         <template v-if="!isEditing && !isLocked">
           <NcTooltip
             v-if="vModel.description?.length"
+            overlay-class-name="nc-tooltip-scrollable"
             placement="bottom"
             @mouseenter="showViewNodeTooltip = false"
             @mouseleave="showViewNodeTooltip = true"
@@ -424,7 +494,7 @@ watch(isDropdownOpen, async () => {
               @mouseenter="showViewNodeTooltip = false"
               @mouseleave="showViewNodeTooltip = true"
             >
-              <GeneralIcon icon="threeDotHorizontal" class="text-xl w-4.75" />
+              <GeneralIcon icon="threeDotHorizontal" class="w-4 h-4" />
             </NcButton>
 
             <template #overlay>
@@ -435,6 +505,7 @@ watch(isDropdownOpen, async () => {
                 in-sidebar
                 @close-modal="isDropdownOpen = false"
                 @rename="onRenameMenuClick"
+                @change-icon="onChangeIcon"
                 @delete="onDelete"
                 @description-update="openViewDescriptionDialog(vModel)"
               />
@@ -443,5 +514,5 @@ watch(isDropdownOpen, async () => {
         </template>
       </div>
     </NcTooltip>
-  </a-menu-item>
+  </div>
 </template>

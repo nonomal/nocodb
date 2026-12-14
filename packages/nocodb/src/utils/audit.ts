@@ -2,8 +2,11 @@ import {
   AuditV1OperationTypes,
   checkboxIconList,
   durationOptions,
+  isLinksOrLTAR,
   isSystemColumn,
   isVirtualCol,
+  ncHasProperties,
+  ncIsObject,
   ratingIconList,
   UITypes,
 } from 'nocodb-sdk';
@@ -22,6 +25,7 @@ import type {
   UpdatePayload,
 } from 'nocodb-sdk';
 import type { Request } from 'express';
+import type { LinkToAnotherRecordColumn } from '~/models';
 import { Column, Hook } from '~/models';
 import { Model, View } from '~/models';
 import { extractProps } from '~/helpers/extractProps';
@@ -44,6 +48,12 @@ export function fromEntries<T = any>(
   }, {} as { [key: string]: T });
 }
 
+// Properties that must never end up in nc_audit.details, regardless of which
+// emit path produced them. Stripped both by removeBlankPropsAndMask (top-level
+// payloads) and extractNonSystemProps (diffs), so any current or future audit
+// path is safe even if a service forgets to mask its event payload.
+const sensitiveProps = ['password'];
+
 /**
  * Removes blank properties from an object and optionally includes null values.
  * Masks excluded properties and predefined system properties.
@@ -65,18 +75,28 @@ export const removeBlankPropsAndMask = (
     'base_id',
     'source_id',
     'fk_workspace_id',
+    ...sensitiveProps,
   ];
 
   if (obj === null || obj === undefined) return obj;
 
   return fromEntries(
-    Object.entries(obj).filter(
-      ([key, value]) =>
+    Object.entries(obj).filter(([key, value]) => {
+      if (
+        ncIsObject(value) &&
+        Object.keys(value).length === 1 &&
+        ncHasProperties(value, 'isStale')
+      ) {
+        return false;
+      }
+
+      return (
         (includeNull || value !== null) &&
         value !== undefined &&
         (includeBlanks || value !== '') &&
-        (!excludedProps || !excludedProps.includes(key)),
-    ),
+        (!excludedProps || !excludedProps.includes(key))
+      );
+    }),
   );
 };
 
@@ -127,6 +147,7 @@ export function extractNonSystemProps<T>(
         return (
           (includeNulls || val !== null) &&
           !systemColumns.includes(key) &&
+          !sensitiveProps.includes(key) &&
           !additionalExcludeProps?.includes(key)
         );
       })
@@ -160,6 +181,7 @@ export async function generateAuditV1Payload<T = any>(
     source_id?: string;
     fk_model_id?: string;
     fk_workspace_id?: string;
+    fk_org_id?: string;
     row_id?: string;
   },
 ): Promise<AuditV1<T>> {
@@ -178,6 +200,59 @@ export async function generateAuditV1Payload<T = any>(
     )?.title;
   }
 
+  const triggeredVia = context?.triggered_via;
+  const detailsWithTrigger =
+    triggeredVia && details
+      ? { ...details, triggered_via: triggeredVia }
+      : details;
+
+  // Unconditional, unlike `triggered_via` above: a delete carries no details
+  // and is exactly the row you want attributed to a credential.
+  const detailsWithOrigin = req?.ncMcpProvenance
+    ? { ...detailsWithTrigger, mcp: req.ncMcpProvenance }
+    : detailsWithTrigger;
+
+  const actingAgent = req?.user?.acting_agent ?? context?.user?.acting_agent;
+  const detailsWithAgent = actingAgent
+    ? {
+        ...detailsWithOrigin,
+        // Id only: the title of a personal agent is private to its owner.
+        agent: { id: actingAgent.id },
+      }
+    : detailsWithOrigin;
+
+  // Ids only, like the agent: viewers read record history but can't list workflows.
+  const workflowOrigin =
+    req?.user?.workflow_origin ?? context?.user?.workflow_origin;
+  const detailsWithWorkflow = workflowOrigin?.workflow_id
+    ? {
+        ...detailsWithAgent,
+        workflow: {
+          id: workflowOrigin.workflow_id,
+          ...(workflowOrigin.execution_id
+            ? { execution_id: workflowOrigin.execution_id }
+            : {}),
+        },
+      }
+    : detailsWithAgent;
+
+  // Set only by a verified button run (script token or server-side AI write).
+  const buttonOrigin = req?.user?.button_origin;
+  const detailsWithButton = buttonOrigin?.id
+    ? {
+        ...detailsWithWorkflow,
+        button: {
+          id: buttonOrigin.id,
+          ...(buttonOrigin.script_id
+            ? { script_id: buttonOrigin.script_id }
+            : {}),
+          ...(buttonOrigin.execution_id
+            ? { execution_id: buttonOrigin.execution_id }
+            : {}),
+        },
+      }
+    : detailsWithWorkflow;
+
   return {
     user: req?.user?.email,
     ip: req?.ip,
@@ -185,14 +260,18 @@ export async function generateAuditV1Payload<T = any>(
     user_agent: req?.headers?.['user-agent'],
     fk_workspace_id:
       params.fk_workspace_id ?? context?.workspace_id ?? req?.ncWorkspaceId,
+    fk_org_id: params.fk_org_id,
     base_id: params.base_id ?? context?.base_id ?? req?.ncBaseId,
     source_id: params.source_id ?? context?.source_id ?? req?.ncSourceId,
     fk_model_id: params.fk_model_id ?? context?.fk_model_id,
     row_id: context?.row_id ?? params.row_id,
     op_type: opType,
-    details,
+    details: detailsWithButton,
     version: 1,
     fk_parent_id: id === req?.ncParentAuditId ? null : req?.ncParentAuditId,
+    // For anonymous public submissions, preserve which shared view/form the
+    // request came through so the (ANONYMOUS_USER) actor is still traceable.
+    fk_ref_id: req?.ncSharedViewId,
     id,
   };
 }
@@ -233,6 +312,18 @@ const extractReqPropsFromColOpt = (colOptions: ColumnType['colOptions']) => {
   }, {});
 };
 
+// A select cell is normally a string (or an array once split), but a numeric
+// option title arrives from the API as a number — and `.includes` on it threw,
+// failing the request *after* the row was written (public forms then retried
+// and duplicated it).
+const cellReferencesOption = (value: unknown, optionTitle: string) => {
+  if (Array.isArray(value)) return value.includes(optionTitle);
+  if (value === null || value === undefined || typeof value === 'object') {
+    return false;
+  }
+  return String(value).includes(optionTitle);
+};
+
 /**
  * Extracts metadata for a column to render in audit logs.
  * Handles specific column types such as MultiSelect and SingleSelect,
@@ -243,7 +334,7 @@ const extractReqPropsFromColOpt = (colOptions: ColumnType['colOptions']) => {
  * @returns An object containing extracted metadata and formatted column options.
  */
 export const extractColMetaForAudit = (column: ColumnType, datas?: any[]) => {
-  const colOptions = column.colOptions as SelectOptionsType;
+  let colOptions = column.colOptions as SelectOptionsType;
   switch (
     column.uidt ||
     (column as unknown as { field_type?: string }).field_type
@@ -255,18 +346,24 @@ export const extractColMetaForAudit = (column: ColumnType, datas?: any[]) => {
     case UITypes.SingleSelect:
       {
         if (colOptions?.options?.length) {
-          colOptions.options = colOptions.options
-            .filter((opt) => {
-              return (
-                !datas?.length ||
-                datas.some((d) => d[column.title]?.includes(opt.title))
-              );
-            })
-            .map((opt) => ({
-              id: opt.id,
-              title: opt.title,
-              color: opt.color,
-            }));
+          // copy: the column is shared by every row of a bulk insert
+          colOptions = {
+            ...colOptions,
+            options: colOptions.options
+              .filter((opt) => {
+                return (
+                  !datas?.length ||
+                  datas.some((d) =>
+                    cellReferencesOption(d[column.title], opt.title),
+                  )
+                );
+              })
+              .map((opt) => ({
+                id: opt.id,
+                title: opt.title,
+                color: opt.color,
+              })),
+          };
         }
       }
       break;
@@ -282,6 +379,27 @@ export const extractColMetaForAudit = (column: ColumnType, datas?: any[]) => {
           : undefined,
       } as ColumnType)
     : undefined;
+};
+
+// The far side of a link may be in another base. The passed column may be a
+// plain object with colOptions unloaded, so prefer the saved link column.
+const getLinkRefContext = async (
+  context: NcContext,
+  linkColumn: ColumnType & { fk_related_base_id?: string },
+): Promise<NcContext> => {
+  const savedLink = linkColumn?.id
+    ? await Column.get(context, { colId: linkColumn.id })
+    : null;
+  if (savedLink && isLinksOrLTAR(savedLink)) {
+    const relation = await savedLink.getColOptions<LinkToAnotherRecordColumn>();
+    if (relation) return relation.getRelContext().refContext;
+  }
+  const relatedBaseId =
+    linkColumn?.fk_related_base_id ||
+    (linkColumn?.colOptions as LinkToAnotherRecordType)?.fk_related_base_id;
+  return relatedBaseId && relatedBaseId !== context.base_id
+    ? { ...context, base_id: relatedBaseId }
+    : context;
 };
 
 /**
@@ -347,9 +465,21 @@ export const extractRefColumnIfFound = async ({
     const lookupColumnId =
       column.fk_lookup_column_id || column.colOptions?.fk_lookup_column_id;
 
-    const lookupTable = await Model.get(context, linkField.fk_model_id);
+    const lookupTable = linkField?.fk_model_id
+      ? await Model.get(context, linkField.fk_model_id)
+      : null;
 
-    const lookupColumn = await Column.get(context, { colId: lookupColumnId });
+    const lookupColumn = await Column.get(
+      await getLinkRefContext(
+        context,
+        linkField ?? {
+          id:
+            column.fk_relation_column_id ||
+            column.colOptions?.fk_relation_column_id,
+        },
+      ),
+      { colId: lookupColumnId },
+    );
 
     return {
       link_field_id: linkField?.id,
@@ -376,9 +506,21 @@ export const extractRefColumnIfFound = async ({
     const rollupColumnId =
       column.fk_rollup_column_id || column.colOptions?.fk_rollup_column_id;
 
-    const rollupTable = await Model.get(context, linkField.fk_model_id);
+    const rollupTable = linkField?.fk_model_id
+      ? await Model.get(context, linkField.fk_model_id)
+      : null;
 
-    const rollupColumn = await Column.get(context, { colId: rollupColumnId });
+    const rollupColumn = await Column.get(
+      await getLinkRefContext(
+        context,
+        linkField ?? {
+          id:
+            column.fk_relation_column_id ||
+            column.colOptions?.fk_relation_column_id,
+        },
+      ),
+      { colId: rollupColumnId },
+    );
 
     return {
       link_field_id: linkField?.id,
@@ -397,12 +539,10 @@ export const extractRefColumnIfFound = async ({
   }
 
   // if Links / LTAR column extract the ref table title and column title
-  if (
-    column.uidt === UITypes.Links ||
-    column.uidt === UITypes.LinkToAnotherRecord
-  ) {
+  if (isLinksOrLTAR(column)) {
+    const refContext = await getLinkRefContext(context, column);
     const refTable = await Model.get(
-      context,
+      refContext,
       column.child_id ||
         (column?.colOptions as LinkToAnotherRecordType)?.fk_related_model_id,
     );
@@ -412,7 +552,7 @@ export const extractRefColumnIfFound = async ({
     // extract child view info if defined
     if (column.fk_child_view_id || column.child_view_id) {
       const childView = await View.get(
-        context,
+        refContext,
         column.fk_child_view_id || column.child_view_id,
       );
 
@@ -454,7 +594,7 @@ export const additionalExcludePropsForCol = (_uidt) => [
 
 const metaAliasMap = {
   allowCSVDownload: 'allow_csv_download',
-  isLocaleString: 'locale_string',
+  separator: 'separator',
   duration: 'duration_format',
   is12hrFormat: '12hr_format',
   fk_cover_image_object_fit: 'cover_image_object_fit',
@@ -524,9 +664,8 @@ export const extractViewRelatedProps = async ({
     Array.isArray(view.calendar_range) &&
     view.calendar_range.length
   ) {
-    const columns = await (
-      await Model.get(context, view.fk_model_id)
-    ).getColumns(context);
+    const model = await Model.get(context, view.fk_model_id);
+    const columns = model ? await model.getColumns() : null;
     if (columns) {
       result.calendar_range = view.calendar_range.map(
         (range: { fk_from_column_id: string; fk_to_column_id: string }) => {
@@ -544,6 +683,61 @@ export const extractViewRelatedProps = async ({
         },
       );
     }
+  }
+
+  if ((view as { fk_prefix_column_id?: string }).fk_prefix_column_id) {
+    const prefixCol = await Column.get(context, {
+      colId: (view as { fk_prefix_column_id: string }).fk_prefix_column_id,
+    });
+    result.prefix_field_id = prefixCol?.id;
+    result.prefix_field_title = prefixCol?.title;
+    result.fk_prefix_column_id = undefined;
+  }
+
+  // extract list view level column references
+  if (Array.isArray(view.levels) && view.levels.length) {
+    result.levels = await Promise.all(
+      view.levels.map(
+        async (level: {
+          fk_model_id?: string;
+          fk_link_column_id?: string;
+          fk_self_link_column_id?: string;
+          level?: number;
+          enable_nested_records?: any;
+          wrap_headers?: any;
+        }) => {
+          const levelResult: Record<string, any> = {
+            level: level.level,
+            enable_nested_records: level.enable_nested_records,
+            wrap_headers: level.wrap_headers,
+          };
+
+          if (level.fk_model_id) {
+            const model = await Model.get(context, level.fk_model_id);
+            levelResult.model_id = model?.id;
+            levelResult.model_title = model?.title;
+          }
+
+          if (level.fk_link_column_id) {
+            const col = await Column.get(context, {
+              colId: level.fk_link_column_id,
+            });
+            levelResult.link_field_id = col?.id;
+            levelResult.link_field_title = col?.title;
+          }
+
+          if (level.fk_self_link_column_id) {
+            const col = await Column.get(context, {
+              colId: level.fk_self_link_column_id,
+            });
+            levelResult.self_link_field_id = col?.id;
+            levelResult.self_link_field_title = col?.title;
+          }
+
+          return levelResult;
+        },
+      ),
+    );
   }
 
   return result;

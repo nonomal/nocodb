@@ -15,6 +15,8 @@ const { showNull } = useGlobal()
 
 const column = inject(ColumnInj, null)!
 
+const cellAriaLabel = useCellAriaLabel()
+
 const readOnly = inject(ReadonlyInj, ref(false))
 
 const rawReadOnly = inject(RawReadonlyInj, ref(false))
@@ -72,7 +74,7 @@ const savingValue = ref()
 
 function saveChanges(val?: dayjs.Dayjs) {
   if (!val) {
-    if (savingValue.value === val) {
+    if (savingValue.value === val && !ncIsUndefined(val)) {
       return
     }
 
@@ -207,7 +209,7 @@ const handleKeydown = (e: KeyboardEvent, _open?: boolean) => {
         e.stopPropagation()
       }
 
-      localState.value = tempDate.value
+      localState.value = tempDate.value ?? dayjs(new Date())
       open.value = !_open
       if (!open.value) {
         editable.value = false
@@ -297,6 +299,7 @@ function handleSelectDate(value?: dayjs.Dayjs) {
       <input
         v-if="!rawReadOnly"
         ref="datePickerRef"
+        :aria-label="cellAriaLabel"
         type="text"
         :value="localState?.format('YYYY') ?? ''"
         :placeholder="placeholder"

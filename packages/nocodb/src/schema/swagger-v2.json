@@ -510,14 +510,14 @@
                       "msg": "Expired invite url, Please contact super admin to get a new invite url"
                     }
                   },
-                  "User already exist": {
+                  "Email unavailable": {
                     "value": {
-                      "msg": "User already exist"
+                      "msg": "Unable to sign up with this email. If you already have an account, sign in or use \"Forgot password\". If you were invited, use the link in your invite email. If you use Google or SSO, sign in with that option."
                     }
                   },
                   "Invite only signup": {
                     "value": {
-                      "msg": "Not allowed to signup, contact super admin"
+                      "msg": "Not allowed to signup, contact super admin. If you already have an account, sign in or use \"Forgot password\". If you were invited, use the link in your invite email. If you use Google or SSO, sign in with that option."
                     }
                   }
                 }
@@ -650,58 +650,6 @@
           }
         },
         "description": "Authenticate existing user with their email and password. Successful login will return a JWT access-token. "
-      }
-    },
-    "/api/v2/auth/user/me": {
-      "parameters": [
-        {
-          "$ref": "#/components/parameters/xc-token"
-        }
-      ],
-      "get": {
-        "summary": "Get User Info",
-        "operationId": "auth-me",
-        "responses": {
-          "200": {
-            "description": "OK",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/UserInfo"
-                },
-                "examples": {
-                  "example-1": {
-                    "value": {
-                      "id": "us_8kugj628ebjngs",
-                      "email": "user@example.com",
-                      "email_verified": true,
-                      "firstname": "Alice",
-                      "lastname": "Smith",
-                      "roles": "org-level-viewer"
-                    }
-                  }
-                }
-              }
-            }
-          },
-          "400": {
-            "$ref": "#/components/responses/BadRequest"
-          }
-        },
-        "tags": [
-          "Auth"
-        ],
-        "description": "Returns authenticated user info",
-        "parameters": [
-          {
-            "schema": {
-              "$ref": "#/components/schemas/Id"
-            },
-            "in": "query",
-            "name": "base_id",
-            "description": "Pass base id to get base specific roles along with user info"
-          }
-        ]
       }
     },
     "/api/v2/auth/password/forgot": {
@@ -1569,7 +1517,6 @@
                         "fk_model_id": "md_5mipbdg6ketmv8",
                         "title": "Sheet-1",
                         "type": 3,
-                        "is_default": true,
                         "show_system_fields": null,
                         "lock_type": "collaborative",
                         "uuid": "24a6d0bb-e45d-4b1a-bfef-f492d870de9f",
@@ -2746,8 +2693,7 @@
               "examples": {
                 "Example 1": {
                   "value": {
-                    "roles": "editor",
-                    "password": "password123"
+                    "roles": "viewer"
                   }
                 }
               }
@@ -2816,8 +2762,7 @@
               "examples": {
                 "Example 1": {
                   "value": {
-                    "password": "password123",
-                    "roles": "editor"
+                    "roles": "viewer"
                   }
                 }
               }
@@ -3285,7 +3230,6 @@
                           },
                           "fk_model_id": "md_rsu68aqjsbyqtl",
                           "id": "vw_p2jcatxz4mvcfw",
-                          "is_default": 1,
                           "lock_type": "collaborative",
                           "meta": {},
                           "order": 1,
@@ -3547,7 +3491,6 @@
                           "fk_model_id": "md_rsu68aqjsbyqtl",
                           "title": "Table1",
                           "type": 3,
-                          "is_default": 1,
                           "show_system_fields": null,
                           "lock_type": "collaborative",
                           "uuid": null,
@@ -4365,7 +4308,6 @@
                           },
                           "fk_model_id": "md_rsu68aqjsbyqtl",
                           "id": "vw_p2jcatxz4mvcfw",
-                          "is_default": 1,
                           "lock_type": "collaborative",
                           "meta": {},
                           "order": 1,
@@ -4966,7 +4908,6 @@
                       "created_at": "2023-03-02 17:46:31",
                       "fk_model_id": "md_mhs9z4r2ak98x0",
                       "id": "vw_lg052cnc1c26kf",
-                      "is_default": 1,
                       "lock_type": "collaborative",
                       "meta": "{\"allowCSVDownload\":true}",
                       "order": 1,
@@ -5196,7 +5137,6 @@
                           "created_at": "2023-03-02 17:46:31",
                           "fk_model_id": "md_mhs9z4r2ak98x0",
                           "id": "vw_lg052cnc1c26kf",
-                          "is_default": 1,
                           "lock_type": "collaborative",
                           "meta": {},
                           "order": 1,
@@ -5585,6 +5525,7 @@
       ],
       "patch": {
         "summary": "Update View Column",
+        "description": "On a grid, `width`, `group_by`, `group_by_order` and `group_by_sort` are accepted but not stored by this route: use `PATCH /api/v2/meta/grid-columns/{columnId}` for those.",
         "operationId": "db-view-column-update",
         "responses": {
           "200": {
@@ -5626,7 +5567,7 @@
             }
           }
         },
-        "description": "Update a column in a View",
+        "description": "Update a column in a View. Applies `show` and `order` (plus `underline`/`bold`/`italic` on calendar, timeline and gantt views). Grid-only properties (`width`, `group_by`, `group_by_order`, `group_by_sort`) are ignored; set them via `PATCH /api/v2/meta/grid-columns/{columnId}`.",
         "parameters": [
           {
             "$ref": "#/components/parameters/xc-token"
@@ -6385,7 +6326,6 @@
                       "fk_model_id": "md_8hr3xndx8umuce",
                       "title": "Grid-1",
                       "type": 3,
-                      "is_default": null,
                       "show_system_fields": null,
                       "lock_type": "collaborative",
                       "uuid": null,
@@ -6660,7 +6600,6 @@
                       "fk_model_id": "md_8hr3xndx8umuce",
                       "title": "Form-1",
                       "type": 1,
-                      "is_default": null,
                       "show_system_fields": null,
                       "lock_type": "collaborative",
                       "uuid": null,
@@ -6961,7 +6900,6 @@
                       "fk_model_id": "md_8hr3xndx8umuce",
                       "title": "Gallery-1",
                       "type": 2,
-                      "is_default": null,
                       "show_system_fields": null,
                       "lock_type": "collaborative",
                       "uuid": null,
@@ -7135,7 +7073,6 @@
                       "fk_model_id": "md_8hr3xndx8umuce",
                       "title": "Kanban-1",
                       "type": 4,
-                      "is_default": null,
                       "show_system_fields": null,
                       "lock_type": "collaborative",
                       "uuid": null,
@@ -7351,7 +7288,6 @@
                       "created_at": "2023-03-02 17:46:31",
                       "fk_model_id": "md_mhs9z4r2ak98x0",
                       "id": "vw_lg052cnc1c26kf",
-                      "is_default": 1,
                       "lock_type": "collaborative",
                       "meta": {},
                       "order": 1,
@@ -8247,7 +8183,6 @@
                           "created_at": "2023-03-02 17:46:31",
                           "fk_model_id": "md_mhs9z4r2ak98x0",
                           "id": "vw_lg052cnc1c26kf",
-                          "is_default": 1,
                           "lock_type": "collaborative",
                           "meta": {},
                           "order": 1,
@@ -8523,7 +8458,6 @@
                           "created_at": "2023-03-02 17:46:31",
                           "fk_model_id": "md_mhs9z4r2ak98x0",
                           "id": "vw_lg052cnc1c26kf",
-                          "is_default": 1,
                           "lock_type": "collaborative",
                           "meta": {},
                           "order": 1,
@@ -8933,7 +8867,8 @@
               "mm",
               "hm",
               "bt",
-              "oo"
+              "oo",
+              "ln"
             ]
           },
           "name": "relationType",
@@ -9723,6 +9658,12 @@
         "description": "Return the number of comments in the given query.",
         "parameters": [
           {
+            "schema": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
             "in": "query",
             "name": "ids",
             "required": true,
@@ -10000,7 +9941,7 @@
         ]
       }
     },
-    "/api/v2/meta/tables/{tableId}/hooks/samplePayload/{operation}/{version}": {
+    "/api/v2/meta/tables/{tableId}/hooks/samplePayload/{event}/{operation}/{version}": {
       "parameters": [
         {
           "schema": {
@@ -10012,6 +9953,22 @@
           "in": "path",
           "required": true,
           "description": "Unique Table ID"
+        },
+        {
+          "schema": {
+            "type": "string",
+            "enum": [
+              "field",
+              "view",
+              "after",
+              "before",
+              "manual"
+            ]
+          },
+          "name": "event",
+          "in": "path",
+          "required": true,
+          "description": "Hook Event"
         },
         {
           "schema": {
@@ -10698,7 +10655,6 @@
                     "enum": [
                       "mysql",
                       "mysql2",
-                      "oracledb",
                       "pg",
                       "snowflake",
                       "sqlite3",
@@ -12444,7 +12400,7 @@
             }
           }
         },
-        "description": "This API endpoint allows you to unlink records from a specific `Link field` and `Record ID`. The request payload is an array of record-ids from the adjacent table for unlinking purposes. Note that, \n- duplicated record-ids will be ignored.\n- non-existent record-ids will be ignored.",
+        "description": "This API endpoint allows you to unlink records from a specific `Link field` and `Record ID`. The request payload is an array of record-ids from the adjacent table for unlinking purposes. Note that, \n- duplicated record-ids will be ignored.\n- record-ids that match no record in the adjacent table return `404` listing those ids.",
         "parameters": [
           {
             "schema": {
@@ -12742,6 +12698,10 @@
         "title": "Attachment Model",
         "type": "object",
         "properties": {
+          "id": {
+            "type": "string",
+            "description": "FileReference ID for the attachment"
+          },
           "data": {
             "description": "Data for uploading"
           },
@@ -12923,6 +12883,13 @@
             "type": "string",
             "example": "2020-05-20T12:00:00.000000Z",
             "description": "Updated At"
+          },
+          "attachments": {
+            "type": "array",
+            "description": "Files attached to the comment",
+            "items": {
+              "$ref": "#/components/schemas/Attachment"
+            }
           }
         }
       },
@@ -13138,7 +13105,6 @@
             "enum": [
               "mysql",
               "mysql2",
-              "oracledb",
               "pg",
               "snowflake",
               "sqlite3",
@@ -13312,7 +13278,6 @@
             "enum": [
               "mysql",
               "mysql2",
-              "oracledb",
               "pg",
               "snowflake",
               "sqlite3",
@@ -13625,7 +13590,10 @@
               "Links",
               "User",
               "CreatedBy",
-              "LastModifiedBy"
+              "LastModifiedBy",
+              "Meta",
+              "Colour",
+              "UUID"
             ],
             "type": "string"
           },
@@ -13787,6 +13755,13 @@
             "type": "string",
             "description": "Row ID",
             "example": "3"
+          },
+          "attachments": {
+            "type": "array",
+            "description": "Files attached to the comment",
+            "items": {
+              "$ref": "#/components/schemas/Attachment"
+            }
           }
         },
         "required": [
@@ -13821,6 +13796,13 @@
             "type": "string",
             "description": "Foreign Key to Model",
             "example": "md_ehn5izr99m7d45"
+          },
+          "attachments": {
+            "type": "array",
+            "description": "Files attached to the comment",
+            "items": {
+              "$ref": "#/components/schemas/Attachment"
+            }
           }
         },
         "required": [
@@ -13876,6 +13858,7 @@
                   "ge",
                   "gt",
                   "gte",
+                  "ieq",
                   "in",
                   "is",
                   "isWithin",
@@ -13888,6 +13871,7 @@
                   "nanyof",
                   "nbtw",
                   "neq",
+                  "nieq",
                   "nlike",
                   "not",
                   "notblank",
@@ -13909,6 +13893,14 @@
                 "enum": [
                   "daysAgo",
                   "daysFromNow",
+                  "hoursAgo",
+                  "hoursFromNow",
+                  "minutesAgo",
+                  "minutesFromNow",
+                  "nextNumberOfHours",
+                  "nextNumberOfMinutes",
+                  "pastNumberOfHours",
+                  "pastNumberOfMinutes",
                   "exactDate",
                   "nextMonth",
                   "nextNumberOfDays",
@@ -13921,6 +13913,16 @@
                   "pastMonth",
                   "pastNumberOfDays",
                   "pastWeek",
+                  "thisCalendarWeek",
+                  "thisCalendarMonth",
+                  "thisCalendarYear",
+                  "lastCalendarWeek",
+                  "lastCalendarMonth",
+                  "lastCalendarYear",
+                  "nextCalendarWeek",
+                  "nextCalendarMonth",
+                  "nextCalendarYear",
+                  "dateRange",
                   "pastYear",
                   "today",
                   "tomorrow",
@@ -14214,6 +14216,7 @@
                   "ge",
                   "gt",
                   "gte",
+                  "ieq",
                   "in",
                   "is",
                   "isWithin",
@@ -14226,6 +14229,7 @@
                   "nanyof",
                   "nbtw",
                   "neq",
+                  "nieq",
                   "nlike",
                   "not",
                   "notblank",
@@ -14247,6 +14251,14 @@
                 "enum": [
                   "daysAgo",
                   "daysFromNow",
+                  "hoursAgo",
+                  "hoursFromNow",
+                  "minutesAgo",
+                  "minutesFromNow",
+                  "nextNumberOfHours",
+                  "nextNumberOfMinutes",
+                  "pastNumberOfHours",
+                  "pastNumberOfMinutes",
                   "exactDate",
                   "nextMonth",
                   "nextNumberOfDays",
@@ -14259,6 +14271,16 @@
                   "pastMonth",
                   "pastNumberOfDays",
                   "pastWeek",
+                  "thisCalendarWeek",
+                  "thisCalendarMonth",
+                  "thisCalendarYear",
+                  "lastCalendarWeek",
+                  "lastCalendarMonth",
+                  "lastCalendarYear",
+                  "nextCalendarWeek",
+                  "nextCalendarMonth",
+                  "nextCalendarYear",
+                  "dateRange",
                   "pastYear",
                   "today",
                   "tomorrow",
@@ -14356,6 +14378,7 @@
             "meta": null,
             "redirect_after_secs": null,
             "redirect_url": null,
+            "save_draft_to_browser": 1,
             "show_blank_form": 0,
             "subheading": "My Form Subheading",
             "submit_another_form": 0,
@@ -14432,6 +14455,10 @@
             "$ref": "#/components/schemas/TextOrNull",
             "description": "URL to redirect after submission"
           },
+          "save_draft_to_browser": {
+            "$ref": "#/components/schemas/Bool",
+            "description": "Auto-save in-progress form data to the visitor's browser localStorage. Restored on return; cleared on submit."
+          },
           "show_blank_form": {
             "$ref": "#/components/schemas/Bool",
             "description": "Show `Blank Form` after 5 seconds"
@@ -14475,6 +14502,7 @@
             "meta": null,
             "redirect_after_secs": null,
             "redirect_url": null,
+            "save_draft_to_browser": 1,
             "show_blank_form": 0,
             "subheading": "My Form Subheading",
             "submit_another_form": 0,
@@ -14528,6 +14556,10 @@
             "$ref": "#/components/schemas/TextOrNull",
             "description": "URL to redirect after submission"
           },
+          "save_draft_to_browser": {
+            "$ref": "#/components/schemas/Bool",
+            "description": "Auto-save in-progress form data to the visitor's browser localStorage. Restored on return; cleared on submit."
+          },
           "show_blank_form": {
             "$ref": "#/components/schemas/Bool",
             "description": "Show `Blank Form` after 5 seconds"
@@ -14579,7 +14611,7 @@
             "fk_view_id": "vw_s1pf4umdnikoyn",
             "help": null,
             "id": "fvc_8z1i7t8aswkqxx",
-            "label": "dsdsds",
+            "label": "First name",
             "order": 1,
             "required": false,
             "show": 1,
@@ -14669,7 +14701,7 @@
             "fk_view_id": "vw_s1pf4umdnikoyn",
             "help": null,
             "id": "fvc_8z1i7t8aswkqxx",
-            "label": "dsdsds",
+            "label": "First name",
             "order": 1,
             "required": false,
             "show": 1,
@@ -15983,7 +16015,7 @@
                 },
                 {
                   "id": "sl_ihyva6jx6dg0fc",
-                  "fk_column_id": "cl_g0a89q9xdry3lu",
+                  "fk_column_id": "cl_ga89q9xdry3lu",
                   "title": "a",
                   "color": "#cfdffe",
                   "order": 1,
@@ -16096,7 +16128,9 @@
               "bt",
               "hm",
               "mm",
-              "oo"
+              "oo",
+              "mo",
+              "om"
             ],
             "type": "string",
             "description": "The type of the relationship"
@@ -16145,7 +16179,8 @@
             "order": "string",
             "type": "string",
             "ur": "string",
-            "virtual": true
+            "virtual": true,
+            "version": 2
           }
         ],
         "properties": {
@@ -16195,6 +16230,9 @@
           },
           "ur": {
             "type": "string"
+          },
+          "version": {
+            "type": "number"
           },
           "virtual": {
             "$ref": "#/components/schemas/Bool"
@@ -16432,9 +16470,8 @@
             "type": "string"
           },
           "show": {
-            "description": "Whether to show this column or not",
-            "example": 1,
-            "type": "number"
+            "$ref": "#/components/schemas/Bool",
+            "description": "Whether to show this column or not"
           }
         },
         "title": "Map Column Model",
@@ -16546,7 +16583,9 @@
           "GeoData",
           "Geometry",
           "JSON",
-          "SpecificDBType"
+          "SpecificDBType",
+          "Colour",
+          "UUID"
         ],
         "type": "string"
       },
@@ -16595,7 +16634,7 @@
           },
           "currency_code": {
             "type": "string",
-            "description": "Currency code. Refer https://simplelocalize.io/data/locales/",
+            "description": "Currency code (ISO 4217). Refer https://simplelocalize.io/data/locales/. Withdrawn codes such as BYR or GHC are still accepted so existing columns keep validating.",
             "enum": [
               "AED",
               "AFN",
@@ -16621,6 +16660,7 @@
               "BSD",
               "BTN",
               "BWP",
+              "BYN",
               "BYR",
               "BZD",
               "CAD",
@@ -16634,6 +16674,7 @@
               "COP",
               "COU",
               "CRC",
+              "CUC",
               "CUP",
               "CVE",
               "CYP",
@@ -16652,6 +16693,7 @@
               "GBP",
               "GEL",
               "GHC",
+              "GHS",
               "GIP",
               "GMD",
               "GNF",
@@ -16696,6 +16738,7 @@
               "MNT",
               "MOP",
               "MRO",
+              "MRU",
               "MTL",
               "MUR",
               "MVR",
@@ -16728,20 +16771,26 @@
               "SBD",
               "SCR",
               "SDD",
+              "SDG",
               "SEK",
               "SGD",
               "SHP",
               "SIT",
               "SKK",
+              "SLE",
               "SLL",
               "SOS",
               "SRD",
+              "SSP",
               "STD",
+              "STN",
+              "SVC",
               "SYP",
               "SZL",
               "THB",
               "TJS",
               "TMM",
+              "TMT",
               "TND",
               "TOP",
               "TRY",
@@ -16753,9 +16802,13 @@
               "USD",
               "USN",
               "USS",
+              "UYI",
               "UYU",
+              "UYW",
               "UZS",
               "VEB",
+              "VED",
+              "VES",
               "VND",
               "VUV",
               "WST",
@@ -16774,12 +16827,17 @@
               "XPD",
               "XPF",
               "XPT",
+              "XSU",
               "XTS",
+              "XUA",
               "XXX",
               "YER",
               "ZAR",
               "ZMK",
-              "ZWD"
+              "ZMW",
+              "ZWD",
+              "ZWG",
+              "ZWL"
             ]
           }
         }
@@ -17066,7 +17124,10 @@
             "type": "string",
             "enum": [
               "hm",
-              "mm"
+              "mm",
+              "om",
+              "mo",
+              "oo"
             ]
           },
           "fk_child_column_id": {
@@ -17104,8 +17165,25 @@
             "type": "string"
           },
           "rollup_function": {
-            "description": "Foreign Key to rollup function",
-            "type": "string"
+            "description": "Rollup function",
+            "type": "string",
+            "enum": [
+              "count",
+              "countAll",
+              "min",
+              "max",
+              "avg",
+              "sum",
+              "countDistinct",
+              "sumDistinct",
+              "avgDistinct",
+              "formula"
+            ]
+          },
+          "rollup_formula": {
+            "description": "Formula over `values` (the linked records' values), required when rollup_function is `formula`",
+            "type": "string",
+            "example": "SUM(values) * 1.1"
           }
         }
       },
@@ -18422,7 +18500,7 @@
             "type": "number"
           },
           "pageSize": {
-            "description": "The number of pages",
+            "description": "The number of records per page",
             "example": 10,
             "type": "number"
           },
@@ -18827,6 +18905,14 @@
           "fk_custom_url_id": {
             "$ref": "#/components/schemas/StringOrNull",
             "description": "ID of custom url"
+          },
+          "is_lane_instance": {
+            "$ref": "#/components/schemas/Bool",
+            "description": "Indicates if the base is an environment instance"
+          },
+          "has_lane_instances": {
+            "$ref": "#/components/schemas/Bool",
+            "description": "Indicates if the base is a production base (has at least one environment instance derived from it)"
           }
         },
         "x-stoplight": {
@@ -18966,6 +19052,10 @@
           "meta": {
             "$ref": "#/components/schemas/BaseMeta",
             "description": "Base Meta"
+          },
+          "fk_workspace_id": {
+            "description": "Workspace ID",
+            "type": "string"
           }
         },
         "required": [
@@ -19038,7 +19128,8 @@
               "guest",
               "owner",
               "viewer",
-              "creator"
+              "creator",
+              "inherit"
             ],
             "type": "string",
             "description": "Base User Role"
@@ -19075,7 +19166,8 @@
               "guest",
               "owner",
               "viewer",
-              "creator"
+              "creator",
+              "inherit"
             ],
             "type": "string",
             "description": "Base User Role"
@@ -19147,14 +19239,21 @@
             "example": "count",
             "enum": [
               "count",
+              "countAll",
               "min",
               "max",
               "avg",
               "sum",
               "countDistinct",
               "sumDistinct",
-              "avgDistinct"
+              "avgDistinct",
+              "formula"
             ]
+          },
+          "rollup_formula": {
+            "type": "string",
+            "description": "Formula over `values` (the linked records' values) when rollup_function is `formula`",
+            "example": "SUM(values) * 1.1"
           }
         },
         "x-stoplight": {
@@ -19193,14 +19292,21 @@
               "avg",
               "avgDistinct",
               "count",
+              "countAll",
               "countDistinct",
               "max",
               "min",
               "sum",
-              "sumDistinct"
+              "sumDistinct",
+              "formula"
             ],
             "type": "string",
             "description": "Rollup Function"
+          },
+          "rollup_formula": {
+            "type": "string",
+            "description": "Formula over `values` (the linked records' values), required when rollup_function is `formula`",
+            "example": "SUM(values) * 1.1"
           },
           "uidt": {
             "enum": [
@@ -19293,19 +19399,12 @@
         "description": "Model for Shared Base Request",
         "examples": [
           {
-            "password": "password123",
-            "roles": "editor"
+            "roles": "viewer"
           }
         ],
         "title": "Shared Base Request Model",
         "type": "object",
         "properties": {
-          "password": {
-            "minLength": 8,
-            "type": "string",
-            "description": "Password to protect the base",
-            "example": "password123"
-          },
           "roles": {
             "enum": [
               "commenter",
@@ -19314,7 +19413,7 @@
             ],
             "type": "string",
             "description": "The role given the target user",
-            "example": "editor"
+            "example": "viewer"
           }
         },
         "x-stoplight": {
@@ -19331,7 +19430,6 @@
             "created_at": "2023-03-02 17:46:31",
             "fk_model_id": "md_mhs9z4r2ak98x0",
             "id": "vw_lg052cnc1c26kf",
-            "is_default": 1,
             "lock_type": "collaborative",
             "meta": {},
             "order": 1,
@@ -19369,7 +19467,6 @@
                 "created_at": "2023-03-02 17:46:31",
                 "fk_model_id": "md_mhs9z4r2ak98x0",
                 "id": "vw_lg052cnc1c26kf",
-                "is_default": 1,
                 "lock_type": "collaborative",
                 "meta": {},
                 "order": 1,
@@ -19622,6 +19719,20 @@
             "description": "Base ID",
             "example": "p_9sx43moxhqtjm3",
             "readOnly": true
+          },
+          "fk_lookup_col_id": {
+            "$ref": "#/components/schemas/StringOrNull",
+            "description": "When set, scopes this sort to a lookup column (it orders that lookup's relation sub-query) instead of a view"
+          },
+          "order_by": {
+            "type": "string",
+            "description": "How a SingleSelect field is ordered: `alphabetical` (default, by option text) or `option_order` (by the field's option order). Only SingleSelect fields support `option_order`.",
+            "enum": [
+              "alphabetical",
+              "option_order",
+              null
+            ],
+            "nullable": true
           }
         },
         "x-stoplight": {
@@ -19735,6 +19846,16 @@
               "desc"
             ],
             "type": "string"
+          },
+          "order_by": {
+            "type": "string",
+            "description": "How a SingleSelect field is ordered: `alphabetical` (default, by option text) or `option_order` (by the field's option order). Only SingleSelect fields support `option_order`.",
+            "enum": [
+              "alphabetical",
+              "option_order",
+              null
+            ],
+            "nullable": true
           }
         },
         "x-stoplight": {
@@ -20125,7 +20246,6 @@
                 },
                 "fk_model_id": "md_rsu68aqjsbyqtl",
                 "id": "vw_p2jcatxz4mvcfw",
-                "is_default": 1,
                 "lock_type": "collaborative",
                 "meta": {},
                 "order": 1,
@@ -20727,7 +20847,6 @@
             "created_at": "2023-03-02 17:46:31",
             "fk_model_id": "md_mhs9z4r2ak98x0",
             "id": "vw_lg052cnc1c26kf",
-            "is_default": 1,
             "lock_type": "collaborative",
             "meta": {},
             "order": 1,
@@ -20798,10 +20917,6 @@
           "show_system_fields": {
             "$ref": "#/components/schemas/Bool",
             "description": "Should show system fields in this view?"
-          },
-          "is_default": {
-            "$ref": "#/components/schemas/Bool",
-            "description": "Is this view default view for the model?"
           },
           "title": {
             "description": "View Title",
@@ -21111,7 +21226,7 @@
         }
       },
       "ViewColumnUpdateReq": {
-        "description": "Model for View Column Update Request",
+        "description": "Model for View Column Update Request. Applies `show` and `order` (plus `underline`/`bold`/`italic` on calendar, timeline and gantt views, and `group_by`/`group_by_order`/`group_by_sort`/`group_by_enabled` on gallery views). On a grid, `width` and the `group_by*` properties are ignored; use the Grid Column Update endpoint (`PATCH /api/v2/meta/grid-columns/{columnId}`) for those.",
         "x-stoplight": {
           "id": "7xso36z6hvh43"
         },
@@ -21136,6 +21251,27 @@
             "description": "The order of the list of views.",
             "example": 1,
             "minimum": 0
+          },
+          "group_by": {
+            "$ref": "#/components/schemas/Bool",
+            "description": "Gallery only: group by this column"
+          },
+          "group_by_order": {
+            "type": "number",
+            "description": "Gallery only: position of this column among the group-bys",
+            "example": 1,
+            "nullable": true
+          },
+          "group_by_sort": {
+            "type": "string",
+            "description": "Gallery only: group order",
+            "enum": ["asc", "desc", "count-asc", "count-desc", null],
+            "example": "asc",
+            "nullable": true
+          },
+          "group_by_enabled": {
+            "$ref": "#/components/schemas/Bool",
+            "description": "Gallery only: whether this group-by is applied. Disabled group-bys keep their config."
           }
         }
       },
@@ -22082,7 +22218,6 @@
                       "created_at": "2023-03-02 17:46:31",
                       "fk_model_id": "md_mhs9z4r2ak98x0",
                       "id": "vw_lg052cnc1c26kf",
-                      "is_default": 1,
                       "lock_type": "collaborative",
                       "meta": {},
                       "order": 1,

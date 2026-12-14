@@ -16,6 +16,10 @@ const props = defineProps({
     type: Number,
     default: 0,
   },
+  inset: {
+    type: Number,
+    default: 72,
+  },
 })
 
 const emit = defineEmits(['scroll'])
@@ -35,6 +39,7 @@ const SPRING_TENSION = 180
 const SPRING_FRICTION = 12
 const DECAY_FACTOR = 0.98
 const MIN_VELOCITY = 0.01
+const AXIS_LOCK_THRESHOLD = 8
 
 const scrollWidth = toRef(props, 'scrollWidth')
 
@@ -43,6 +48,8 @@ const scrollHeight = toRef(props, 'scrollHeight')
 const height = toRef(props, 'height')
 
 const width = toRef(props, 'width')
+
+const inset = toRef(props, 'inset')
 
 const wrapperRef = ref()
 const contentWrapper = ref()
@@ -64,22 +71,15 @@ const scrollState = ref<ScrollState>({
   animation: null,
 })
 const isScrollbarVisible = ref(true)
-const scrollbarTimer = ref(null)
-const scrollbarsAlwaysVisible = ref(false)
+
+// Single-finger pan owned by the scroller; null while the touch belongs to the browser
+const touchPan = ref<{ axis: 'x' | 'y' | null } | null>(null)
+
+const isEditableTarget = (target: EventTarget | null) =>
+  !!(target as HTMLElement | null)?.closest?.('input, textarea, select, [contenteditable="true"]')
 
 const showScrollbars = () => {
   isScrollbarVisible.value = true
-
-  if (scrollbarTimer.value) {
-    clearTimeout(scrollbarTimer.value)
-  }
-
-  // Only set timer to hide scrollbars if they aren't configured to always be visible
-  if (!scrollbarsAlwaysVisible.value) {
-    scrollbarTimer.value = setTimeout(() => {
-      isScrollbarVisible.value = false
-    }, 2000)
-  }
 }
 
 const showVerticalScrollbar = computed(() => {
@@ -101,7 +101,7 @@ const horizontalThumbWidth = computed(() => {
 })
 
 const verticalThumbPosition = computed(() => {
-  const availableSpace = height.value - 72 - ((height.value - 72) * verticalThumbHeight.value) / 100
+  const availableSpace = height.value - inset.value - ((height.value - inset.value) * verticalThumbHeight.value) / 100
   const scrollRatio = scrollTop.value / (scrollHeight.value - height.value)
   return scrollRatio * availableSpace
 })
@@ -132,12 +132,12 @@ const updateScroll = (vertical?: number, horizontal?: number) => {
   let newLeft = scrollLeft.value
 
   if (vertical !== undefined) {
-    const maxScroll = contentWrapper.value.scrollHeight - wrapperRef.value.clientHeight
+    const maxScroll = scrollHeight.value - height.value
     newTop = getBoundedValue(vertical, 0, maxScroll)
   }
 
   if (horizontal !== undefined) {
-    const maxScroll = contentWrapper.value.scrollWidth - wrapperRef.value.clientWidth
+    const maxScroll = scrollWidth.value - width.value
     newLeft = getBoundedValue(horizontal, 0, maxScroll)
   }
 
@@ -156,53 +156,81 @@ const updateScroll = (vertical?: number, horizontal?: number) => {
 const isWindowsOrLinux = ref(false)
 
 const handleWheel = (e: WheelEvent) => {
-  const maxScrollY = contentWrapper.value.scrollHeight - wrapperRef.value.clientHeight
-  const maxScrollX = contentWrapper.value.scrollWidth - wrapperRef.value.clientWidth
+  if (!contentWrapper.value || !wrapperRef.value) return
 
-  // Only prevent default if we can actually scroll in the requested direction
-  const canScrollVertically = (e.deltaY > 0 && scrollTop.value < maxScrollY) || (e.deltaY < 0 && scrollTop.value > 0)
-  const canScrollHorizontally = (e.deltaX > 0 && scrollLeft.value < maxScrollX) || (e.deltaX < 0 && scrollLeft.value > 0)
+  // Normalize deltas to pixels
+  let deltaX = e.deltaX
+  let deltaY = e.deltaY
 
-  if (canScrollVertically || canScrollHorizontally) {
-    e.preventDefault()
-  } else {
-    return
+  switch (e.deltaMode) {
+    case WheelEvent.DOM_DELTA_LINE:
+      deltaX *= 16 // PIXELS_PER_LINE
+      deltaY *= 16 // PIXELS_PER_LINE
+      break
+    case WheelEvent.DOM_DELTA_PAGE:
+      deltaX *= wrapperRef.value.clientWidth
+      deltaY *= wrapperRef.value.clientHeight
+      break
   }
 
-  if (isWindowsOrLinux.value && e.shiftKey) {
-    // When Shift is pressed on Windows, treat vertical wheel movement as horizontal scroll
-    updateScroll(scrollTop.value, scrollLeft.value + e.deltaY)
-  } else {
-    // Normal behavior for all other platforms or when shift is not pressed
-    updateScroll(scrollTop.value + e.deltaY, scrollLeft.value + e.deltaX)
+  // Handle Shift key for horizontal scrolling
+  if (e.shiftKey) {
+    // If browser didn't already provide horizontal delta
+    if (Math.abs(deltaX) < Math.abs(deltaY)) {
+      const tmp = deltaX
+      deltaX = deltaY
+      deltaY = tmp
+    }
   }
+
+  const maxScrollY = scrollHeight.value - height.value
+  const maxScrollX = scrollWidth.value - width.value
+
+  const canScrollVertically = (deltaY > 0 && scrollTop.value < maxScrollY) || (deltaY < 0 && scrollTop.value > 0)
+  const canScrollHorizontally = (deltaX > 0 && scrollLeft.value < maxScrollX) || (deltaX < 0 && scrollLeft.value > 0)
+
+  // Only prevent default if we actually can scroll
+  if (!canScrollVertically && !canScrollHorizontally) return
+  e.preventDefault()
+
+  // Update scroll
+  updateScroll(scrollTop.value + (canScrollVertically ? deltaY : 0), scrollLeft.value + (canScrollHorizontally ? deltaX : 0))
 }
 
-const startDragging = (axis: 'vertical' | 'horizontal', event: DragEvent) => {
+const startDragging = (axis: 'vertical' | 'horizontal', event: DragEvent | TouchEvent) => {
   event.preventDefault()
   event.stopPropagation()
 
   isDragging.value = true
   currentDragAxis.value = axis
-  dragStartPosition.value = axis === 'vertical' ? event.clientY : event.clientX
+
+  // normalize touch vs mouse
+  const clientY = (event as TouchEvent).touches ? (event as TouchEvent).touches[0].clientY : (event as MouseEvent).clientY
+  const clientX = (event as TouchEvent).touches ? (event as TouchEvent).touches[0].clientX : (event as MouseEvent).clientX
+
+  dragStartPosition.value = axis === 'vertical' ? clientY : clientX
   dragStartScroll.value = axis === 'vertical' ? scrollTop.value : scrollLeft.value
 
+  // add both mouse + touch listeners
   document.addEventListener('mousemove', handleDrag)
   document.addEventListener('mouseup', stopDragging)
+  document.addEventListener('touchmove', handleDrag, { passive: false })
+  document.addEventListener('touchend', stopDragging)
 }
 
-function handleDrag(event: MouseEvent) {
-  if (!isDragging.value) return
+function handleDrag(event: MouseEvent | TouchEvent) {
+  if (!isDragging.value || !contentWrapper.value || !wrapperRef.value) return
 
-  const delta =
-    currentDragAxis.value === 'vertical' ? event.clientY - dragStartPosition.value : event.clientX - dragStartPosition.value
+  // normalize again
+  const clientY = (event as TouchEvent).touches ? (event as TouchEvent).touches[0].clientY : (event as MouseEvent).clientY
+  const clientX = (event as TouchEvent).touches ? (event as TouchEvent).touches[0].clientX : (event as MouseEvent).clientX
+
+  const delta = currentDragAxis.value === 'vertical' ? clientY - dragStartPosition.value : clientX - dragStartPosition.value
 
   const scrollRatio =
     currentDragAxis.value === 'vertical'
-      ? (contentWrapper.value.scrollHeight - wrapperRef.value.clientHeight) /
-        (wrapperRef.value.clientHeight - (wrapperRef.value.clientHeight * verticalThumbHeight.value) / 100)
-      : (contentWrapper.value.scrollWidth - wrapperRef.value.clientWidth) /
-        (wrapperRef.value.clientWidth - (wrapperRef.value.clientWidth * horizontalThumbWidth.value) / 100)
+      ? (scrollHeight.value - height.value) / (height.value - (height.value * verticalThumbHeight.value) / 100)
+      : (scrollWidth.value - width.value) / (width.value - (width.value * horizontalThumbWidth.value) / 100)
 
   const newScroll = dragStartScroll.value + delta * scrollRatio
 
@@ -217,6 +245,8 @@ function stopDragging() {
   currentDragAxis.value = null
   document.removeEventListener('mousemove', handleDrag)
   document.removeEventListener('mouseup', stopDragging)
+  document.removeEventListener('touchmove', handleDrag)
+  document.removeEventListener('touchend', stopDragging)
 }
 
 const handleTrackClick = (axis: 'vertical' | 'horizontal', event: any) => {
@@ -227,10 +257,7 @@ const handleTrackClick = (axis: 'vertical' | 'horizontal', event: any) => {
   const trackSize = axis === 'vertical' ? rect.height : rect.width
 
   const scrollRatio = clickPosition / trackSize
-  const maxScroll =
-    axis === 'vertical'
-      ? contentWrapper.value.scrollHeight - wrapperRef.value.clientHeight
-      : contentWrapper.value.scrollWidth - wrapperRef.value.clientWidth
+  const maxScroll = axis === 'vertical' ? scrollHeight.value - height.value : scrollWidth.value - width.value
 
   const newScroll = maxScroll * scrollRatio
 
@@ -261,6 +288,12 @@ const calculateVelocity = () => {
 }
 
 const handleTouchStart = (event: TouchEvent) => {
+  touchPan.value = null
+
+  if (event.touches.length !== 1 || isEditableTarget(event.target)) return
+
+  touchPan.value = { axis: null }
+
   if (scrollState.value.animation) {
     cancelAnimationFrame(scrollState.value.animation)
     scrollState.value.animation = null
@@ -285,8 +318,25 @@ const handleTouchStart = (event: TouchEvent) => {
 }
 
 const handleTouchMove = (event: TouchEvent) => {
+  if (!touchPan.value) return
+
+  // A second finger turns the gesture into a pinch; stop panning and leave it alone
+  if (event.touches.length > 1) {
+    touchPan.value = null
+    return
+  }
+
+  if (event.cancelable) event.preventDefault()
+
   const touch = event.touches[0]
   const time = Date.now()
+
+  if (!touchPan.value.axis) {
+    const dx = Math.abs(touch.clientX - scrollState.value.startPosition.x)
+    const dy = Math.abs(touch.clientY - scrollState.value.startPosition.y)
+    if (Math.max(dx, dy) < AXIS_LOCK_THRESHOLD) return
+    touchPan.value.axis = dx > dy ? 'x' : 'y'
+  }
 
   scrollState.value.touchHistory.push({
     time,
@@ -302,7 +352,11 @@ const handleTouchMove = (event: TouchEvent) => {
 
   scrollState.value.currentPosition = { x: touch.clientX, y: touch.clientY }
 
-  updateScroll(scrollTop.value + deltaY, scrollLeft.value + deltaX)
+  if (touchPan.value.axis === 'x') {
+    updateScroll(undefined, scrollLeft.value + deltaX)
+  } else {
+    updateScroll(scrollTop.value + deltaY, undefined)
+  }
 }
 const springAnimation = (currentValue: number, targetValue: number, velocity: number): { position: number; velocity: number } => {
   const delta = targetValue - currentValue
@@ -322,10 +376,10 @@ const decayAnimation = (value: number, velocity: number): number => {
 
 const animateScroll = () => {
   const state = scrollState.value
-  if (!state.animation || !contentWrapper.value || !wrapperRef.value) return
+  if (!state.animation) return
 
-  const maxScrollY = contentWrapper.value.scrollHeight - wrapperRef.value.clientHeight
-  const maxScrollX = contentWrapper.value.scrollWidth - wrapperRef.value.clientWidth
+  const maxScrollY = scrollHeight.value - height.value
+  const maxScrollX = scrollWidth.value - width.value
 
   let newX = scrollLeft.value
   let newY = scrollTop.value
@@ -370,19 +424,33 @@ const animateScroll = () => {
   }
 }
 
+const scrollBounds = computed(() => {
+  return {
+    left: 0,
+    top: 0,
+    right: scrollWidth.value - width.value,
+    bottom: scrollHeight.value - height.value,
+  }
+})
+
 const handleTouchEnd = () => {
-  scrollState.value.velocity = calculateVelocity()
+  const axis = touchPan.value?.axis
+  touchPan.value = null
+  if (!axis) return
+
+  const velocity = calculateVelocity()
+  scrollState.value.velocity = axis === 'x' ? { x: velocity.x, y: 0 } : { x: 0, y: velocity.y }
   scrollState.value.animation = requestAnimationFrame(animateScroll)
 }
 
 const scrollTo = ({ left, top }: { left?: number; top?: number }) => {
   if (left !== undefined) {
-    const maxScrollLeft = contentWrapper.value.scrollWidth - wrapperRef.value.clientWidth
+    const maxScrollLeft = scrollBounds.value.right
     scrollLeft.value = Math.max(0, Math.min(left, maxScrollLeft))
   }
 
   if (top !== undefined) {
-    const maxScrollTop = contentWrapper.value.scrollHeight - wrapperRef.value.clientHeight
+    const maxScrollTop = scrollBounds.value.bottom
     scrollTop.value = Math.max(0, Math.min(top, maxScrollTop))
   }
 
@@ -398,7 +466,6 @@ onMounted(() => {
   showScrollbars()
   isWindowsOrLinux.value =
     navigator.userAgent.toLowerCase().includes('windows') || navigator.userAgent.toLowerCase().includes('linux')
-  scrollbarsAlwaysVisible.value = isScrollbarAlwaysVisible()
 })
 
 onUnmounted(() => {
@@ -418,11 +485,13 @@ defineExpose({
     top: scrollTop.value,
   }),
   wrapperRef,
+  scrollBounds,
 })
 </script>
 
 <template>
-  <div ref="wrapperRef" class="relative overflow-hidden" :style="{ width: `${width}px`, height: `${height}px` }">
+  <!-- isolate: keeps the tracks' z-index 100 inside the scroller, below sheets and popups over the grid -->
+  <div ref="wrapperRef" class="relative isolate overflow-hidden" :style="{ width: `${width}px`, height: `${height}px` }">
     <div class="absolute inset-0 overflow-hidden">
       <div
         ref="contentWrapper"
@@ -447,6 +516,7 @@ defineExpose({
         class="custom-scrollbar-thumb vertical"
         :style="{ height: `${verticalThumbHeight}%`, transform: `translateY(${verticalThumbPosition}px)` }"
         @mousedown="startDragging('vertical', $event)"
+        @touchstart.prevent="startDragging('vertical', $event)"
       ></div>
     </div>
 
@@ -461,6 +531,7 @@ defineExpose({
         class="custom-scrollbar-thumb horizontal"
         :style="{ width: `${horizontalThumbWidth}%`, transform: `translateX(${horizontalThumbPosition}px)` }"
         @mousedown="startDragging('horizontal', $event)"
+        @touchstart.prevent="startDragging('horizontal', $event)"
       ></div>
     </div>
   </div>
@@ -471,7 +542,7 @@ defineExpose({
   @apply relative h-full w-full;
   min-width: 100%;
   min-height: 100%;
-  will-change: transform;
+  overscroll-behavior: contain;
 }
 
 .custom-scrollbar-track {
@@ -504,7 +575,7 @@ defineExpose({
 
 .custom-scrollbar-thumb {
   position: absolute;
-  background: rgba(0, 0, 0, 0.4);
+  background: rgba(var(--rgb-base), 0.4);
   border-radius: 4px;
   cursor: pointer;
   transition: background-color 0.2s;
@@ -512,7 +583,7 @@ defineExpose({
 }
 
 .custom-scrollbar-thumb:hover {
-  background: rgba(0, 0, 0, 0.6);
+  background: rgba(var(--rgb-base), 0.6);
 }
 
 .custom-scrollbar-thumb.vertical {

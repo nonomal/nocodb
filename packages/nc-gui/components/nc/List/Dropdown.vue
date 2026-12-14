@@ -9,6 +9,7 @@ interface Props {
    * Class to be applied to the default slot wrapper.
    */
   defaultSlotWrapperClass?: string
+  tooltipWrapperClass?: string
   disabled?: boolean
   showAsDisabled?: boolean
   borderOnHover?: boolean
@@ -19,6 +20,7 @@ const props = withDefaults(defineProps<Props>(), {
   isOpen: undefined,
   defaultSlotWrapper: true,
   defaultSlotWrapperClass: '',
+  tooltipWrapperClass: '',
   disabled: false,
   showAsDisabled: true,
   borderOnHover: false,
@@ -51,7 +53,7 @@ const vModelIsOpen = computed({
 
 const onEsc = (_e: KeyboardEvent) => {
   nextTick(() => {
-    triggerRef.value?.focus()
+    triggerRef.value?.focus({ preventScroll: true })
   })
 }
 
@@ -65,13 +67,15 @@ const onEnter = (e: KeyboardEvent) => {
 }
 
 /**
- * On close dropdown it's important to focus the trigger element so that tabbing works as expected
+ * On close dropdown it's important to focus the trigger element so that tabbing works as expected.
+ * `preventScroll`: the sentinel is `sr-only` (absolute); focusing it must never scroll an
+ * overflow-hidden ancestor (interface builder layout) into a shifted position.
  */
 watch(vModelIsOpen, (newVal) => {
   if (newVal) return
 
   nextTick(() => {
-    triggerRef.value?.focus()
+    triggerRef.value?.focus({ preventScroll: true })
   })
 })
 </script>
@@ -81,20 +85,20 @@ watch(vModelIsOpen, (newVal) => {
     <div
       v-if="defaultSlotWrapper"
       tabindex="0"
-      class="nc-list-dropdown-wrapper border-1 rounded-lg h-8 px-3 py-1 flex items-center justify-between transition-all select-none outline-none"
+      class="nc-list-dropdown-wrapper relative border-1 rounded-lg h-8 px-3 py-1 flex items-center justify-between transition-all select-none outline-none"
       :class="[
         defaultSlotWrapperClass,
         {
           'nc-has-error': hasError,
           'cursor-not-allowed bg-nc-bg-gray-light text-nc-content-gray-muted children:opacity-60': disabled && showAsDisabled,
           'cursor-pointer text-nc-content-gray': !disabled,
-          'border-brand-500 shadow-selected': vModelIsOpen && !disabled && !hasError,
+          'border-nc-border-brand shadow-selected': vModelIsOpen && !disabled && !hasError,
           'border-error shadow-error': vModelIsOpen && !disabled && hasError,
           'nc-list-dropdown-wrapper-default-state': !vModelIsOpen && !disabled && !borderOnHover,
-          'hover:(border-brand-500 shadow-selected)': vModelIsOpen && !disabled && borderOnHover,
+          'hover:(border-nc-border-brand shadow-selected)': vModelIsOpen && !disabled && borderOnHover,
           'hover:(shadow-default hover:shadow-hover)': !vModelIsOpen && !disabled && borderOnHover,
-          'border-transparent hover:(border-nc-gray-medium)': (borderOnHover || vModelIsOpen) && !disabled,
-          'border-nc-gray-medium': !borderOnHover && !hasError,
+          'border-transparent hover:border-nc-border-gray-medium': borderOnHover && !disabled,
+          'border-nc-border-gray-medium': !borderOnHover && !hasError && !vModelIsOpen,
           'border-error': !borderOnHover && hasError,
         },
       ]"
@@ -109,7 +113,7 @@ watch(vModelIsOpen, (newVal) => {
 
       <slot name="default" :is-open="vModelIsOpen"> </slot>
     </div>
-    <div v-else :class="defaultSlotWrapperClass">
+    <div v-else class="relative" :class="defaultSlotWrapperClass">
       <button
         ref="triggerRef"
         type="button"
@@ -141,7 +145,7 @@ watch(vModelIsOpen, (newVal) => {
       @apply outline-none;
 
       &:not(.nc-has-error) {
-        @apply border-brand-500 shadow-selected;
+        @apply border-nc-border-brand shadow-selected;
       }
 
       &.nc-has-error {

@@ -8,7 +8,7 @@ import {
   Req,
   UseGuards,
 } from '@nestjs/common';
-import { AppEvents, ProjectStatus, readonlyMetaAllowedTypes } from 'nocodb-sdk';
+import { ProjectStatus } from 'nocodb-sdk';
 import { TenantContext } from '~/decorators/tenant-context.decorator';
 import { GlobalGuard } from '~/guards/global/global.guard';
 import { MetaApiLimiterGuard } from '~/guards/meta-api-limiter.guard';
@@ -17,14 +17,12 @@ import { generateUniqueName } from '~/helpers/exportImportHelpers';
 import { NcContext, NcRequest } from '~/interface/config';
 import { JobTypes } from '~/interface/Jobs';
 import { Acl } from '~/middlewares/extract-ids/extract-ids.middleware';
-import { Base, Column, Model, Source } from '~/models';
+import { Base } from '~/models';
 import { IJobsService } from '~/modules/jobs/jobs-service.interface';
 import { DuplicateService } from '~/modules/jobs/jobs/export-import/duplicate.service';
-import Noco from '~/Noco';
 import { AppHooksService } from '~/services/app-hooks/app-hooks.service';
 import { BasesService } from '~/services/bases.service';
-import { DuplicateModelUtils } from '~/utils/duplicate-model.utils';
-import { MetaTable, RootScopes } from '~/utils/globals';
+import { RootScopes } from '~/utils/globals';
 
 @Controller()
 @UseGuards(MetaApiLimiterGuard, GlobalGuard)
@@ -67,13 +65,13 @@ export class DuplicateController {
     );
 
     if (!base) {
-      throw new Error(`Base not found for id '${sharedBaseId}'`);
+      NcError.get(context).baseNotFound(sharedBaseId);
     }
 
     const source = (await base.getSources())[0];
 
     if (!source) {
-      throw new Error(`Source not found!`);
+      NcError.get(context).noSourcesFound();
     }
 
     const bases = await Base.list(context.workspace_id);
@@ -88,6 +86,7 @@ export class DuplicateController {
         title: uniqueTitle,
         status: ProjectStatus.JOB,
         ...(body.base || {}),
+        fk_workspace_id: context.workspace_id,
       },
       user: { id: req.user.id },
       req,
@@ -102,15 +101,12 @@ export class DuplicateController {
       baseId: base.id,
       sourceId: source.id,
       dupProjectId: dupProject.id,
+      dupWorkspaceId: dupProject.fk_workspace_id,
       options: {
         ...body.options,
         excludeHooks: true,
       },
-      req: {
-        user: req.user,
-        clientIp: req.clientIp,
-        headers: req.headers,
-      },
+      req,
     });
 
     return { id: job.id, base_id: dupProject.id };
@@ -135,6 +131,8 @@ export class DuplicateController {
         excludeHooks?: boolean;
         excludeScripts?: boolean;
         excludeDashboards?: boolean;
+        excludeInterfaces?: boolean;
+        excludeWorkflows?: boolean;
       };
       // override duplicated base
       base?: any;
@@ -172,44 +170,13 @@ export class DuplicateController {
       };
     },
   ) {
-    const { sourceBase, sourceModel, sourceSource, targetSource, uniqueTitle } =
-      await DuplicateModelUtils._.getDuplicateModelTaskInfo({
-        baseId,
-        body,
-        context,
-        modelId,
-      });
-
-    const parentAuditId = await Noco.ncAudit.genNanoid(MetaTable.AUDIT);
-    this.appHooksService.emit(AppEvents.TABLE_DUPLICATE_START, {
-      sourceTable: sourceModel,
-      user: req.user,
+    return await this.duplicateService.duplicateModel({
+      context,
       req,
-      context,
-      id: parentAuditId,
-      title: body?.title,
-      options: body?.options,
+      baseId,
+      modelId,
+      body,
     });
-    req.ncParentAuditId = parentAuditId;
-
-    const job = await this.jobsService.add(JobTypes.DuplicateModel, {
-      context,
-      user: req.user,
-      baseId: sourceBase.id,
-      sourceId: sourceSource.id,
-      targetSourceId: targetSource.id,
-      modelId: sourceModel.id,
-      title: uniqueTitle,
-      options: body.options || {},
-      req: {
-        user: req.user,
-        clientIp: req.clientIp,
-        headers: req.headers,
-        ncParentAuditId: parentAuditId,
-      },
-    });
-
-    return { id: job.id };
   }
 
   @Post([
@@ -231,70 +198,12 @@ export class DuplicateController {
       extra?: any;
     },
   ) {
-    const base = await Base.get(context, baseId);
-
-    if (!base) {
-      throw new Error(`Base not found for id '${baseId}'`);
-    }
-
-    const column = await Column.get(context, {
-      source_id: base.id,
-      colId: columnId,
-    });
-
-    if (!column) {
-      throw new Error(`Column not found!`);
-    }
-
-    const model = await Model.get(context, column.fk_model_id);
-
-    if (!model) {
-      throw new Error(`Model not found!`);
-    }
-
-    const parentAuditId = await Noco.ncAudit.genNanoid(MetaTable.AUDIT);
-    this.appHooksService.emit(AppEvents.COLUMN_DUPLICATE_START, {
-      table: model,
-      sourceColumn: column,
-      user: req.user,
+    return await this.duplicateService.duplicateColumn({
+      context,
       req,
-      context,
-      id: parentAuditId,
-      options: body?.options,
+      baseId,
+      columnId,
+      body,
     });
-    req.ncParentAuditId = parentAuditId;
-
-    const source = await Source.get(context, model.source_id);
-
-    // check if source is readonly and column type is not allowed
-    if (!readonlyMetaAllowedTypes.includes(column.uidt)) {
-      if (source.is_schema_readonly) {
-        NcError.sourceMetaReadOnly(source.alias);
-      }
-      if (source.is_data_readonly) {
-        NcError.sourceDataReadOnly(source.alias);
-      }
-    }
-
-    const job = await this.jobsService.add(JobTypes.DuplicateColumn, {
-      context,
-      user: req.user,
-      baseId: base.id,
-      sourceId: column.source_id,
-      modelId: model.id,
-      columnId: column.id,
-      options: body.options || {},
-      extra: body.extra || {},
-      req: {
-        user: req.user,
-        clientIp: req.clientIp,
-        headers: req.headers,
-        ncParentAuditId: parentAuditId,
-        ncSourceId: source.id,
-        ncBaseId: baseId,
-      },
-    });
-
-    return { id: job.id };
   }
 }

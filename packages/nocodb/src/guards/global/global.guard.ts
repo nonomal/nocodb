@@ -1,10 +1,11 @@
 import { Injectable } from '@nestjs/common';
 import { AuthGuard } from '@nestjs/passport';
 import { lastValueFrom, Observable } from 'rxjs';
-import { extractRolesObj } from 'nocodb-sdk';
+
 import type { Request } from 'express';
 import type { ExecutionContext } from '@nestjs/common';
 import { JwtStrategy } from '~/strategies/jwt.strategy';
+import { ncTrace } from '~/helpers/ncTrace';
 import { getApiTokenFromHeader } from '~/helpers';
 
 @Injectable()
@@ -18,32 +19,26 @@ export class GlobalGuard extends AuthGuard(['jwt']) {
 
     const req = context.switchToHttp().getRequest();
 
-    if (req.headers?.['xc-auth']) {
+    // A shared base request leaves out xc-auth on purpose: it runs as the
+    // share, not as the user whose session cookie rides along.
+    const useSessionCookie =
+      req.cookies?.nc_token && !req.headers?.['xc-shared-base-id'];
+
+    if (req.headers?.['xc-auth'] || useSessionCookie) {
       try {
-        result = await this.extractBoolVal(super.canActivate(context));
+        result = await ncTrace.span('auth.jwt', null, () =>
+          this.extractBoolVal(super.canActivate(context)),
+        );
         if (result && req.context) {
           req.context.user = {
             id: req.user.id,
             email: req.user.email,
             email_verified: req.user.email_verified,
+            base_roles: req.user.base_roles,
           };
         }
       } catch (e) {
         console.log(e);
-      }
-    }
-
-    if (result && !req.headers['xc-shared-base-id']) {
-      if (
-        req.path.indexOf('/user/me') === -1 &&
-        req.header('xc-preview') &&
-        ['owner', 'creator'].some((role) => req.user.roles?.[role])
-      ) {
-        return (req.user = {
-          ...req.user,
-          isAuthorized: true,
-          roles: extractRolesObj(req.header('xc-preview')),
-        });
       }
     }
 
@@ -53,8 +48,23 @@ export class GlobalGuard extends AuthGuard(['jwt']) {
       let canActivate = false;
       try {
         const guard = new (AuthGuard('authtoken'))(context);
-        canActivate = await this.extractBoolVal(guard.canActivate(context));
+        canActivate = await ncTrace.span('auth.token', null, () =>
+          this.extractBoolVal(guard.canActivate(context)),
+        );
       } catch {}
+
+      // If API token validation failed and we have a Bearer token, try OAuth token validation
+      if (
+        !canActivate &&
+        req.headers?.authorization?.toLowerCase().startsWith('bearer ')
+      ) {
+        try {
+          const oauthGuard = new (AuthGuard('oauth-token'))(context);
+          canActivate = await ncTrace.span('auth.oauth', null, () =>
+            this.extractBoolVal(oauthGuard.canActivate(context)),
+          );
+        } catch {}
+      }
 
       if (canActivate) {
         return this.authenticate(req, {
@@ -99,6 +109,8 @@ export class GlobalGuard extends AuthGuard(['jwt']) {
         id: req.user.id,
         email: req.user.email,
         email_verified: req.user.email_verified,
+        // A shared-base session's share role, as in EE.
+        base_roles: req.user.base_roles,
       };
     }
     return true;

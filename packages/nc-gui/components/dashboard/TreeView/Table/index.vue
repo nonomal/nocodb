@@ -3,7 +3,10 @@ import type { SourceType, TableType } from 'nocodb-sdk'
 
 defineProps<{
   baseId: string
+  hideHeader?: boolean
 }>()
+
+defineEmits(['createTable'])
 
 const { $e } = useNuxtApp()
 
@@ -17,7 +20,7 @@ const { refreshCommandPalette } = useCommandPalette()
 
 const { refreshViewTabTitle } = useViewsStore()
 
-const { activeTable } = storeToRefs(useTablesStore())
+const { activeTable, baseTables } = storeToRefs(useTablesStore())
 
 const { isSharedBase } = storeToRefs(useBase())
 
@@ -49,11 +52,10 @@ const [searchActive] = useToggle()
 
 const base = inject(ProjectInj)!
 
-const baseRole = computed(() => base.value.project_role || base.value.workspace_role)
+// The base's own source, resolved once so every check below compares the same identity.
+const ownSourceId = computed(() => baseOwnSourceId(base.value?.sources))
 
-const hasTableCreatePermission = computed(() => {
-  return isUIAllowed('tableCreate', { roles: base.value.project_role, source: base.value?.sources?.[0] })
-})
+const baseRole = computed(() => base.value.project_role || base.value.workspace_role)
 
 const enableEditModeForSource = (sourceId: string) => {
   if (!isUIAllowed('baseRename')) return
@@ -72,6 +74,20 @@ const enableEditModeForSource = (sourceId: string) => {
     input?.focus()
     input?.select()
   })
+}
+
+const toggleSourceExpand = (sourceId: string) => {
+  const key = `collapse-${sourceId}`
+  const idx = activeKey.value.indexOf(key)
+  if (idx >= 0) {
+    activeKey.value.splice(idx, 1)
+  } else {
+    activeKey.value.push(key)
+  }
+}
+
+const isSourceExpanded = (sourceId: string) => {
+  return activeKey.value.includes(`collapse-${sourceId}`)
 }
 
 const showBaseOption = (source: SourceType) => {
@@ -210,7 +226,7 @@ onKeyStroke('Escape', () => {
 
 <template>
   <div class="nc-project-home-section">
-    <div class="nc-project-home-section-header !cursor-pointer" @click.stop="isExpanded = !isExpanded">
+    <div v-if="!hideHeader" class="nc-project-home-section-header !cursor-pointer" @click.stop="isExpanded = !isExpanded">
       <div class="flex-1">{{ $t('objects.tables') }}</div>
 
       <GeneralIcon
@@ -220,49 +236,31 @@ onKeyStroke('Escape', () => {
       />
     </div>
     <div key="g1" class="overflow-x-hidden transition-max-height" :class="{ 'max-h-0': !isExpanded }">
-      <template v-if="base && base?.sources">
+      <!-- Loading skeleton for initial load -->
+      <DashboardTreeViewProjectListSkeletonEntity v-if="!baseTables.get(base?.id!)" class="!px-2.5 mt-2" />
+
+      <template v-else-if="base && base?.sources">
         <div class="flex-1 overflow-y-auto overflow-x-hidden flex flex-col" :class="{ 'mb-[20px]': isSharedBase }">
-          <div v-if="base?.sources?.[0]?.enabled" class="flex-1">
+          <div v-if="base?.sources?.[0]?.enabled && base.sources[0].id === ownSourceId" class="flex-1">
             <div class="transition-height duration-200">
-              <DashboardTreeViewTableList :base="base" :source-index="0" :show-create-table-btn="hasTableCreatePermission" />
+              <DashboardTreeViewTableList :base="base" :base-id="baseId" :source-index="0" />
             </div>
           </div>
 
-          <div v-if="base?.sources?.slice(1).some((el) => el.enabled)" class="transition-height duration-200">
+          <div v-if="base?.sources?.some((el) => el.enabled && el.id !== ownSourceId)" class="transition-height duration-200">
             <div class="border-none sortable-list">
               <div v-for="(source, sourceIndex) of base.sources" :key="`source-${source.id}`">
-                <template v-if="sourceIndex === 0"></template>
+                <template v-if="source.id === ownSourceId"></template>
                 <a-collapse
                   v-else-if="source && source.enabled"
                   v-model:active-key="activeKey"
                   v-e="['c:source:toggle-expand']"
-                  class="!mx-0 !px-0 nc-sidebar-source-node"
+                  class="!mx-0 !px-0 nc-sidebar-source-node nc-source-collapse-no-arrow"
                   :class="[{ hidden: searchActive && !!filterQuery }]"
-                  expand-icon-position="right"
                   :bordered="false"
                   ghost
                 >
-                  <template #expandIcon="{ isActive, header }">
-                    <NcButton
-                      v-if="
-                        !(
-                          header?.[0]?.props?.['data-sourceId'] &&
-                          sourceRenameHelpers[header?.[0]?.props?.['data-sourceId']]?.editMode
-                        )
-                      "
-                      v-e="['c:external:base:expand']"
-                      type="text"
-                      size="xxsmall"
-                      class="nc-sidebar-node-btn nc-sidebar-expand !xs:opacity-100 !mr-0 mt-0.5"
-                      :class="{ '!opacity-100 !inline-block': isBasesOptionsOpen[source!.id!] }"
-                    >
-                      <GeneralIcon
-                        icon="chevronDown"
-                        class="flex-none cursor-pointer transform transition-transform duration-500 rotate-270"
-                        :class="{ '!rotate-360': isActive }"
-                      />
-                    </NcButton>
-                  </template>
+                  <template #expandIcon> </template>
                   <a-collapse-panel :key="`collapse-${source.id}`">
                     <template #header>
                       <div
@@ -270,40 +268,55 @@ onKeyStroke('Escape', () => {
                         class="nc-sidebar-node min-w-20 w-full h-full flex flex-row group py-0.5 !mr-0"
                         :class="{
                           'pr-0.5': source.id && sourceRenameHelpers[source.id]?.editMode,
-                          'pr-6.5': !(source.id && sourceRenameHelpers[source.id]?.editMode),
                         }"
                       >
                         <div
-                          v-if="sourceIndex === 0"
-                          class="source-context flex items-center gap-2 text-nc-content-gray nc-sidebar-node-title"
-                          @contextmenu="setMenuContext('source', source)"
-                        >
-                          <GeneralBaseLogo class="flex-none min-w-4 !xs:(min-w-4.25 w-4.25 text-sm)" />
-                          {{ $t('general.default') }}
-                        </div>
-                        <div
-                          v-else
                           class="source-context flex flex-grow items-center gap-1 text-nc-content-gray min-w-1/20 max-w-full"
                           @contextmenu="setMenuContext('source', source)"
                         >
-                          <NcTooltip
-                            :tooltip-style="{ 'min-width': 'max-content' }"
-                            :overlay-inner-style="{ 'min-width': 'max-content' }"
-                            :mouse-leave-delay="0.3"
-                            placement="topLeft"
-                            trigger="hover"
-                            class="flex items-center"
+                          <div
+                            class="hidden !xs:(flex items-center justify-center -mr-1) w-6 h-6 flex-none cursor-pointer"
+                            @click.stop="toggleSourceExpand(source.id!)"
                           >
-                            <template #title>
-                              <component :is="getSourceTooltip(source)" />
-                            </template>
-                            <div class="flex-none w-6 flex items-center justify-center">
-                              <GeneralBaseLogo
-                                :color="getSourceIconColor(source)"
-                                class="flex-none min-w-4 !xs:(min-w-4.25 w-4.25 text-sm)"
+                            <GeneralIcon
+                              icon="chevronRight"
+                              class="transform transition-transform duration-200 !text-nc-content-gray-subtle2 text-[16px]"
+                              :class="{ '!rotate-90': isSourceExpanded(source.id!) }"
+                            />
+                          </div>
+                          <div class="flex items-center nc-source-icon-wrapper min-w-6 h-6 relative" @click.stop>
+                            <NcButton
+                              v-e="['c:source:toggle-expand']"
+                              type="text"
+                              size="xxsmall"
+                              class="nc-source-chevron-btn !absolute inset-0 flex items-center justify-center opacity-0 z-10 text-nc-content-gray-subtle2 hover:text-nc-content-gray !rounded-md !xs:hidden"
+                              @click.stop="toggleSourceExpand(source.id!)"
+                            >
+                              <GeneralIcon
+                                icon="chevronRight"
+                                class="cursor-pointer transform transition-transform duration-200 !text-current text-[16px]"
+                                :class="{ '!rotate-90': isSourceExpanded(source.id!) }"
                               />
-                            </div>
-                          </NcTooltip>
+                            </NcButton>
+                            <NcTooltip
+                              :tooltip-style="{ 'min-width': 'max-content' }"
+                              :overlay-inner-style="{ 'min-width': 'max-content' }"
+                              :mouse-leave-delay="0.3"
+                              placement="topLeft"
+                              trigger="hover"
+                              class="flex items-center"
+                            >
+                              <template #title>
+                                <component :is="getSourceTooltip(source)" />
+                              </template>
+                              <div class="flex-none w-6 flex items-center justify-center">
+                                <GeneralBaseLogo
+                                  :color="getSourceIconColor(source)"
+                                  class="flex-none min-w-4 !xs:(min-w-4.25 w-4.25 text-sm)"
+                                />
+                              </div>
+                            </NcTooltip>
+                          </div>
                           <a-input
                             v-if="source.id && sourceRenameHelpers[source.id]?.editMode"
                             ref="input"
@@ -352,7 +365,7 @@ onKeyStroke('Escape', () => {
                               size="xxsmall"
                               @click.stop="isBasesOptionsOpen[source!.id!] = !isBasesOptionsOpen[source!.id!]"
                             >
-                              <GeneralIcon icon="threeDotHorizontal" class="text-xl w-4.75" />
+                              <GeneralIcon icon="threeDotHorizontal" class="w-4 h-4" />
                             </NcButton>
                             <template #overlay>
                               <NcMenu
@@ -364,6 +377,18 @@ onKeyStroke('Escape', () => {
                                 variant="small"
                                 @click="isBasesOptionsOpen[source!.id!] = false"
                               >
+                                <NcMenuItemCopyId
+                                  :id="source.id"
+                                  :tooltip="$t('labels.clickToCopySourceID')"
+                                  :label="
+                                    $t('labels.sourceIdColon', {
+                                      sourceId: source.id,
+                                    })
+                                  "
+                                  @click.stop
+                                />
+                                <NcDivider />
+
                                 <NcMenuItem
                                   v-if="isUIAllowed('baseRename')"
                                   data-testid="nc-sidebar-source-rename"
@@ -412,7 +437,7 @@ onKeyStroke('Escape', () => {
                       :key="`sortable-${source.id}-${source.id && source.id in keys ? keys[source.id] : '0'}`"
                       :nc-source="source.id"
                     >
-                      <DashboardTreeViewTableList :base="base" :source-index="sourceIndex" />
+                      <DashboardTreeViewTableList :base="base" :base-id="baseId" :source-index="sourceIndex" nested />
                     </div>
                   </a-collapse-panel>
                 </a-collapse>
@@ -424,3 +449,31 @@ onKeyStroke('Escape', () => {
     </div>
   </div>
 </template>
+
+<style lang="scss" scoped>
+.nc-source-collapse-no-arrow {
+  :deep(.ant-collapse-arrow) {
+    @apply !hidden;
+  }
+
+  .nc-source-chevron-btn {
+    @apply transition-opacity duration-150;
+  }
+
+  :deep(.nc-source-icon-wrapper > :not(.nc-source-chevron-btn)) {
+    @apply transition-opacity duration-150;
+  }
+
+  @media (min-width: 481px) {
+    :deep(.ant-collapse-header:hover) {
+      .nc-source-chevron-btn {
+        @apply !opacity-100;
+      }
+
+      .nc-source-icon-wrapper > :not(.nc-source-chevron-btn) {
+        @apply !opacity-0;
+      }
+    }
+  }
+}
+</style>

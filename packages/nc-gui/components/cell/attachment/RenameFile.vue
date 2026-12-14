@@ -18,7 +18,10 @@ const form = reactive({
   title: props.title,
 })
 
+let isRenamed = false
+
 function renameFile(fileName: string) {
+  isRenamed = true
   visible.value = false
   emit('rename', fileName)
 }
@@ -29,15 +32,19 @@ function renameFile(fileName: string) {
 // }
 
 const rules = {
-  title: [{ required: true, message: t('labels.titleRequired') }],
+  title: [{ required: true, whitespace: true, message: t('labels.titleRequired') }],
 }
 
 function onCancel() {
   visible.value = false
-  emit('cancel')
 }
 
 onKeyStroke('Escape', onCancel)
+
+// The modal also closes itself (Escape on its wrapper, mask click) without calling onCancel.
+watch(visible, (isVisible) => {
+  if (!isVisible && !isRenamed) emit('cancel')
+})
 
 onMounted(() => {
   inputEl.value.select()
@@ -47,7 +54,7 @@ onMounted(() => {
 
 <template>
   <GeneralModal v-model:visible="visible" class="nc-attachment-rename-modal" size="small">
-    <div class="flex flex-col items-center justify-center h-full p-6">
+    <div class="flex flex-col items-center justify-center h-full p-4 md:p-6">
       <div class="text-lg font-semibold self-start mb-5">{{ $t('title.renameFile') }}</div>
 
       <a-form class="w-full h-full" no-style :model="form" @finish="renameFile(form.title)">
@@ -60,7 +67,9 @@ onMounted(() => {
           />
         </a-form-item>
         <div class="flex flex-row gap-x-2 mt-2.5 pt-2.5 justify-end">
-          <NcButton key="back" html-type="back" size="small" type="secondary">{{ $t('general.cancel') }}</NcButton>
+          <NcButton key="back" html-type="button" size="small" type="secondary" @click="onCancel">
+            {{ $t('general.cancel') }}
+          </NcButton>
           <NcButton key="submit" html-type="submit" size="small" type="primary">{{ $t('general.confirm') }}</NcButton>
         </div>
       </a-form>

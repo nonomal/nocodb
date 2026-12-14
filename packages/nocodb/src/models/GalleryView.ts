@@ -53,6 +53,7 @@ export default class GalleryView implements GalleryType {
     let view =
       viewId &&
       (await NocoCache.get(
+        context,
         `${CacheScope.GALLERY_VIEW}:${viewId}`,
         CacheGetType.TYPE_OBJECT,
       ));
@@ -65,7 +66,11 @@ export default class GalleryView implements GalleryType {
           fk_view_id: viewId,
         },
       );
-      await NocoCache.set(`${CacheScope.GALLERY_VIEW}:${viewId}`, view);
+      await NocoCache.set(
+        context,
+        `${CacheScope.GALLERY_VIEW}:${viewId}`,
+        view,
+      );
     }
 
     return view && new GalleryView(view);
@@ -76,9 +81,9 @@ export default class GalleryView implements GalleryType {
     view: Partial<GalleryView>,
     ncMeta = Noco.ncMeta,
   ) {
-    const columns = await View.get(context, view.fk_view_id, ncMeta)
-      .then((v) => v?.getModel(context, ncMeta))
-      .then((m) => m.getColumns(context, ncMeta));
+    const columns = await View.get(context, view.fk_view_id, false, ncMeta)
+      .then((v) => v?.getModel(ncMeta))
+      .then((m) => m.getColumns(ncMeta));
 
     const insertObj = extractProps(view, [
       'base_id',
@@ -99,14 +104,22 @@ export default class GalleryView implements GalleryType {
         ? view?.fk_cover_image_col_id
         : columns?.find((c) => c.uidt === UITypes.Attachment)?.id;
 
+    // Keep the rest of the meta: a duplicated view carries its settings over.
+    const meta = parseMetaProp(insertObj) ?? {};
     insertObj.meta = {
-      fk_cover_image_object_fit:
-        parseMetaProp(insertObj)?.fk_cover_image_object_fit || 'fit',
+      ...meta,
+      // New views fill the cover; older ones keep their saved 'fit'.
+      fk_cover_image_object_fit: meta.fk_cover_image_object_fit || 'cover',
     };
 
     insertObj.meta = stringifyMetaProp(insertObj);
 
-    const viewRef = await View.get(context, insertObj.fk_view_id, ncMeta);
+    const viewRef = await View.get(
+      context,
+      insertObj.fk_view_id,
+      false,
+      ncMeta,
+    );
 
     if (!insertObj.source_id) {
       insertObj.source_id = viewRef.source_id;
@@ -143,11 +156,12 @@ export default class GalleryView implements GalleryType {
     );
 
     await NocoCache.update(
+      context,
       `${CacheScope.GALLERY_VIEW}:${galleryId}`,
       prepareForResponse(updateObj),
     );
 
-    const view = await View.get(context, galleryId, ncMeta);
+    const view = await View.get(context, galleryId, false, ncMeta);
 
     // on update, delete any optimised single query cache
     await View.clearSingleQueryCache(

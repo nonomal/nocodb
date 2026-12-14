@@ -1,9 +1,5 @@
 <script lang="ts" setup>
-import { type TableType, type ViewType, ViewTypes, viewTypeAlias } from 'nocodb-sdk'
-
-const { isMobileMode } = useGlobal()
-
-const { t } = useI18n()
+import { PlanFeatureTypes, type TableType, type ViewType, ViewTypes, viewTypeAlias } from 'nocodb-sdk'
 
 const { $e } = useNuxtApp()
 
@@ -15,21 +11,32 @@ const { activeTable } = storeToRefs(useTablesStore())
 
 const viewsStore = useViewsStore()
 
-const { activeView, views } = storeToRefs(viewsStore)
+const { activeView, views, isListViewEnabled } = storeToRefs(viewsStore)
 
-const { navigateToView, onOpenViewCreateModal } = viewsStore
+const { navigateToView, onOpenViewCreateModal, showUpgradeToUseListView } = viewsStore
 
 const { isAiFeaturesEnabled } = useNocoAi()
 
+const {
+  showEEFeatures,
+  showUpgradeToUseTimelineView,
+  showUpgradeToUseGanttView,
+  blockListView,
+  blockTimelineView,
+  blockGanttView,
+} = useEeConfig()
+
 const isOpen = ref<boolean>(false)
+
+const activeSource = computed(() => {
+  return base.value.sources?.find((s) => s.id === activeView.value?.source_id)
+})
 
 const isSqlView = computed(() => (activeTable.value as TableType)?.type === 'view')
 
 const isSyncedTable = computed(() => (activeTable.value as TableType)?.synced)
 
-const activeSource = computed(() => {
-  return base.value.sources?.find((s) => s.id === activeView.value?.source_id)
-})
+const isPgSource = computed(() => activeSource.value?.type === 'pg')
 
 /**
  * Handles navigation to a selected view.
@@ -48,6 +55,7 @@ const handleNavigateToView = async (view: ViewType) => {
   await navigateToView({
     view,
     tableId: activeTable.value.id!,
+    tableTitle: activeTable.value?.title,
     baseId: base.value.id!,
     hardReload: view.type === ViewTypes.FORM && activeView.value?.id === view.id,
     doNotSwitchTab: true,
@@ -67,10 +75,6 @@ const handleNavigateToView = async (view: ViewType) => {
  * The matching is case-insensitive.
  */
 const filterOption = (input = '', view: ViewType) => {
-  if (view.is_default && t('title.defaultView').toLowerCase().includes(input)) {
-    return true
-  }
-
   return view.title?.toLowerCase()?.includes(input.toLowerCase())
 }
 
@@ -141,7 +145,7 @@ async function onOpenModal({
         :list="views"
         option-value-key="id"
         option-label-key="title"
-        search-input-placeholder="Search views"
+        :search-input-placeholder="$t('placeholder.searchViews')"
         class="min-w-63.5 !w-auto"
         :filter-option="filterOption"
         variant="medium"
@@ -157,9 +161,9 @@ async function onOpenModal({
           </div>
           <NcTooltip class="truncate flex-1" show-on-truncate-only>
             <template #title>
-              {{ option?.is_default ? $t('title.defaultView') : option?.title }}
+              {{ option?.title }}
             </template>
-            {{ option?.is_default ? $t('title.defaultView') : option?.title }}
+            {{ option?.title }}
           </NcTooltip>
           <GeneralIcon
             v-if="option.id === activeView.id"
@@ -169,13 +173,13 @@ async function onOpenModal({
           />
         </template>
 
-        <template v-if="!isMobileMode && isUIAllowed('viewCreateOrEdit')" #listFooter>
+        <template v-if="isUIAllowed('viewCreateOrEdit')" #listFooter>
           <NcDivider class="!mt-0 !mb-2" />
           <div class="overflow-hidden mb-2">
             <a-menu class="nc-viewlist-menu">
               <a-sub-menu popup-class-name="nc-viewlist-submenu-popup" :popup-offset="[8, -2]">
                 <template #title>
-                  <div class="flex items-center justify-between gap-2 text-sm font-weight-500 !text-brand-500">
+                  <div class="flex items-center justify-between gap-2 text-sm font-weight-500 !text-nc-content-brand">
                     <div class="flex items-center gap-2">
                       <GeneralIcon icon="plus" />
                       <div>
@@ -186,7 +190,10 @@ async function onOpenModal({
                         }}
                       </div>
                     </div>
-                    <GeneralIcon icon="arrowRight" class="text-base text-gray-600 group-hover:text-gray-800" />
+                    <GeneralIcon
+                      icon="arrowRight"
+                      class="text-base text-nc-content-gray-subtle2 group-hover:text-nc-content-gray"
+                    />
                   </div>
                 </template>
 
@@ -240,10 +247,96 @@ async function onOpenModal({
                     {{ $t('objects.viewType.calendar') }}
                   </div>
                 </a-menu-item>
+                <a-menu-item v-if="isEeUI" data-testid="topbar-view-create-map" @click="onOpenModal({ type: ViewTypes.MAP })">
+                  <div class="nc-viewlist-submenu-popup-item">
+                    <GeneralViewIcon :meta="{ type: ViewTypes.MAP }" />
+                    {{ $t('objects.viewType.map') }}
+                  </div>
+                </a-menu-item>
+                <NcTooltip
+                  v-if="isListViewEnabled"
+                  :title="$t('tooltip.listViewOnlyPg')"
+                  :disabled="isPgSource"
+                  placement="right"
+                >
+                  <a-menu-item
+                    :disabled="!isPgSource"
+                    data-testid="topbar-view-create-list"
+                    @click="
+                      isPgSource &&
+                        showUpgradeToUseListView({
+                          successCallback: () => onOpenModal({ type: ViewTypes.LIST }),
+                          triggerSource: 'viewlist-list',
+                        })
+                    "
+                  >
+                    <div class="nc-viewlist-submenu-popup-item justify-between" :class="{ 'opacity-50': !isPgSource }">
+                      <div class="flex items-center gap-2">
+                        <GeneralViewIcon :meta="{ type: ViewTypes.LIST }" />
+                        {{ $t('objects.viewType.list') }}
+                      </div>
+                      <PaymentUpgradeBadge
+                        v-if="blockListView"
+                        :feature="PlanFeatureTypes.FEATURE_LIST_VIEW"
+                        remove-click
+                        show-as-lock
+                      />
+                    </div>
+                  </a-menu-item>
+                </NcTooltip>
+                <a-menu-item
+                  v-if="showEEFeatures"
+                  data-testid="topbar-view-create-timeline"
+                  @click="
+                    showUpgradeToUseTimelineView({
+                      successCallback: () => onOpenModal({ type: ViewTypes.TIMELINE }),
+                      triggerSource: 'viewlist-timeline',
+                    })
+                  "
+                >
+                  <div class="nc-viewlist-submenu-popup-item justify-between">
+                    <div class="flex items-center gap-2">
+                      <GeneralViewIcon :meta="{ type: ViewTypes.TIMELINE }" class="!w-4 !h-4" />
+                      {{ $t('objects.viewType.timeline') }}
+                    </div>
+                    <PaymentUpgradeBadge
+                      v-if="blockTimelineView"
+                      :feature="PlanFeatureTypes.FEATURE_TIMELINE_VIEW"
+                      remove-click
+                      show-as-lock
+                    />
+                  </div>
+                </a-menu-item>
+                <a-menu-item
+                  v-if="showEEFeatures"
+                  data-testid="topbar-view-create-gantt"
+                  @click="
+                    showUpgradeToUseGanttView({
+                      successCallback: () => onOpenModal({ type: ViewTypes.GANTT }),
+                      triggerSource: 'viewlist-gantt',
+                    })
+                  "
+                >
+                  <div class="nc-viewlist-submenu-popup-item justify-between">
+                    <div class="flex items-center gap-2">
+                      <GeneralViewIcon :meta="{ type: ViewTypes.GANTT }" class="!w-4 !h-4" />
+                      {{ $t('objects.viewType.gantt') }}
+                    </div>
+                    <PaymentUpgradeBadge
+                      v-if="blockGanttView"
+                      :feature="PlanFeatureTypes.FEATURE_GANTT_VIEW"
+                      remove-click
+                      show-as-lock
+                    />
+                  </div>
+                </a-menu-item>
 
                 <template v-if="isAiFeaturesEnabled">
                   <NcDivider />
-                  <NcTooltip :title="`Auto suggest views for ${activeTable?.title || 'the current table'}`" placement="right">
+                  <NcTooltip
+                    :title="$t('tooltip.autoSuggestViewsFor', { tableName: activeTable?.title || $t('labels.theCurrentTable') })"
+                    placement="right"
+                  >
                     <a-menu-item data-testid="sidebar-view-create-ai" @click="onOpenModal({ type: 'AI' })">
                       <div class="nc-viewlist-submenu-popup-item">
                         <GeneralIcon icon="ncAutoAwesome" class="!w-4 !h-4 text-nc-fill-purple-dark" />
@@ -269,7 +362,7 @@ async function onOpenModal({
     @apply !mx-2;
 
     .ant-menu-submenu-title {
-      @apply flex items-center gap-2 py-1.5 px-2 my-0 h-auto hover:bg-gray-100 cursor-pointer rounded-md;
+      @apply flex items-center gap-2 py-1.5 px-2 my-0 h-auto hover:bg-nc-bg-gray-light cursor-pointer rounded-md;
 
       .ant-menu-title-content {
         @apply w-full;
@@ -282,18 +375,18 @@ async function onOpenModal({
   @apply !rounded-lg border-1 border-nc-border-gray-medium;
 
   .ant-menu.ant-menu-sub {
-    @apply p-2 !rounded-lg !shadow-lg shadow-gray-200;
+    @apply p-1 !rounded-lg !shadow-lg shadow-nc-border-gray-medium;
   }
 
   .ant-menu-item {
-    @apply h-auto min-h-8 !my-0 text-sm !leading-5 py-1.5 px-2 hover:!bg-gray-100 cursor-pointer rounded-md;
+    @apply h-auto min-h-8.5 !my-0 text-sm !leading-5 py-1 px-2 hover:!bg-nc-bg-gray-light cursor-pointer rounded-md flex items-center;
 
     .ant-menu-title-content {
       @apply w-full px-0;
     }
 
     .nc-viewlist-submenu-popup-item {
-      @apply flex items-center gap-2 !text-gray-800;
+      @apply flex items-center gap-2 !text-nc-content-gray;
     }
 
     &.ant-menu-item-selected {
@@ -301,7 +394,8 @@ async function onOpenModal({
     }
   }
 }
+
 .nc-viewlist-submenu-popup .ant-dropdown-menu.ant-dropdown-menu-sub {
-  @apply !rounded-lg !shadow-lg shadow-gray-200;
+  @apply !rounded-lg !shadow-lg shadow-nc-border-gray-medium;
 }
 </style>

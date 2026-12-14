@@ -18,11 +18,30 @@ import type {
 import type { Knex } from 'knex';
 import type CustomKnex from '~/db/CustomKnex';
 import type { Column, Filter, Model, Sort, Source, View } from '~/models';
+import type {
+  NestedLinkAuditEntry,
+  NestedLinkLastModifiedEntry,
+} from '~/db/BaseModelSqlv2/nested-link-preparator';
+import type { ExecAndParseOptions } from 'src/db/BaseModelSqlv2';
+import type { DisplacedRecord } from '~/command-registry/types';
+import type PQueue from 'p-queue';
+
+export interface PermanentDeleteOptions {
+  /** Delete rows that were never trashed (rolling back a failed write). */
+  includeLive?: boolean;
+}
+
+/** The live linked record a belongs-to foreign key names, for grouping on it. */
+export interface TrashAwareFkGroupParent {
+  parentRef: string;
+  liveParent: (rootRef?: string) => Knex.QueryBuilder;
+}
 
 export interface IBaseModelSqlV2 {
   context: NcContext;
   model: Model;
   tnPath: string | Knex.Raw<any>;
+  queryQueue: PQueue;
 
   readByPk(
     id: undefined | any,
@@ -35,28 +54,24 @@ export interface IBaseModelSqlV2 {
       extractOnlyPrimaries?: boolean;
       apiVersion?: NcApiVersion;
       extractOrderColumn?: boolean;
+      fk_display_value_column_id?: string | null;
     },
   ): Promise<any>;
   execAndParse(
     qb: Knex.QueryBuilder | string,
-    dependencyColumns?: Column[],
-    options?: {
-      skipDateConversion?: boolean;
-      skipAttachmentConversion?: boolean;
-      skipSubstitutingColumnIds?: boolean;
-      skipUserConversion?: boolean;
-      skipJsonConversion?: boolean;
-      raw?: boolean; // alias for skipDateConversion and skipAttachmentConversion
-      first?: boolean;
-      bulkAggregate?: boolean;
-      apiVersion?: NcApiVersion;
-    },
-  ): Promise<any>;
+    dependencyColumns: Column[] | undefined | null,
+    options: ExecAndParseOptions & { first: true },
+  ): Promise<Record<string, any>>;
+  execAndParse(
+    qb: Knex.QueryBuilder | string,
+    dependencyColumns?: Column[] | null,
+    options?: ExecAndParseOptions,
+  ): Promise<Record<string, any>[]>;
 
   prepareNocoData(
     data,
     isInsertData,
-    cookie?: { user?: any; system?: boolean },
+    cookie?: { user?: any; system?: boolean; query?: Record<string, any> },
     // oldData uses title as key whereas data uses column_name as key
     oldData?,
     extra?: {
@@ -64,6 +79,14 @@ export interface IBaseModelSqlV2 {
       ncOrder?: BigNumber;
       before?: string;
       undo?: boolean;
+      allowSystemColumn?: boolean;
+      // Consumed by the EE override to skip per-field edit-permission checks
+      // on trusted internal data-load paths (duplication / snapshot / import).
+      skipPermissionCheck?: boolean;
+      // Skip the attachment ownership check on those same trusted paths.
+      skipAttachmentOwnershipCheck?: boolean;
+      // Keep incoming system CreatedTime/LastModifiedTime on those paths.
+      keepSystemTimestamps?: boolean;
     },
   ): Promise<void>;
 
@@ -87,11 +110,47 @@ export interface IBaseModelSqlV2 {
     model?: Model;
     knex?: XKnex;
     baseModel?: IBaseModelSqlV2;
+    updatedColIds: string[];
+    timestamp?: string;
   }): Promise<void>;
   readOnlyPrimariesByPkFromModel(
-    props: { model: Model; id: any; extractDisplayValueData?: boolean }[],
+    props: {
+      model: Model;
+      id: any;
+      extractDisplayValueData?: boolean;
+      displayColumn?: Column;
+    }[],
   ): Promise<any[]>;
+  fetchDisplayValueMap(
+    props: { model: Model; id: any; displayColumn?: Column }[],
+  ): Promise<Map<string, any>>;
+  getLtarDisplayColumnOverride(
+    ltarColumn: Column,
+    model: Model,
+  ): Promise<Column | undefined>;
   extractPksValues(data: any, asString?: boolean): any;
+
+  trackSearchIndexChange(
+    rows: Record<string, any>[] | Record<string, any> | null,
+    prev?: Record<string, any>[] | Record<string, any> | null,
+  ): Promise<void>;
+
+  trackSearchIndexIds(ids: Array<string | number>): Promise<void>;
+
+  trackSearchIndexWritten(ids: Array<string | number>): Promise<void>;
+
+  forgetSearchIndexWritten(ids: Array<string | number>): void;
+
+  trackSearchIndexInserted(
+    rows: Record<string, any>[],
+  ): Promise<Array<string | number> | undefined>;
+
+  trackSearchIndexSince(since: Date): Promise<void>;
+
+  searchIndexOldParents(
+    rowIds: Array<string | number>,
+    columnNames: Iterable<string>,
+  ): Promise<() => Promise<void>>;
   readByPk(
     id?: any,
     validateFormula?: boolean,
@@ -103,6 +162,7 @@ export interface IBaseModelSqlV2 {
       extractOnlyPrimaries?: boolean;
       apiVersion?: NcApiVersion;
       extractOrderColumn?: boolean;
+      fk_display_value_column_id?: string | null;
     },
   ): Promise<any>;
 
@@ -119,16 +179,14 @@ export interface IBaseModelSqlV2 {
 
   beforeInsert(
     data: any,
-    _trx: any,
     req,
     params?: {
       allowSystemColumn?: boolean;
     },
   ): Promise<void>;
-  beforeUpdate(data: any, _trx: any, req): Promise<void>;
+  beforeUpdate(data: any, req): Promise<void>;
   beforeBulkInsert(
     data: any,
-    _trx: any,
     req,
     params?: {
       allowSystemColumn?: boolean;
@@ -177,31 +235,45 @@ export interface IBaseModelSqlV2 {
   afterInsert({
     data,
     insertData,
-    trx,
     req,
   }: {
     data: any;
     insertData: any;
-    trx: any;
     req: NcRequest;
   }): Promise<void>;
 
   afterUpdate(
     prevData: any,
     newData: any,
-    _trx: any,
     req,
     updateObj?: Record<string, any>,
   ): Promise<void>;
 
-  afterBulkInsert(data: any[], _trx: any, req): Promise<void>;
+  afterBulkInsert(data: any[], req): Promise<void>;
+
+  /** Reads inserted rows back by pk (`___`-joined strings) and fires `afterBulkInsert` for them. */
+  dispatchInsertHooks(pks: string[], req): Promise<void>;
 
   afterBulkDelete(
     data: any,
-    _trx: any,
+    req: any,
+    isBulkAllOperation?: boolean,
+    bulkEventType?: AuditV1OperationTypes,
+    rowEventType?: AuditV1OperationTypes,
+  ): Promise<void>;
+
+  afterBulkRestore(
+    data: any,
     req: any,
     isBulkAllOperation?: boolean,
   ): Promise<void>;
+
+  permanentDeleteByIds(
+    rowIds: string[],
+    cookie: any,
+    isBulkAllOperation?: boolean,
+    options?: PermanentDeleteOptions,
+  ): Promise<any[]>;
 
   applySortAndFilter(param: {
     table: Model;
@@ -254,18 +326,24 @@ export interface IBaseModelSqlV2 {
     aliasToColumnBuilder?: any,
   ): Promise<any>;
 
-  errorInsert(_e, _data, _trx, _cookie): void | Promise<void>;
-  errorUpdate(_e, _data, _trx, _cookie): void | Promise<void>;
+  errorInsert(_e, _data, _cookie): void | Promise<void>;
+  errorUpdate(_e, _data, _cookie): void | Promise<void>;
 
   prepareNestedLinkQb(param: {
     nestedCols: Column[];
     data: Record<string, any>;
     insertObj: Record<string, any>;
     req: NcRequest;
+    rejectLinkTakeover?: boolean;
   }): Promise<{
-    postInsertOps: ((rowId: any) => Promise<string>)[];
-    preInsertOps: (() => Promise<string>)[];
-    postInsertAuditOps: ((rowId: any) => Promise<void>)[];
+    postInsertOps: ((
+      rowId: any,
+      trx?: Knex | Knex.Transaction,
+    ) => Promise<string>)[];
+    preInsertOps: ((trx?: Knex | Knex.Transaction) => Promise<string>)[];
+    postInsertAuditEntries: NestedLinkAuditEntry[];
+    postInsertLastModifiedEntries: NestedLinkLastModifiedEntry[];
+    displacedRecords: DisplacedRecord[];
   }>;
 
   handleValidateBulkInsert(
@@ -275,6 +353,7 @@ export interface IBaseModelSqlV2 {
       allowSystemColumn: boolean;
       undo: boolean;
       typecast: boolean;
+      byTitleOrId?: boolean;
     },
   ): Promise<any>;
 
@@ -308,9 +387,19 @@ export interface IBaseModelSqlV2 {
       type: RelationTypes;
     }>,
   ): Promise<void>;
+  hasActiveUpdateHooks(): Promise<boolean>;
+  readRowsForLinkHooks(
+    rowIds: unknown[],
+    trx?: Knex.Transaction,
+  ): Promise<Record<string, any>[]>;
+  afterLinkUpdate(
+    prevData: Record<string, any>[],
+    newData: Record<string, any>[],
+    req: NcRequest,
+  ): Promise<void>;
 
   sanitizeQuery(query: string | string[]): any;
-  getNestedColumn(column: Column): Promise<Column | any>;
+  getNestedColumn(column: Column, context?: NcContext): Promise<Column | any>;
 
   checkPermission(params: {
     entity: PermissionEntity;
@@ -325,6 +414,8 @@ export interface IBaseModelSqlV2 {
     chunkSize?: number;
     apiVersion?: NcApiVersion;
     args?: any;
+    extractOnlyPrimaries?: boolean;
+    deletedOnly?: boolean;
   }): Promise<any[]>;
 
   list(
@@ -350,15 +441,58 @@ export interface IBaseModelSqlV2 {
       skipSubstitutingColumnIds?: boolean;
     },
   ): Promise<any>;
+  selectObject(params: {
+    fieldsSet?: Set<string>;
+    qb: Knex.QueryBuilder & Knex.QueryInterface;
+    columns?: Column[];
+    fields?: string[] | string;
+    extractPkAndPv?: boolean;
+    viewId?: string;
+    alias?: string;
+    validateFormula?: boolean;
+    pkAndPvOnly?: boolean;
+    linksAsLtar?: boolean;
+    fk_display_value_column_id?: string | null;
+  }): Promise<void>;
+  getProto(param?: {
+    apiVersion?: NcApiVersion;
+    linksAsLtar?: boolean;
+  }): Promise<
+    {
+      __proto__?: {
+        __columnAliases?: {
+          [key: string]: any;
+        };
+      };
+    } & {
+      [key: string]: any;
+    }
+  >;
 
-  broadcastLinkUpdates(ids: Array<string>): Promise<void>;
+  broadcastLinkUpdates(
+    ids: Array<string>,
+    linkColumnIds?: string[],
+  ): Promise<void>;
   getSource(): Promise<Source>;
+  /**
+   * Creates a non-transactional clone of this instance for operations
+   * that need to run outside the current transaction context.
+   */
+  getNonTransactionalClone(): IBaseModelSqlV2;
+  getNonPublicClone(): IBaseModelSqlV2;
 
+  now(): string;
+  schema?: string;
   get viewId(): string;
+  /** Returns the active database driver (transaction if active, otherwise base driver) */
   get dbDriver(): CustomKnex;
+  /** Returns the base (non-transactional) database driver */
+  get knex(): CustomKnex;
   get isSqlite(): boolean;
   get isPg(): boolean;
   get isMySQL(): boolean;
+  get isMssql(): boolean;
+  get isOracle(): boolean;
   get isSnowflake(): boolean;
   get isDatabricks(): boolean;
   get clientType(): string;
@@ -366,5 +500,29 @@ export interface IBaseModelSqlV2 {
     isSqlite: boolean;
     isPg: boolean;
     isMySQL: boolean;
+    isMssql: boolean;
+    isOracle: boolean;
   };
+
+  /**
+   * Set to true when a formula dry-run fails during validateFormula.
+   * Subsequent dry-runs on the same instance short-circuit immediately
+   * to avoid amplifying requests to an overwhelmed external source.
+   */
+  formulaDryRunFailed?: boolean;
+  getRlsConditions(): Promise<Filter[]>;
+  getSoftDeleteFilter(tableAlias?: string): Promise<Knex.QueryCallback | null>;
+  usesGroupingKeyQuery(column: Column): Promise<boolean>;
+  getTrashAwareFkGroupParent(
+    column: Column,
+  ): Promise<TrashAwareFkGroupParent | null>;
+  getGroupingKeyQuery(
+    column: Column,
+    rootRef?: string,
+  ): Promise<{ sql: Knex.Raw }>;
+  updateLinkedRecordsOnDelete(deletedIds: any[], cookie?: any): Promise<void>;
+  afterSoftDeleteCompleted(params: {
+    cookie: NcRequest;
+    operationNow: string;
+  }): Promise<void>;
 }

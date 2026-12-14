@@ -16,23 +16,23 @@ const { toggleRead, deleteNotification } = notificationStore
 </script>
 
 <template>
-  <div class="flex pl-6 pr-4 w-full overflow-x-hidden group py-4 hover:bg-gray-50 gap-3 relative cursor-pointer">
+  <div class="flex pl-6 pr-4 w-full overflow-x-hidden group py-4 hover:bg-nc-bg-gray-extralight gap-3 relative cursor-pointer">
     <div class="w-9.625">
       <slot name="avatar">
-        <img src="~assets/img/brand/nocodb-logo.svg" alt="NocoDB" class="w-8" />
+        <GeneralIcon icon="nocodb1" class="w-8 h-8" />
       </slot>
     </div>
 
     <div class="text-[13px] min-h-12 w-full leading-5">
       <slot />
     </div>
-    <div v-if="item" class="text-xs whitespace-nowrap absolute right-4.1 bottom-5 text-gray-600">
+    <div v-if="item" class="text-xs whitespace-nowrap absolute right-4.1 bottom-5 text-nc-content-gray-subtle2">
       {{ timeAgo(item.created_at) }}
     </div>
     <div class="flex items-start">
       <NcTooltip v-if="!item.is_read">
         <template #title>
-          <span>Mark as read</span>
+          <span>{{ $t('labels.markAsRead') }}</span>
         </template>
 
         <NcButton
@@ -44,7 +44,7 @@ const { toggleRead, deleteNotification } = notificationStore
           size="xsmall"
           @click.stop="() => toggleRead(item)"
         >
-          <GeneralIcon icon="check" class="text-gray-700" />
+          <GeneralIcon icon="check" class="text-nc-content-gray-subtle" />
         </NcButton>
       </NcTooltip>
       <NcDropdown
@@ -61,9 +61,9 @@ const { toggleRead, deleteNotification } = notificationStore
 
         <template #overlay>
           <NcMenu variant="small">
-            <NcMenuItem @click.stop="() => toggleRead(item)"> Mark as unread </NcMenuItem>
+            <NcMenuItem @click.stop="() => toggleRead(item)"> {{ $t('labels.markAsUnread') }} </NcMenuItem>
             <NcDivider />
-            <NcMenuItem danger @click.stop="deleteNotification(item)"> Delete </NcMenuItem>
+            <NcMenuItem danger @click.stop="deleteNotification(item)"> {{ $t('general.delete') }} </NcMenuItem>
           </NcMenu>
         </template>
       </NcDropdown>

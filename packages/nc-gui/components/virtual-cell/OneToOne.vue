@@ -25,6 +25,9 @@ const clientMousePosition = inject(ClientMousePositionInj, reactive(clientMouseP
 
 const isExpandedFormOpen = inject(IsExpandedFormOpenInj, ref(false))
 
+// Inject breadcrumbs before dropdown teleport boundary
+const parentBreadcrumbs = inject(TemplateBreadcrumbsInj, ref([]))
+
 const canvasCellEventData = inject(CanvasCellEventDataInj, reactive<CanvasCellEventDataInjType>({}))
 
 const cellEventHook = inject(CellEventHookInj, null)
@@ -41,14 +44,24 @@ const isOpen = ref(false)
 
 const { state, isNew, removeLTARRef } = useSmartsheetRowStoreOrThrow()
 
-const { relatedTableMeta, loadRelatedTableMeta, relatedTableDisplayValueProp, relatedTableDisplayValuePropId, unlink } =
-  useProvideLTARStore(column as Ref<Required<ColumnType>>, row, isNew, reloadRowTrigger.trigger)
+const {
+  relatedTableMeta,
+  loadRelatedTableMeta,
+  relatedTableDisplayValueProp,
+  relatedTableDisplayValuePropId,
+  relatedChipDisplay,
+  unlink,
+} = useProvideLTARStore(column as Ref<Required<ColumnType>>, row, isNew, reloadRowTrigger.trigger)
 
 await loadRelatedTableMeta()
 
 const hasEditPermission = computed(() => {
-  return (!readOnly.value && isUIAllowed('dataEdit') && !isUnderLookup.value) || isForm.value
+  return (!readOnly.value && isUIAllowed('dataEdit') && !isUnderLookup.value) || (isForm.value && !readOnly.value)
 })
+
+// Interface grid/list viz provide 'simple' — the compact single-list picker
+// (checkmark + clear-selection) replaces the classic search-to-link modal.
+const { isSimpleLinkRecordList, isSimpleLinkRecordListReadonly } = useLinkRecordDropdownVariant(hasEditPermission)
 
 const addIcon = computed(() => (cellValue?.value ? 'maximize' : 'plus'))
 
@@ -62,6 +75,8 @@ const value = computed(() => {
   }
   return null
 })
+
+const chip = computed(() => relatedChipDisplay(value.value))
 
 const unlinkRef = async (rec: Record<string, any>) => {
   if (isNew.value) {
@@ -149,18 +164,14 @@ onUnmounted(() => {
 </script>
 
 <template>
-  <LazyVirtualCellComponentsLinkRecordDropdown v-model:is-open="isOpen">
+  <LazyVirtualCellComponentsLinkRecordDropdown v-model:is-open="isOpen" :variant="isSimpleLinkRecordList ? 'simple' : 'classic'">
     <div class="nc-cell-field flex w-full chips-wrapper items-center min-h-6.5 relative" :class="{ active }">
       <div class="chips flex items-center flex-1 max-w-[calc(100%_-_16px)] min-h-[28px]">
         <template v-if="value && (relatedTableDisplayValueProp || relatedTableDisplayValuePropId)">
           <VirtualCellComponentsItemChip
             :item="value"
-            :value="
-              !Array.isArray(value) && typeof value === 'object'
-                ? value[relatedTableDisplayValueProp] ?? value[relatedTableDisplayValuePropId]
-                : value
-            "
-            :column="belongsToColumn"
+            :value="chip.value"
+            :column="chip.column"
             :show-unlink-button="true"
             @unlink="unlinkRef(value)"
           />
@@ -171,24 +182,38 @@ onUnmounted(() => {
         v-if="hasEditPermission"
         class="flex justify-end group gap-1 min-h-4 items-center"
         tabindex="0"
+        role="button"
+        :aria-label="$t('activity.linkRecord')"
         @keydown.enter.stop="listItemsDlg = true"
+        @keydown.space.stop.prevent="listItemsDlg = true"
       >
         <GeneralIcon
-          :icon="addIcon"
-          class="!text-md select-none text-gray-700 nc-action-icon nc-plus invisible group-hover:visible group-focus:visible"
+          :icon="isSimpleLinkRecordList ? 'chevronDown' : addIcon"
+          class="!text-md select-none text-nc-content-gray-subtle nc-action-icon nc-plus invisible group-hover:visible group-focus:visible"
           :class="{
-            '!visible !text-gray-600': isCanvasInjected && active,
+            '!visible !text-nc-content-gray-subtle2': isCanvasInjected && active && !isSimpleLinkRecordList,
+            '!text-nc-content-gray-muted': isSimpleLinkRecordList,
+            '!visible': isCanvasInjected && active,
           }"
           @click.stop="listItemsDlg = true"
         />
       </div>
     </div>
     <template #overlay>
+      <LazyVirtualCellComponentsLinkRecordSimpleList
+        v-if="isSimpleLinkRecordList && listItemsDlg"
+        v-model="listItemsDlg"
+        :column="belongsToColumn"
+        :linked-record="value"
+        :readonly="isSimpleLinkRecordListReadonly"
+        @escape="isOpen = false"
+      />
       <LazyVirtualCellComponentsUnLinkedItems
-        v-if="listItemsDlg"
+        v-if="!isSimpleLinkRecordList && listItemsDlg"
         v-model="listItemsDlg"
         :column="belongsToColumn"
         hide-back-btn
+        :parent-breadcrumbs="parentBreadcrumbs"
         @escape="isOpen = false"
       />
     </template>

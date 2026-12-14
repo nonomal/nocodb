@@ -62,6 +62,26 @@ export class OptionsNotExistsError extends BadRequestV2 {
   validOptions: string[];
 }
 
+export class UniqueConstraintViolationError extends BadRequestV2 {
+  constructor({ value, fieldName }: { value: string; fieldName: string }) {
+    let message = `${fieldName} field unique constraint violation. Value '${value}' already exists.`;
+
+    if (value === 'unknown') {
+      message = `${fieldName} field unique constraint violation.`;
+    }
+
+    super(message);
+    this.value = value;
+    this.fieldName = fieldName;
+  }
+  value: string;
+  fieldName: string;
+  /** The record that already holds the value, when the caller can read it. */
+  details?: {
+    records: Array<{ id: unknown; fields?: Record<string, unknown> }>;
+  };
+}
+
 export class TestConnectionError extends NcBaseError {
   public sql_code?: string;
 

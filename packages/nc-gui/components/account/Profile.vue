@@ -1,12 +1,14 @@
 <script lang="ts" setup>
 import { IconType, PublicAttachmentScope } from 'nocodb-sdk'
 
-const { user } = useGlobal()
+const { user, isMobileMode } = useGlobal()
 
 const { t } = useI18n()
 
 const isErrored = ref(false)
 const isProfileUpdating = ref(false)
+
+const copyBtnRef = ref()
 
 const form = ref<{
   title: string
@@ -84,6 +86,8 @@ const saveChanges = async (isIconUpdate = false) => {
 
 const email = computed(() => user.value?.email)
 
+const namePlaceholder = computed(() => extractUserDisplayNameOrEmail(user.value ?? undefined) || t('general.name'))
+
 const imageCropperData = ref<Omit<ImageCropperProps, 'showCropper'>>({
   cropperConfig: {
     stencilProps: {
@@ -133,7 +137,7 @@ const onCancel = () => {
 
 <template>
   <div class="flex flex-col">
-    <NcPageHeader>
+    <NcPageHeader v-if="!isMobileMode">
       <template #icon>
         <GeneralIcon class="flex-none !h-5 !w-5" icon="user" />
       </template>
@@ -145,7 +149,7 @@ const onCancel = () => {
     </NcPageHeader>
     <div class="h-[calc(100vh_-_100px)] flex flex-col gap-6 overflow-auto nc-scrollbar-thin">
       <div class="h-full nc-content-max-w p-6">
-        <div class="flex flex-col w-150 mx-auto">
+        <div class="flex flex-col w-150 max-w-full mx-auto">
           <div class="nc-settings-item-card-wrapper mt-5">
             <div class="nc-settings-item-heading text-nc-content-gray-emphasis">
               {{ $t('labels.accountDetails') }}
@@ -153,7 +157,7 @@ const onCancel = () => {
 
             <div class="nc-settings-item-card p-6">
               <a-form ref="formValidator" layout="vertical" no-style :model="form" class="w-full" @finish="() => saveChanges()">
-                <div class="flex gap-4">
+                <div class="flex gap-4" :class="{ 'flex-col': isMobileMode }">
                   <div>
                     <GeneralIconSelector
                       v-model:icon="form.icon"
@@ -184,18 +188,40 @@ const onCancel = () => {
 
                   <div class="flex-1 flex flex-col gap-4">
                     <div>
-                      <div class="text-gray-800 mb-2" data-rec="true">{{ $t('general.name') }}</div>
+                      <div
+                        class="flex gap-1.5 justify-between mb-2"
+                        :class="isMobileMode ? 'flex-col items-start' : 'items-center'"
+                      >
+                        <div class="text-nc-content-gray" data-rec="true">{{ $t('general.name') }}</div>
+                        <NcTooltip v-if="user" :title="$t('labels.clickToCopyUserID')" placement="top" hide-on-click class="flex">
+                          <div
+                            data-rec="true"
+                            class="flex items-center gap-1.5 text-bodyDefaultSm text-nc-content-gray-subtle2 cursor-pointer"
+                            @click="copyBtnRef?.copyContent()"
+                          >
+                            {{ $t('labels.userIdColon', { userId: user?.id }) }}
+
+                            <GeneralCopyButton
+                              ref="copyBtnRef"
+                              type="text"
+                              size="xxsmall"
+                              :content="user?.id"
+                              :show-toast="false"
+                            />
+                          </div>
+                        </NcTooltip>
+                      </div>
                       <a-form-item name="title" :rules="formRules.title" class="!my-0">
                         <a-input
                           v-model:value="form.title"
                           class="w-full !rounded-lg !px-4 h-10"
-                          :placeholder="$t('general.name')"
+                          :placeholder="namePlaceholder"
                           data-testid="nc-account-settings-rename-input"
                         />
                       </a-form-item>
                     </div>
                     <div>
-                      <div class="text-gray-800 mb-2" data-rec="true">{{ $t('labels.accountEmailID') }}</div>
+                      <div class="text-nc-content-gray mb-2" data-rec="true">{{ $t('labels.accountEmailID') }}</div>
                       <a-input
                         v-model:value="email"
                         class="w-full !rounded-lg !px-4 h-10"

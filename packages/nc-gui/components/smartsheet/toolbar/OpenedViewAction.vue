@@ -1,32 +1,19 @@
 <script lang="ts" setup>
+defineProps<{
+  showOnlyCopyId?: boolean
+}>()
+
 const { activeTable } = storeToRefs(useTablesStore())
-
-const { isMobileMode } = useGlobal()
-
-const { isSharedBase } = storeToRefs(useBase())
-
-const { sharedView } = useSharedView()
-
-const { t } = useI18n()
 
 const { $e } = useNuxtApp()
 
 const viewStore = useViewsStore()
 
-const { activeView, views } = storeToRefs(viewStore)
-const { updateView } = viewStore
+const { activeView } = storeToRefs(viewStore)
 
 const isDropdownOpen = ref(false)
 
 const isViewIdCopied = ref(false)
-
-const isRenaming = ref(false)
-
-const renameInputDom = ref()
-
-const viewRenameTitle = ref('')
-
-const error = ref<string | undefined>()
 
 const updateDescription = async () => {
   if (!activeView.value || !activeView.value.id) return
@@ -50,72 +37,11 @@ const updateDescription = async () => {
   }
 }
 
-const onRenameMenuClick = () => {
-  isRenaming.value = true
-  isDropdownOpen.value = false
-  viewRenameTitle.value = activeView.value!.title
-
-  setTimeout(() => {
-    renameInputDom.value.focus()
-  })
-}
-
-watch(renameInputDom, () => {
-  renameInputDom.value?.focus()
-})
-
-const onRenameBlur = async () => {
-  if (validate()) {
-    activeView.value!.title = viewRenameTitle.value
-    isRenaming.value = false
-    error.value = undefined
-
-    await updateView(activeView.value!.id, {
-      title: viewRenameTitle.value,
-    })
-  } else {
-    renameInputDom.value?.focus()
-  }
-}
-
-/** validate view title */
-function validate() {
-  if (!viewRenameTitle.value || viewRenameTitle.value.trim().length < 0) {
-    error.value = t('msg.error.viewNameRequired')
-
-    return false
-  }
-
-  if (viewRenameTitle.value.trim().length > 255) {
-    error.value = t('msg.error.nameMaxLength256')
-
-    return false
-  }
-
-  if (views.value.some((v) => v.title === viewRenameTitle.value && v.id !== activeView.value!.id)) {
-    error.value = t('msg.error.viewNameDuplicate')
-    return false
-  }
-
-  return true
-}
-
-watch(viewRenameTitle, () => {
-  if (error.value) {
-    error.value = undefined
-  }
-})
-
 watch(isDropdownOpen, () => {
   setTimeout(() => {
     isViewIdCopied.value = false
   }, 250)
 })
-
-const resetViewRename = () => {
-  viewRenameTitle.value = activeView.value!.title
-  isRenaming.value = false
-}
 
 function openDeleteDialog() {
   const isOpen = ref(true)
@@ -136,43 +62,16 @@ function openDeleteDialog() {
 </script>
 
 <template>
-  <div
-    v-if="isRenaming"
-    class="h-6 relative"
-    :class="{
-      'max-w-2/5': !isSharedBase && !isMobileMode && activeView?.is_default,
-      'max-w-3/5': !isSharedBase && !isMobileMode && !activeView?.is_default,
-    }"
-  >
-    <input
-      ref="renameInputDom"
-      v-model="viewRenameTitle"
-      class="ml-0.25 w-full px-1 py-0.5 rounded-md font-medium text-gray-800"
-      :class="{
-        'outline-brand-500': !error,
-        'outline-red-500 pr-6': error,
-      }"
-      @blur="onRenameBlur"
-      @keydown.enter="onRenameBlur"
-      @keydown.esc="resetViewRename"
-    />
-    <NcTooltip v-if="error" class="absolute top-0.25 right-0.5 bg-white rounded-lg">
-      <template #title>
-        {{ error }}
-      </template>
-      <GeneralIcon icon="info" class="cursor-pointer" />
-    </NcTooltip>
-  </div>
   <NcDropdown
-    v-else-if="!sharedView"
     v-model:visible="isDropdownOpen"
-    class="!xs:pointer-events-none nc-actions-menu-btn nc-view-context-btn"
+    class="nc-actions-menu-btn nc-view-context-btn"
     overlay-class-name="nc-dropdown-actions-menu"
   >
     <div>
       <NcButton
         v-e="['c:toolbar:view-actions']"
         class="nc-view-action-menu-btn nc-toolbar-btn !border-0 !h-7 !px-1.5 !min-w-7"
+        :aria-label="$t('labels.viewActions')"
         size="small"
         type="secondary"
       >
@@ -185,8 +84,8 @@ function openDeleteDialog() {
       <SmartsheetToolbarViewActionMenu
         :table="activeTable"
         :view="activeView"
+        :show-only-copy-id="showOnlyCopyId"
         @close-modal="isDropdownOpen = false"
-        @rename="onRenameMenuClick"
         @delete="openDeleteDialog"
         @description-update="updateDescription"
       />

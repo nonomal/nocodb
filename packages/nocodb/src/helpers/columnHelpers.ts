@@ -1,32 +1,53 @@
 import { customAlphabet } from 'nanoid';
 import {
   AppEvents,
+  getAvailableRollupForColumn,
   getAvailableRollupForUiType,
+  isAllowedLmtTrackedField,
+  isFieldTrackingLmbCol,
+  isFieldTrackingLmtCol,
+  isLinksOrLTAR,
+  isMMOrMMLike,
+  isRollupAggregatableColumn,
+  isRollupFormulaTargetColumn,
+  NcBaseError,
+  OperationSource,
+  parseProp,
   RelationTypes,
+  ROLLUP_FORMULA_FUNCTION,
+  SqlUiFactory,
   UITypes,
+  validateFormulaAndExtractTreeWithType,
+  WebhookActions,
 } from 'nocodb-sdk';
 import { pluralize, singularize } from 'inflection';
 import { REGEXSTR_INTL_LETTER, REGEXSTR_NUMERIC_ARABIC } from 'nocodb-sdk';
+import { NcError } from './ncError';
 import type {
   BoolType,
   ColumnReqType,
-  LinkToAnotherRecordType,
   LookupColumnReqType,
   NcRequest,
+  ParsedFormulaNode,
   RollupColumnReqType,
   TableType,
 } from 'nocodb-sdk';
 import type LinkToAnotherRecordColumn from '~/models/LinkToAnotherRecordColumn';
 import type LookupColumn from '~/models/LookupColumn';
-import type Model from '~/models/Model';
 import type { NcContext } from '~/interface/config';
 import type { RollupColumn, View } from '~/models';
-import { GridViewColumn } from '~/models';
+import type { ColumnWebhookManager } from '~/utils/column-webhook-manager';
+import type { LtarHmBtIds } from '~/services/columns.service.type';
+import Model from '~/models/Model';
+import { GridViewColumn, Source } from '~/models';
+import { getRelatedModelMap } from '~/utils/getRelatedModelMap';
 import validateParams from '~/helpers/validateParams';
 import { getUniqueColumnAliasName } from '~/helpers/getUniqueName';
 import Column from '~/models/Column';
 import { DriverClient } from '~/utils/nc-config';
 import Noco from '~/Noco';
+import { META_COL_NAME } from '~/constants';
+import { pluralizeTitle } from '~/helpers/pluralizeTitle';
 
 export const randomID = customAlphabet(
   '1234567890abcdefghijklmnopqrstuvwxyz_',
@@ -50,6 +71,11 @@ export async function createHmAndBtColumn(
   colExtra?: any,
   parentColumn?: Column,
   isCustom = false,
+  columnWebhookManager?: ColumnWebhookManager,
+  // Sandbox-replay only — pre-set IDs honored by `Column.insert` and ID
+  // capture for the recording side. CE callers leave both undefined.
+  idHints?: LtarHmBtIds,
+  out?: LtarHmBtIds,
 ) {
   let savedColumn: Column;
   let crossBaseProps: {
@@ -60,7 +86,7 @@ export async function createHmAndBtColumn(
   // save bt column
   {
     const title = getUniqueColumnAliasName(
-      await child.getColumns(context),
+      await child.getColumns(),
       (type === 'bt' && alias) || `${parent.title}`,
     );
 
@@ -75,6 +101,7 @@ export async function createHmAndBtColumn(
     const childRelCol = await Column.insert<LinkToAnotherRecordColumn>(
       { ...context, base_id: child.base_id },
       {
+        ...(idHints?.childRelColId ? { id: idHints.childRelColId } : {}),
         title,
 
         fk_model_id: child.id,
@@ -89,18 +116,36 @@ export async function createHmAndBtColumn(
 
         ...crossBaseProps,
 
+        // Match the hardcoded FK rules used by `relationCreate` in
+        // ColumnsService so metadata reflects the real DB constraint and
+        // downstream cascade logic (shouldCascadeLinkCleanup) works.
+        dr: 'NO ACTION',
+        ur: 'NO ACTION',
+
         virtual,
+        readonly: colExtra?.readonly || false,
         // if self referencing treat it as system field to hide from ui
         system: isSystemCol || parent.id === child.id,
         fk_col_name: fkColName,
         fk_index_name: fkColName,
         ...(type === 'bt' ? colExtra : {}),
+        // Custom links are always V1
+        ...(isCustom ? { version: 1 } : {}),
         meta: {
           ...(colExtra?.meta || {}),
           custom: isCustom,
         },
       },
     );
+    if (out) out.childRelColId = childRelCol.id;
+    await columnWebhookManager?.addNewColumnById({
+      columnId: childRelCol.id,
+      action: WebhookActions.INSERT,
+      context: {
+        ...context,
+        base_id: childRelCol.base_id,
+      },
+    });
     if (!isSystemCol)
       Noco.appHooksService.emit(AppEvents.COLUMN_CREATE, {
         table: child,
@@ -108,18 +153,18 @@ export async function createHmAndBtColumn(
         columnId: childRelCol.id,
         req,
         context,
-        columns: await child.getCachedColumns(context),
+        columns: await child.getCachedColumns(),
       });
   }
   // save hm column
   {
     const title = getUniqueColumnAliasName(
-      await parent.getColumns(context),
+      await parent.getColumns(),
       (type === 'hm' && alias) || pluralize(child.title),
     );
     const meta = {
       ...(columnMeta || {}),
-      plural: columnMeta?.plural || pluralize(child.title),
+      plural: columnMeta?.plural || pluralizeTitle(child.title),
       singular: columnMeta?.singular || singularize(child.title),
       custom: isCustom,
     };
@@ -135,6 +180,7 @@ export async function createHmAndBtColumn(
     savedColumn = await Column.insert(
       { ...context, base_id: parent.base_id },
       {
+        ...(idHints?.savedColumnId ? { id: idHints.savedColumnId } : {}),
         title,
         fk_model_id: parent.id,
         uidt: isLinks ? UITypes.Links : UITypes.LinkToAnotherRecord,
@@ -143,15 +189,29 @@ export async function createHmAndBtColumn(
         fk_child_column_id: childColumn.id,
         fk_parent_column_id: parentColumn?.id || parent.primaryKey.id,
         fk_related_model_id: child.id,
+        dr: 'NO ACTION',
+        ur: 'NO ACTION',
+        readonly: colExtra?.readonly || false,
         virtual,
         system: isSystemCol,
         fk_col_name: fkColName,
         fk_index_name: fkColName,
         meta,
         ...(type === 'hm' ? colExtra : {}),
+        // Custom links are always V1
+        ...(isCustom ? { version: 1 } : {}),
         ...crossBaseProps,
       },
     );
+    if (out) out.savedColumnId = savedColumn.id;
+    await columnWebhookManager?.addNewColumnById({
+      columnId: savedColumn.id,
+      action: WebhookActions.INSERT,
+      context: {
+        ...context,
+        base_id: savedColumn.base_id,
+      },
+    });
     if (!isSystemCol)
       Noco.appHooksService.emit(AppEvents.COLUMN_CREATE, {
         table: parent,
@@ -159,7 +219,7 @@ export async function createHmAndBtColumn(
         columnId: savedColumn.id,
         req: req,
         context,
-        columns: await parent.getCachedColumns(context),
+        columns: await parent.getCachedColumns(),
       });
   }
   return savedColumn;
@@ -195,6 +255,10 @@ export async function createOOColumn(
   colExtra?: any,
   parentColumn?: Column,
   isCustom = false,
+  columnWebhookManager?: ColumnWebhookManager,
+  // Sandbox-replay only — see `createHmAndBtColumn` for shape and rationale.
+  idHints?: LtarHmBtIds,
+  out?: LtarHmBtIds,
 ) {
   let savedColumn: Column;
 
@@ -209,7 +273,7 @@ export async function createOOColumn(
   // save bt column
   {
     const title = getUniqueColumnAliasName(
-      await child.getColumns(parentContext),
+      await child.getColumns(),
       `${parent.title}`,
     );
 
@@ -224,6 +288,7 @@ export async function createOOColumn(
     const childRelCol = await Column.insert<LinkToAnotherRecordColumn>(
       childContext,
       {
+        ...(idHints?.childRelColId ? { id: idHints.childRelColId } : {}),
         title,
         fk_model_id: child.id,
         // ref_db_alias
@@ -234,12 +299,17 @@ export async function createOOColumn(
         fk_child_column_id: childColumn.id,
         fk_parent_column_id: parentColumn?.id || parent.primaryKey.id,
         fk_related_model_id: parent.id,
+        dr: 'NO ACTION',
+        ur: 'NO ACTION',
         virtual,
+        readonly: colExtra?.readonly || false,
         // if self referencing treat it as system field to hide from ui
         system: isSystemCol || parent.id === child.id,
         fk_col_name: fkColName,
         fk_index_name: fkColName,
         // ...(colExtra || {}),
+        // Custom links are always V1
+        ...(isCustom ? { version: 1 } : {}),
         meta: {
           ...(colExtra?.meta || {}),
           // one-to-one relation is combination of both hm and bt to identify table which have
@@ -250,20 +320,29 @@ export async function createOOColumn(
         ...crossBaseProps,
       },
     );
+    if (out) out.childRelColId = childRelCol.id;
 
+    await columnWebhookManager?.addNewColumnById({
+      columnId: childRelCol.id,
+      action: WebhookActions.INSERT,
+      context: {
+        ...context,
+        base_id: childRelCol.base_id,
+      },
+    });
     Noco.appHooksService.emit(AppEvents.COLUMN_CREATE, {
       table: child,
       column: childRelCol,
       columnId: childRelCol.id,
       req,
       context: childContext,
-      columns: await child.getCachedColumns(childContext),
+      columns: await child.getCachedColumns(),
     });
   }
   // save hm column
   {
     const title = getUniqueColumnAliasName(
-      await parent.getColumns(parentContext),
+      await parent.getColumns(),
       alias || child.title,
     );
 
@@ -282,12 +361,13 @@ export async function createOOColumn(
 
     const meta = {
       ...(columnMeta || {}),
-      plural: columnMeta?.plural || pluralize(child.title),
+      plural: columnMeta?.plural || pluralizeTitle(child.title),
       singular: columnMeta?.singular || singularize(child.title),
       custom: isCustom,
     };
 
     savedColumn = await Column.insert(parentContext, {
+      ...(idHints?.savedColumnId ? { id: idHints.savedColumnId } : {}),
       title,
       fk_model_id: parent.id,
       uidt: UITypes.LinkToAnotherRecord,
@@ -296,22 +376,36 @@ export async function createOOColumn(
       fk_child_column_id: childColumn.id,
       fk_parent_column_id: parentColumn?.id || parent.primaryKey.id,
       fk_related_model_id: child.id,
+      dr: 'NO ACTION',
+      ur: 'NO ACTION',
       virtual,
       system: isSystemCol,
       fk_col_name: fkColName,
       fk_index_name: fkColName,
       meta,
-      ...(colExtra || {}),
+      readonly: colExtra?.readonly || false,
+      // Custom links are always V1
+      ...(isCustom ? { version: 1 } : {}),
       ...crossBaseProps,
+      ...(colExtra || {}),
     });
+    if (out) out.savedColumnId = savedColumn.id;
 
+    await columnWebhookManager?.addNewColumnById({
+      columnId: savedColumn.id,
+      action: WebhookActions.INSERT,
+      context: {
+        ...context,
+        base_id: savedColumn.base_id,
+      },
+    });
     Noco.appHooksService.emit(AppEvents.COLUMN_CREATE, {
       table: parent,
       column: savedColumn,
       columnId: savedColumn.id,
       req,
       context: parentContext,
-      columns: await parent.getCachedColumns(parentContext),
+      columns: await parent.getCachedColumns(),
     });
   }
   return savedColumn;
@@ -319,7 +413,16 @@ export async function createOOColumn(
 
 export async function validateRollupPayload(
   context: NcContext,
-  payload: ColumnReqType | Column,
+  // `title` keeps any column request assignable; the rest is what a rollup reads
+  payload: Pick<
+    RollupColumnReqType,
+    | 'title'
+    | 'fk_relation_column_id'
+    | 'fk_rollup_column_id'
+    | 'rollup_function'
+    | 'rollup_formula'
+  > & { parsed_tree?: ParsedFormulaNode | null; meta?: unknown },
+  ncMeta = Noco.ncMeta,
 ) {
   validateParams(
     [
@@ -332,49 +435,182 @@ export async function validateRollupPayload(
     context,
   );
 
-  const relation = await (
-    await Column.get(context, {
-      colId: (payload as RollupColumnReqType).fk_relation_column_id,
-    })
-  ).getColOptions<LinkToAnotherRecordType>(context);
+  const column = await Column.get(
+    context,
+    { colId: payload.fk_relation_column_id },
+    ncMeta,
+  );
 
-  if (!relation) {
-    throw new Error('Relation column not found');
+  if (!column) {
+    NcError.get(context).relationFieldNotFound(payload.fk_relation_column_id);
   }
 
+  if (!isLinksOrLTAR(column)) {
+    NcError.get(context).badRequest(
+      `A rollup must aggregate through a link field, but "${column.title}" is ${column.uidt}.`,
+    );
+  }
+
+  const relation = await column.getColOptions<LinkToAnotherRecordColumn>(
+    ncMeta,
+  );
+
+  if (!relation) {
+    NcError.get(context).relationFieldNotFound(payload.fk_relation_column_id);
+  }
+
+  const { refContext } = relation.getRelContext();
+
   let relatedColumn: Column;
-  switch (relation.type) {
+  const relationType = isMMOrMMLike(column) ? 'mm' : relation.type;
+  switch (relationType) {
     case 'hm':
-      relatedColumn = await Column.get(context, {
-        colId: relation.fk_child_column_id,
-      });
+      relatedColumn = await Column.get(
+        refContext,
+        { colId: relation.fk_child_column_id },
+        ncMeta,
+      );
       break;
     case 'mm':
     case 'bt':
-      relatedColumn = await Column.get(context, {
-        colId: relation.fk_parent_column_id,
-      });
+      relatedColumn = await Column.get(
+        refContext,
+        { colId: relation.fk_parent_column_id },
+        ncMeta,
+      );
       break;
+    case 'oo':
+      relatedColumn = await Column.get(
+        refContext,
+        {
+          colId: column.meta?.bt
+            ? relation.fk_parent_column_id
+            : relation.fk_child_column_id,
+        },
+        ncMeta,
+      );
+      break;
+    default:
+      NcError.get(context).unSupportedRelation(relationType);
   }
 
-  const relatedTable = await relatedColumn.getModel(context);
+  // e.g. a hidden junction link, whose far side isn't a table of its own
+  if (!relatedColumn) {
+    NcError.get(context).badRequest(
+      `"${column.title}" can't be rolled up: its linked table could not be resolved.`,
+    );
+  }
 
-  const rollupColumn = (await relatedTable.getColumns(context)).find(
-    (c) => c.id === (payload as RollupColumnReqType).fk_rollup_column_id,
+  const relatedTable = await relatedColumn.getModel(ncMeta);
+  // the hidden links into a many-to-many junction table
+  if (relatedTable?.mm) {
+    NcError.get(context).badRequest(
+      `"${column.title}" links to a junction table and can't be rolled up.`,
+    );
+  }
+  const relatedTableColumns = await relatedTable.getColumns(ncMeta);
+
+  const rollupColumn = relatedTableColumns.find(
+    (c) => c.id === payload.fk_rollup_column_id,
   );
 
   if (!rollupColumn)
-    throw new Error('Rollup column not found in related table');
+    NcError.get(context).badRequest('Rollup column not found in related table');
 
+  // Rolling up a link/lookup/barcode-style column would build SQL against a
+  // column that doesn't physically exist, breaking every read of the table.
+  // A formula rollup also reads links (counts) and flattens lookups.
+  const isFormula = payload.rollup_function === ROLLUP_FORMULA_FUNCTION;
   if (
-    !getAvailableRollupForUiType(rollupColumn.uidt).includes(
-      (payload as RollupColumnReqType).rollup_function,
-    )
+    isFormula
+      ? !isRollupFormulaTargetColumn(rollupColumn)
+      : !isRollupAggregatableColumn(rollupColumn)
   ) {
-    throw new Error(
-      `Rollup function (${
-        (payload as RollupColumnReqType).rollup_function
-      }) not available for type (${relatedColumn.uidt})`,
+    const aggregatable = relatedTableColumns
+      .filter(
+        (c) =>
+          !c.system &&
+          isRollupAggregatableColumn(c) &&
+          getAvailableRollupForUiType(c.uidt).length,
+      )
+      .map((c) => c.title);
+
+    NcError.get(context).badRequest(
+      `Field "${rollupColumn.title}" (${rollupColumn.uidt}) in "${relatedTable.title}" cannot be aggregated by a rollup.` +
+        (aggregatable.length
+          ? ` Aggregatable fields are: ${aggregatable.join(', ')}.`
+          : ''),
+    );
+  }
+
+  if (isFormula) {
+    if (!payload.rollup_formula?.trim()) {
+      NcError.get(context).badRequest(
+        'A formula rollup needs a formula over `values`, e.g. SUM(values)',
+      );
+    }
+    const relatedModels = await getRelatedModelMap(
+      refContext,
+      relatedTable,
+      ncMeta,
+    );
+    const source = await Source.get(
+      refContext,
+      relatedTable.source_id,
+      false,
+      ncMeta,
+    );
+    try {
+      payload.parsed_tree = await validateFormulaAndExtractTreeWithType({
+        formula: payload.rollup_formula,
+        columns: [],
+        clientOrSqlUi: SqlUiFactory.create({ client: source?.type }),
+        // the map follows links and lookups only, not a rollup's own link
+        getMeta: async (metaContext, { id }) => {
+          const mapped = relatedModels.get(id);
+          if (mapped) return mapped;
+          const related = await Model.get(metaContext, id, false, ncMeta);
+          await related?.getColumns(ncMeta);
+          return related;
+        },
+        rollup: {
+          valuesColumn: rollupColumn,
+          valuesColumns: relatedTableColumns,
+        },
+      });
+    } catch (e) {
+      // as formula fields: an NcError passes through, the rest (incl. the
+      // parser's syntax errors) is the formula's fault
+      if (e instanceof NcError || e instanceof NcBaseError) throw e;
+      NcError.get(context).formulaError(e.message);
+    }
+    return;
+  }
+
+  // switching back from a formula rollup drops its formula and result format
+  payload.rollup_formula = null;
+  payload.parsed_tree = null;
+  if (payload.meta && typeof payload.meta === 'object') {
+    const {
+      display_type: _type,
+      display_column_meta: _meta,
+      ...meta
+    } = payload.meta as Record<string, unknown>;
+    payload.meta = meta;
+  }
+
+  // a rollup target aggregates as its result type (sum of a text or date
+  // result would fail every read)
+  if (rollupColumn.uidt === UITypes.Rollup) {
+    await rollupColumn.getColOptions(ncMeta);
+  }
+  const availableFunctions =
+    rollupColumn.uidt === UITypes.Rollup
+      ? getAvailableRollupForColumn(rollupColumn)
+      : getAvailableRollupForUiType(rollupColumn.uidt);
+  if (!availableFunctions.includes(payload.rollup_function)) {
+    NcError.get(context).badRequest(
+      `Rollup function (${payload.rollup_function}) not available for type (${rollupColumn.uidt})`,
     );
   }
 }
@@ -390,43 +626,56 @@ export async function validateLookupPayload(
     context,
   );
 
-  // check for circular reference
-  if (columnId) {
-    let lkCol: LookupColumn | LookupColumnReqType =
-      payload as LookupColumnReqType;
-    while (lkCol) {
-      // check if lookup column is same as column itself
-      if (columnId === lkCol.fk_lookup_column_id)
-        throw new Error('Circular lookup reference not allowed');
-      lkCol = await Column.get(context, {
-        colId: lkCol.fk_lookup_column_id,
-      }).then((c: Column) => {
-        if (c.uidt === 'Lookup') {
-          return c.getColOptions<LookupColumn>(context);
-        }
-        return null;
-      });
-    }
-  }
   const column = await Column.get(context, {
     colId: (payload as LookupColumnReqType).fk_relation_column_id,
   });
 
   if (!column) {
-    throw new Error('Relation column not found');
+    NcError.get(context).relationFieldNotFound(
+      (payload as LookupColumnReqType).fk_relation_column_id,
+    );
   }
 
-  const relation = await column.getColOptions<LinkToAnotherRecordColumn>(
-    context,
-  );
-  const { refContext } = relation.getRelContext(context);
+  if (!isLinksOrLTAR(column)) {
+    NcError.get(context).badRequest(
+      `Lookup relation field '${column.title}' must be a Link field, but it is ${column.uidt}`,
+    );
+  }
+
+  const relation = await column.getColOptions<LinkToAnotherRecordColumn>();
 
   if (!relation) {
-    throw new Error('Relation column not found');
+    NcError.get(context).relationFieldNotFound(
+      (payload as LookupColumnReqType).fk_relation_column_id,
+    );
+  }
+
+  const { refContext } = relation.getRelContext();
+
+  // check for circular reference; each hop resolves in its own relation's base
+  if (columnId) {
+    if (columnId === (payload as LookupColumnReqType).fk_lookup_column_id)
+      NcError.get(context).badRequest('Circular lookup reference not allowed');
+
+    let next = await Column.get(refContext, {
+      colId: (payload as LookupColumnReqType).fk_lookup_column_id,
+    });
+    const visited = new Set<string>();
+    while (next?.uidt === UITypes.Lookup && !visited.has(next.id)) {
+      visited.add(next.id);
+      const lkCol = await next.getColOptions<LookupColumn>();
+      if (!lkCol) break;
+      if (columnId === lkCol.fk_lookup_column_id)
+        NcError.get(context).badRequest(
+          'Circular lookup reference not allowed',
+        );
+      next = await lkCol.getLookupColumn();
+    }
   }
 
   let relatedColumn: Column;
-  switch (relation.type) {
+  const relationType = isMMOrMMLike(column) ? 'mm' : relation.type;
+  switch (relationType) {
     case 'hm':
       relatedColumn = await Column.get(refContext, {
         colId: relation.fk_child_column_id,
@@ -447,13 +696,13 @@ export async function validateLookupPayload(
       break;
   }
 
-  const relatedTable = await relatedColumn.getModel(refContext);
+  const relatedTable = await relatedColumn.getModel();
   if (
-    !(await relatedTable.getColumns(refContext)).find(
+    !(await relatedTable.getColumns()).find(
       (c) => c.id === (payload as LookupColumnReqType).fk_lookup_column_id,
     )
   )
-    throw new Error('Lookup column not found in related table');
+    NcError.get(context).badRequest('Lookup column not found in related table');
 }
 
 export const validateRequiredField = (
@@ -505,27 +754,26 @@ export async function populateRollupForLTAR({
   columnMeta?: any;
   alias?: string;
 }) {
-  const model = await column.getModel(context);
+  const model = await column.getModel();
 
-  const views = await model.getViews(context);
+  const views = await model.getViews();
 
   const relatedModel = await column
-    .getColOptions<LinkToAnotherRecordColumn>(context)
-    .then((colOpt) => colOpt.getRelatedTable(context));
-  await relatedModel.getColumns(context);
+    .getColOptions<LinkToAnotherRecordColumn>()
+    .then((colOpt) => colOpt.getRelatedTable());
+  await relatedModel.getColumns();
   const pkId =
-    relatedModel.primaryKey?.id ||
-    (await relatedModel.getColumns(context))[0]?.id;
+    relatedModel.primaryKey?.id || (await relatedModel.getColumns())[0]?.id;
 
   const meta = {
-    plural: columnMeta?.plural || pluralize(relatedModel.title),
+    plural: columnMeta?.plural || pluralizeTitle(relatedModel.title),
     singular: columnMeta?.singular || singularize(relatedModel.title),
   };
 
   await Column.insert<RollupColumn>(context, {
     uidt: UITypes.Links,
     title: getUniqueColumnAliasName(
-      await model.getColumns(context),
+      await model.getColumns(),
       alias || `${relatedModel.title} Count`,
     ),
     fk_rollup_column_id: pkId,
@@ -542,7 +790,11 @@ export async function populateRollupForLTAR({
 }
 
 export const sanitizeColumnName = (name: string, sourceType?: DriverClient) => {
-  if (process.env.NC_SANITIZE_COLUMN_NAME === 'false') return name;
+  if (
+    process.env.NC_DATABASE_COLUMN_NAME_SANITIZE_ENABLED === 'false' ||
+    process.env.NC_SANITIZE_COLUMN_NAME === 'false'
+  )
+    return name;
   let columnName = name.replace(
     new RegExp(`[^${REGEXSTR_INTL_LETTER}${REGEXSTR_NUMERIC_ARABIC}_]`, 'g'),
     '_',
@@ -559,6 +811,78 @@ export const sanitizeColumnName = (name: string, sourceType?: DriverClient) => {
   }
 
   return columnName;
+};
+
+/**
+ * Validates the `meta.fields_mode === 'specific'` configuration of a
+ * LastModifiedTime/LastModifiedBy column: the table must have a row-meta
+ * column (EE + PG internal tables only) and every tracked id must resolve
+ * to a trackable (user-editable, incl. links) column. No-op for any other
+ * column/meta.
+ */
+export const validateLmtTrackedFields = (
+  context: NcContext,
+  {
+    columnBody,
+    columns,
+    allowEmptyTrackedSet = false,
+    existingTrackedIds = [],
+  }: {
+    columnBody: { uidt?: string; meta?: any; tracked_field_ids?: string[] };
+    columns: Column[];
+    /**
+     * Ids already tracked by this column. They are accepted without resolving:
+     * a tracked field that has been trashed stays in the set so restoring it
+     * resumes tracking, and the field editor round-trips the set verbatim —
+     * rejecting it would make the column unsaveable until the field comes back.
+     * Ids being added still have to resolve.
+     */
+    existingTrackedIds?: string[];
+    /**
+     * Import only: a tracked set whose columns all failed to resolve stays
+     * `specific` with zero entries, so the column keeps reading NULL instead
+     * of degrading to `all` and surfacing the row's `updated_at`.
+     */
+    allowEmptyTrackedSet?: boolean;
+  },
+) => {
+  if (
+    columnBody.uidt !== UITypes.LastModifiedTime &&
+    columnBody.uidt !== UITypes.LastModifiedBy
+  )
+    return;
+  const meta = parseProp(columnBody.meta);
+  if (meta?.fields_mode !== 'specific') return;
+
+  const ncError = NcError.get(context);
+
+  if (!columns.find((c) => c.uidt === UITypes.Meta)) {
+    ncError.badRequest(
+      'Tracking specific fields is not supported for this table',
+    );
+  }
+
+  const trackedIds = columnBody.tracked_field_ids;
+  if (
+    !Array.isArray(trackedIds) ||
+    (!trackedIds.length && !allowEmptyTrackedSet)
+  ) {
+    ncError.badRequest('At least one field to track is required');
+  }
+
+  const alreadyTracked = new Set(existingTrackedIds);
+  for (const id of trackedIds) {
+    const tracked = columns.find((c) => c.id === id);
+    if (!tracked) {
+      if (alreadyTracked.has(id)) continue;
+      ncError.fieldNotFound(id);
+    }
+    if (!isAllowedLmtTrackedField(tracked)) {
+      ncError.badRequest(
+        `Field '${tracked.title}' cannot be tracked by a last modified time field`,
+      );
+    }
+  }
 };
 
 // if column is an alias column then return the original column
@@ -581,6 +905,13 @@ export const getRefColumnIfAlias = async (
   )
     return column;
 
+  // a LastModifiedTime/LastModifiedBy column tracking specific fields is
+  // not an alias of the system updated_at/updated_by column — its value is
+  // computed from the row-meta column, so callers must keep the original
+  // column (and its meta) intact
+  if (isFieldTrackingLmtCol(column) || isFieldTrackingLmbCol(column))
+    return column;
+
   return (
     (
       columns ||
@@ -590,20 +921,30 @@ export const getRefColumnIfAlias = async (
 };
 
 export const travelLookupColumn = async ({
-  context,
   column,
 }: {
   context: NcContext;
   column: Column;
-}) => {
-  const lookupColOptions = await column.getColOptions<LookupColumn>(context);
-  const targetColumn = await Column.get(context, {
+}): Promise<Column | null> => {
+  const lookupColOptions = await column.getColOptions<LookupColumn>();
+  if (lookupColOptions?.error) return null;
+
+  const relationColumn = await lookupColOptions.getRelationColumn();
+  if (!relationColumn) return null;
+
+  const relationColOptions =
+    await relationColumn.getColOptions<LinkToAnotherRecordColumn>();
+  const { refContext } = relationColOptions.getRelContext();
+
+  const targetColumn = await Column.get(refContext, {
     colId: lookupColOptions.fk_lookup_column_id,
   });
 
+  if (!targetColumn) return null;
+
   if (targetColumn.uidt === UITypes.Lookup) {
     return travelLookupColumn({
-      context,
+      context: refContext,
       column: targetColumn,
     });
   } else {
@@ -624,4 +965,134 @@ export const getMMColumnNames = (parent: Model, child: Model) => {
     parentCn,
     childCn,
   };
+};
+
+export const TableSystemColumns = (isMetaColSupport = false, isMeta = true) => [
+  {
+    column_name: 'id',
+    title: 'Id',
+    uidt: UITypes.ID,
+    allowNonSystem: false,
+    system: false,
+  },
+  {
+    column_name: 'created_at',
+    title: 'CreatedAt',
+    uidt: UITypes.CreatedTime,
+    allowNonSystem: true,
+    system: true,
+  },
+  {
+    column_name: 'updated_at',
+    title: 'UpdatedAt',
+    uidt: UITypes.LastModifiedTime,
+    allowNonSystem: true,
+    system: true,
+  },
+  {
+    column_name: 'created_by',
+    title: 'nc_created_by',
+    uidt: UITypes.CreatedBy,
+    allowNonSystem: true,
+    system: true,
+  },
+  {
+    column_name: 'updated_by',
+    title: 'nc_updated_by',
+    uidt: UITypes.LastModifiedBy,
+    allowNonSystem: true,
+    system: true,
+  },
+  {
+    column_name: 'nc_order',
+    title: 'nc_order',
+    uidt: UITypes.Order,
+    allowNonSystem: false,
+    system: true,
+  },
+  ...(isMeta
+    ? [
+        {
+          column_name: '__nc_deleted',
+          title: '__nc_deleted',
+          uidt: UITypes.Deleted,
+          allowNonSystem: false,
+          system: true,
+        },
+      ]
+    : []),
+  ...(isMetaColSupport
+    ? [
+        {
+          column_name: META_COL_NAME,
+          title: META_COL_NAME,
+          uidt: UITypes.Meta,
+          allowNonSystem: false,
+          system: true,
+        },
+      ]
+    : []),
+];
+
+export { OperationSource };
+
+export const deleteColumnSystemPropsFromRequest = (
+  col: any,
+  opts?: { operationSource?: OperationSource },
+) => {
+  // remove all properties not in documentations
+  delete col.np;
+  delete col.ns;
+  delete col.clen;
+  delete col.cop;
+  delete col.pk;
+  delete col.rqd;
+  delete col.un;
+  delete col.ai;
+  delete col.cc;
+  delete col.csn;
+  // dtxs is scale, used in decimal uidt
+  // delete col.dtxs;
+  delete col.au;
+  delete col.validate;
+
+  delete col.dt;
+  delete col.dtx;
+  // Reads sign an Attachment default, which no write ever checks.
+  if (col.uidt === UITypes.Attachment) delete col.cdf;
+  switch (opts?.operationSource) {
+    case OperationSource.AT_IMPORT: {
+      const isNcRecordColumn =
+        col.system && ['ncRecordId', 'ncRecordHash'].includes(col.title);
+      if (!isNcRecordColumn) {
+        delete col.system;
+      }
+      break;
+    }
+    case OperationSource.SYNC: {
+      // table-sync flags its Remote*/Sync* metadata columns as system so they
+      // hide behind the "Show system fields" toggle. Honor the caller's
+      // `system` flag here instead of stripping it.
+      break;
+    }
+    default: {
+      delete col.system;
+    }
+  }
+};
+
+// get the reverse type of the relation
+export const getRevType = (type: RelationTypes) => {
+  switch (type) {
+    case RelationTypes.BELONGS_TO:
+      return RelationTypes.HAS_MANY;
+    case RelationTypes.HAS_MANY:
+      return RelationTypes.BELONGS_TO;
+    case RelationTypes.MANY_TO_ONE:
+      return RelationTypes.ONE_TO_MANY;
+    case RelationTypes.ONE_TO_MANY:
+      return RelationTypes.MANY_TO_ONE;
+  }
+
+  return type;
 };

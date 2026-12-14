@@ -2,9 +2,10 @@ import { BoolType } from '../Api';
 import UITypes from '../UITypes';
 
 import { MysqlUi } from './MysqlUi';
-import { OracleUi } from './OracleUi';
 import { PgUi } from './PgUi';
 import { SqliteUi } from './SqliteUi';
+import { MssqlUi } from './MssqlUi';
+import { OracleUi } from './OracleUi';
 import { SnowflakeUi } from './SnowflakeUi';
 import { DatabricksUi } from './DatabricksUi';
 import { SqlUi } from './SqlUI.types';
@@ -32,14 +33,18 @@ export class SqlUiFactory {
     if (connectionConfig.client === 'sqlite3') {
       return new SqliteUi();
     }
-    if (connectionConfig.client === 'oracledb') {
-      return new OracleUi();
-    }
-
     if (connectionConfig.client === 'pg') {
       // if (connectionConfig.meta.dbtype === "yugabyte")
       //   return Yugabyte;
       return new PgUi();
+    }
+
+    if (connectionConfig.client === 'mssql') {
+      return new MssqlUi();
+    }
+
+    if (connectionConfig.client === 'oracledb') {
+      return new OracleUi();
     }
 
     if (connectionConfig.client === 'snowflake') {

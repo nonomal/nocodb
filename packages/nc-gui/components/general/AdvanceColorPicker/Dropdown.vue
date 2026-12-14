@@ -2,6 +2,8 @@
 interface Props {
   modelValue?: string | null
   disabled?: boolean
+  /** Forwarded to the picker — see AdvanceColorPicker's `palette`. */
+  palette?: 'full' | 'chip'
 }
 
 interface Emits {
@@ -32,12 +34,13 @@ const onColorChange = (value: string) => {
     :auto-close="false"
     :disabled="disabled"
     overlay-class-name="nc-select-option-color-picker"
+    use-backdrop
   >
     <slot></slot>
     <template v-if="!slotHasChildren()">
       <button
         type="button"
-        class="p-1 inline-flex content-center items-center justify-center aspect-square rounded-md min-w-[30px] min-h-[30px] hover:border-gray-200 border-2"
+        class="p-1 inline-flex content-center items-center justify-center aspect-square rounded-md min-w-[30px] min-h-[30px] hover:border-nc-border-gray-medium border-2"
         :style="{
           ...vModel ? ({'background-color': vModel!}) : {},
         }"
@@ -53,7 +56,7 @@ const onColorChange = (value: string) => {
       </button>
     </template>
     <template #overlay>
-      <GeneralAdvanceColorPicker v-model="vModel" :is-open="isOpenColorPicker" @input="onColorChange">
+      <GeneralAdvanceColorPicker v-model="vModel" :is-open="isOpenColorPicker" :palette="palette" @input="onColorChange">
       </GeneralAdvanceColorPicker>
     </template>
   </NcDropdown>

@@ -1,9 +1,11 @@
 <script lang="ts" setup>
 const { api, error } = useApi({ useGlobalInstance: true })
 
+const { $e } = useNuxtApp()
+
 const { t } = useI18n()
 
-const { signOut } = useGlobal()
+const { refreshToken } = useGlobal()
 
 const formValidator = ref()
 
@@ -12,6 +14,9 @@ const form = reactive({
   password: '',
   passwordRepeat: '',
 })
+
+// Sessions always end; apps and tokens only when the user opts in.
+const disconnectApps = ref(false)
 
 const formRules = {
   currentPassword: [{ required: true, message: t('msg.error.signUpRules.passwdRequired') }],
@@ -43,16 +48,25 @@ const passwordChange = async () => {
     await api.auth.passwordChange({
       currentPassword: form.currentPassword,
       newPassword: form.password,
+      disconnectApps: disconnectApps.value,
     })
 
+    $e('a:account:password:change', { disconnectApps: disconnectApps.value })
     message.success(t('msg.success.passwordChanged'))
 
-    await signOut({
-      redirectToSignin: true,
-    })
+    // The user stays on the page, so clear the old passwords from the form.
+    formValidator.value?.resetFields()
+    disconnectApps.value = false
+
+    // Password change bumps token_version, so swap the in-memory token for the re-issued session's.
+    await refreshToken({})
   } catch {
     // ignore since error value is set by useApi and will be displayed in UI
   }
+}
+
+const onDisconnectAppsChange = (_e: Event, checked: boolean) => {
+  $e('c:account:password:disconnect-apps:toggle', { disconnectApps: checked })
 }
 
 const resetError = () => {
@@ -73,8 +87,8 @@ const resetError = () => {
       </template>
     </NcPageHeader>
     <div class="nc-content-max-w p-6 h-[calc(100vh_-_100px)] flex flex-col gap-6 overflow-auto nc-scrollbar-thin">
-      <div class="flex flex-col gap-6 w-150 mx-auto">
-        <div class="mt-5 flex flex-col border-1 rounded-2xl border-gray-200 p-6 gap-y-2">
+      <div class="flex flex-col gap-6 w-150 max-w-full mx-auto">
+        <div class="mt-5 flex flex-col border-1 rounded-2xl border-nc-border-gray-medium p-6 gap-y-2">
           <div class="relative flex flex-col justify-start gap-2 w-full">
             <a-form
               ref="formValidator"
@@ -134,6 +148,23 @@ const resetError = () => {
                 />
               </a-form-item>
 
+              <div class="text-nc-content-gray-muted text-small" data-rec="true">
+                {{ $t('msg.info.passwordChangeSignsOut') }}
+              </div>
+
+              <div class="flex flex-col gap-1">
+                <NcCheckbox
+                  v-model:checked="disconnectApps"
+                  data-testid="nc-user-settings-form__disconnect-apps"
+                  @change="onDisconnectAppsChange"
+                >
+                  {{ $t('labels.alsoDisconnectApps') }}
+                </NcCheckbox>
+                <div class="text-nc-content-gray-muted text-small ml-6" data-rec="true">
+                  {{ $t('msg.info.disconnectAppsOnPasswordChange') }}
+                </div>
+              </div>
+
               <div class="text-right mt-5">
                 <NcButton size="small" data-testid="nc-user-settings-form__submit" html-type="submit">
                   <div class="flex justify-center items-center gap-2" data-rec="true">
@@ -170,7 +201,7 @@ const resetError = () => {
   }
 
   :deep(.ant-form-item-label > label) {
-    @apply !text-sm font-default mb-2 text-gray-700 flex;
+    @apply !text-sm font-default mb-2 text-nc-content-gray-subtle flex;
 
     &.ant-form-item-required:not(.ant-form-item-required-mark-optional)::before {
       @apply content-[''] m-0;
@@ -178,7 +209,7 @@ const resetError = () => {
   }
 
   :deep(.ant-form-item-label) {
-    @apply !pb-0 text-small leading-[18px] text-gray-700;
+    @apply !pb-0 text-small leading-[18px] text-nc-content-gray-subtle;
   }
 
   :deep(.ant-form-item-control-input) {

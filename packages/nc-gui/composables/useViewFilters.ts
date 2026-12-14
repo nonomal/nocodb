@@ -4,11 +4,14 @@ import {
   type LinkToAnotherRecordType,
   type LookupType,
   type ViewType,
-  getEquivalentUIType,
+  isDateType,
+  parseProp,
 } from 'nocodb-sdk'
 import type { ComputedRef, Ref } from 'vue'
 import type { SelectProps } from 'ant-design-vue'
 import { UITypes, isSystemColumn } from 'nocodb-sdk'
+import { isInterfaceSyntheticViewId } from '~/lib/interfaceData'
+import { isMetaRowChanged, schedulePeerViewReload } from '~/utils/realtimeUtils'
 
 export type ColumnFilterType = FilterType & {
   status?: string
@@ -30,11 +33,15 @@ export function useViewFilters(
   isNestedRoot?: boolean,
   isWebhook?: boolean,
   isLink?: boolean,
+  isWorkflow?: boolean,
   isWidget?: boolean,
   widgetId?: Ref<string | null>,
   linkColId?: Ref<string>,
   fieldsToFilter?: Ref<ColumnType[]>,
   parentColId?: Ref<string>,
+  isTempFilters?: boolean,
+  isRlsPolicy?: boolean,
+  buttonColId?: Ref<string>,
 ) {
   const savingStatus: Record<number, boolean> = {}
 
@@ -42,37 +49,87 @@ export function useViewFilters(
 
   const currentFilters = ref(_currentFilters)
 
+  const lastLoadedHookId = ref<string | undefined>()
+
   const btLookupTypesMap = ref<Record<string, any>>({})
 
   const reloadHook = inject(ReloadViewDataHookInj)
 
-  const { nestedFilters, isForm, allFilters } = isWidget
-    ? {
-        nestedFilters: ref([]),
-        isForm: ref(false),
-        allFilters: ref([]),
-      }
-    : useSmartsheetStoreOrThrow()
+  const { nestedFilters, isForm, allFilters } =
+    isWidget || isWorkflow || isRlsPolicy
+      ? {
+          nestedFilters: ref([]),
+          isForm: ref(false),
+          allFilters: ref([]),
+        }
+      : useSmartsheetStoreOrThrow()
 
-  const { baseMeta } = storeToRefs(useBase())
+  const { baseMeta, isSharedBase } = storeToRefs(useBase())
 
   const isPublic = inject(IsPublicInj, ref(false))
 
+  // Shared bases never set IsPublicInj (isPublic stays false) but their filter
+  // edits are local-only just like shared views — treat them as temp too.
+  const isTemp = computed(() => isPublic.value || isSharedBase.value || isTempFilters)
+
   const { $api, $e, $eventBus } = useNuxtApp()
 
-  const { isUIAllowed } = useRoles()
+  // Coalesce the on-mount filter reads (filterList, filterChildrenList,
+  // hook/link/button/widget/rls filter lists) into one `batch` envelope.
+  const { internalGet } = useInternalBatch()
 
-  const { metas, getMeta } = useMetas()
+  const { hasPersonalViewPermission } = usePersonalViewPermissions(view)
 
-  const { addUndo, clone, defineViewScope } = useUndoRedo()
+  const { getMeta, getMetaByKey } = useMetas()
+
+  const meta = inject(MetaInj, ref())
 
   const _filters = ref<ColumnFilterType[]>([...(currentFilters.value || [])])
 
-  const nestedMode = computed(() => isPublic.value || !isUIAllowed('filterSync') || !isUIAllowed('filterChildrenRead'))
+  const canListFilter = hasPersonalViewPermission('filterList')
+
+  const canListFilterChildren = hasPersonalViewPermission('filterChildrenList')
+
+  const canSyncFilter = hasPersonalViewPermission('filterSync')
+
+  const nestedMode = computed(() => isTemp.value || !canListFilter.value || !canListFilterChildren.value)
+
+  // Tracks if any filter has been updated - used for webhook save state management
+  const isFilterUpdated = ref<boolean>(false)
+
+  // Get the correct base_id for API calls
+  // For link filters, we need to use the link column's base_id (from the origin table)
+  // not the related table's base_id
+  const apiBaseId = computed(() => {
+    // For lookup column filters: when editing a lookup, MetaInj is set to the related table
+    // but we need the origin table's base_id. The view object has the correct base_id.
+    if (view.value?.base_id) {
+      return view.value.base_id
+    }
+
+    if (linkColId?.value && fieldsToFilter?.value) {
+      // Find the link column to get its base_id
+      const linkColumn = fieldsToFilter.value.find((col) => col.id === linkColId.value)
+      if (linkColumn?.base_id) {
+        return linkColumn.base_id
+      }
+    }
+    // Fallback to meta's base_id (for webhooks, widgets, etc.)
+    return meta.value?.base_id
+  })
+
+  const apiWorkspaceId = computed(() => {
+    // Prefer view's workspace_id when available
+    if (view.value?.fk_workspace_id) {
+      return view.value.fk_workspace_id
+    }
+    return meta.value?.fk_workspace_id
+  })
 
   const filters = computed<ColumnFilterType[]>({
     get: () => {
-      return (nestedMode.value && !isLink && !isWebhook && !isWidget) || (isForm.value && !isWebhook)
+      return (nestedMode.value && !isLink && !isWebhook && !isWidget && !isWorkflow && !isRlsPolicy && !buttonColId?.value) ||
+        (isForm.value && !isWebhook)
         ? currentFilters.value!
         : _filters.value
     },
@@ -80,15 +137,15 @@ export function useViewFilters(
       if (isForm.value && !isWebhook) {
         currentFilters.value = value
         return
-      } else if (nestedMode.value) {
+      } else if (nestedMode.value || isWorkflow) {
         currentFilters.value = value
-        if (!isLink && !isWebhook && !isWidget) {
+        if (!isLink && !isWebhook && !isWidget && !isWorkflow && !isRlsPolicy && !buttonColId?.value) {
           if (!isNestedRoot) {
             nestedFilters.value = value
           }
           nestedFilters.value = [...nestedFilters.value]
         }
-        reloadHook?.trigger()
+        if (!isWorkflow) reloadHook?.trigger()
         return
       }
 
@@ -96,18 +153,37 @@ export function useViewFilters(
     },
   })
 
+  const getDraftFilterId = (): string => {
+    let id: string
+
+    do {
+      id = generateRandomUUID()
+    } while ((filters.value || []).some((f) => f.id === id || f.tmp_id === id))
+
+    return id
+  }
+
   // when a filter is deleted with auto apply disabled, the status is marked as 'delete'
   // nonDeletedFilters are those filters that are not deleted physically & virtually
   const nonDeletedFilters = computed(() => filters.value.filter((f) => f.status !== 'delete'))
 
-  const meta = inject(MetaInj, ref())
+  const {
+    showSystemFields,
+    fieldsMap,
+    metaColumnById: _metaColumnById,
+  } = isWidget || isWorkflow || isRlsPolicy
+    ? { showSystemFields: ref(false), fieldsMap: ref({}), metaColumnById: computed(() => ({} as Record<string, ColumnType>)) }
+    : useViewColumnsOrThrow()
 
-  const activeView = inject(ActiveViewInj, ref())
-
-  const { showSystemFields } = widgetId?.value ? { showSystemFields: ref(false) } : useViewColumnsOrThrow()
+  // Use metaColumnById (includes list view level table columns) with fallback to meta.columns
+  const allMetaColumns = computed(() => {
+    if (isLink) return meta.value?.columns || []
+    const byId = _metaColumnById.value
+    return Object.keys(byId).length ? Object.values(byId) : (meta.value?.columns as ColumnType[]) || []
+  })
 
   const options = computed<SelectProps['options']>(() =>
-    meta.value?.columns?.filter((c: ColumnType) => {
+    allMetaColumns.value.filter((c: ColumnType) => {
       if (isSystemColumn(c)) {
         /** hide system columns if not enabled */
         return showSystemFields.value
@@ -121,40 +197,18 @@ export function useViewFilters(
   )
 
   const types = computed(() => {
-    if (!meta.value?.columns?.length) {
+    if (!allMetaColumns.value.length) {
       return {}
     }
 
-    return meta.value?.columns?.reduce((obj: any, col: any) => {
-      if (col.uidt === UITypes.Formula) {
-        const formulaUIType = getEquivalentUIType({
-          formulaColumn: col,
-        })
-
-        obj[col.id] = formulaUIType || col.uidt
-      }
-      // if column is a lookup column, then use the lookup type extracted from the column
-      else if (btLookupTypesMap.value[col.id]) {
-        obj[col.id] = btLookupTypesMap.value[col.id].uidt
-      } else {
-        obj[col.id] = col.uidt
-      }
-      return obj
-    }, {})
+    return getFilterTypesMap(allMetaColumns.value, btLookupTypesMap.value)
   })
 
   const lastFilters = ref<ColumnFilterType[]>([])
 
   watchOnce(filters, (filters: ColumnFilterType[]) => {
-    lastFilters.value = clone(filters)
+    lastFilters.value = deepClone(filters)
   })
-
-  // get delta between two objects and return the changed fields (value is from b)
-  const getFieldDelta = (a: any, b: any) => {
-    return Object.entries(b)
-      .filter(([key, val]) => a[key] !== val && key in a)
-      .reduce((a, [key, v]) => ({ ...a, [key]: v }), {})
-  }
 
   const isComparisonOpAllowed = (
     filter: ColumnFilterType,
@@ -213,32 +267,74 @@ export function useViewFilters(
     }
   }
 
-  const placeholderFilter = (): ColumnFilterType => {
+  const placeholderFilter = (columnId?: string, draftComparisonOp?: FilterType['comparison_op']): ColumnFilterType => {
     const logicalOps = new Set(filters.value.slice(1).map((filter) => filter.logical_op))
-    return {
-      comparison_op: comparisonOpList(options.value?.[0].uidt as UITypes).filter((compOp) =>
-        isComparisonOpAllowed({ fk_column_id: options.value?.[0].id }, compOp),
-      )?.[0]?.value as FilterType['comparison_op'],
+
+    const defaultColumn =
+      (columnId && allMetaColumns.value.find((col) => col.id === columnId)) ||
+      fieldsToFilter?.value?.find((col) => {
+        return !isSystemColumn(col) && !(fieldsMap.value[col.id] && !fieldsMap.value[col.id]?.initialShow)
+      })
+
+    // Derive the operator from the column the filter actually targets
+    const opColumn = defaultColumn ?? options.value?.[0]
+    const opUidt = (opColumn?.id && types.value[opColumn.id]) || (opColumn?.uidt as UITypes)
+    const comparisonOp =
+      draftComparisonOp ??
+      (getDefaultComparisonOp(
+        comparisonOpList(opUidt, parseProp(opColumn?.meta)?.date_format),
+        (compOp) => isComparisonOpAllowed({ fk_column_id: opColumn?.id }, compOp),
+        opUidt,
+      ) as FilterType['comparison_op'])
+
+    const filter: ColumnFilterType = {
+      tmp_id: getDraftFilterId(),
+      comparison_op: comparisonOp,
+      ...(isDateType(opUidt) && !['blank', 'notblank'].includes(comparisonOp!)
+        ? {
+            comparison_sub_op: (comparisonOp === 'isWithin'
+              ? 'pastNumberOfDays'
+              : 'exactDate') as FilterType['comparison_sub_op'],
+          }
+        : {}),
       value: null,
       status: 'create',
       logical_op: logicalOps.size === 1 ? logicalOps.values().next().value : 'and',
-      // set the default column to the first column in the list, excluding system columns
-      fk_column_id:
-        fieldsToFilter?.value?.filter((col) => {
-          return !isSystemColumn(col)
-        })?.[0]?.id ?? undefined,
+      // targeted column, else the first non-system column
+      fk_column_id: defaultColumn?.id ?? undefined,
       ...(parentColId?.value ? { fk_parent_column_id: parentColId.value } : {}),
+      ...(widgetId?.value ? { fk_widget_id: widgetId.value } : {}),
+      order: (filters.value.length ? Math.max(...filters.value.map((item) => item?.order ?? 0)) : 0) + 1,
+      enabled: true,
     }
+
+    // Set timezone for DateTime columns
+    if (defaultColumn && isDateType(defaultColumn.uidt as UITypes)) {
+      const columnMeta = parseProp(defaultColumn.meta)
+      const columnTimezone = columnMeta?.timezone
+      const browserTimezone = Intl.DateTimeFormat().resolvedOptions().timeZone
+      const timezone = columnTimezone || browserTimezone
+
+      filter.meta = {
+        timezone,
+      }
+    }
+
+    return filter
   }
 
   const placeholderGroupFilter = (): ColumnFilterType => {
     const logicalOps = new Set(filters.value.slice(1).map((filter) => filter.logical_op))
 
     return {
+      tmp_id: getDraftFilterId(),
       is_group: true,
       status: 'create',
       logical_op: logicalOps.size === 1 ? logicalOps.values().next().value : 'and',
       ...(parentColId?.value ? { fk_parent_column_id: parentColId.value, children: [] } : {}),
+      ...(widgetId?.value ? { fk_widget_id: widgetId.value } : {}),
+      order: (filters.value.length ? Math.max(...filters.value.map((item) => item?.order ?? 0)) : 0) + 1,
+      enabled: true,
     }
   }
 
@@ -254,8 +350,11 @@ export function useViewFilters(
       // Check if the filter is a group
       if (filter.id && filter.is_group) {
         // Load children filters from the backend
-        const childFilterPromise = $api.dbTableFilter.childrenRead(filter.id).then((response) => {
-          const childFilters = response.list as ColumnFilterType[]
+        const childFilterPromise = internalGet(apiWorkspaceId.value!, apiBaseId.value!, {
+          operation: 'filterChildrenList',
+          filterId: filter.id,
+        }).then((response) => {
+          const childFilters = (response.list as ColumnFilterType[]).sort((a, b) => ncArrSortCallback(a, b, { key: 'order' }))
           allChildFilters.push(...childFilters)
           return loadAllChildFilters(childFilters)
         })
@@ -267,56 +366,157 @@ export function useViewFilters(
     await Promise.all(promises)
 
     // Push all child filters into the allFilters array
-    if (!isLink && !isWebhook && !isWidget) allFilters.value.push(...(allChildFilters as FilterType[]))
+    if (!isLink && !isWebhook && !isWidget && !isRlsPolicy && !buttonColId?.value)
+      allFilters.value.push(...(allChildFilters as FilterType[]))
   }
 
   const loadFilters = async ({
     hookId,
+    rlsPolicyId,
     isLink,
+    isButton,
     widgetId,
     isWebhook,
     isWidget,
     loadAllFilters,
   }: {
     hookId?: string
+    rlsPolicyId?: string
     widgetId?: string
     isWebhook?: boolean
     isWidget?: boolean
+    isButton?: boolean
     loadAllFilters?: boolean
     isLink?: boolean
   } = {}) => {
-    if (!view.value?.id) return
+    // Stash for the realtime `hook_filters_replaced` listener below — knowing
+    // the hookId here lets us match the event without leaking it as a public
+    // composable param.
+    if (hookId) lastLoadedHookId.value = hookId
 
-    if (nestedMode.value || (isForm.value && !isWebhook)) {
-      // ignore restoring if not root filter group
-      return
+    // Wait for meta to be available before loading filters (up to 5 seconds)
+    if (!meta.value && view.value?.id) {
+      await until(meta).toBeTruthy({ timeout: 5000 })
+    }
+
+    // RLS policy filters don't require a view
+    if (!rlsPolicyId) {
+      if (!view.value?.id || !meta.value) return
+      if ((nestedMode.value && (isTemp.value || !canListFilterChildren.value)) || (isForm.value && !isWebhook) || isWorkflow) {
+        // ignore restoring if not root filter group
+        return
+      }
     }
 
     try {
-      if (isWebhook || hookId) {
+      if (rlsPolicyId) {
         if (parentId.value) {
-          filters.value = (await $api.dbTableFilter.childrenRead(parentId.value)).list as ColumnFilterType[]
+          filters.value = (
+            await internalGet(apiWorkspaceId.value!, apiBaseId.value!, {
+              operation: 'filterChildrenList',
+              filterId: parentId.value,
+            })
+          ).list as ColumnFilterType[]
+        } else if (!isNestedRoot) {
+          filters.value = (
+            await internalGet(apiWorkspaceId.value!, apiBaseId.value!, {
+              operation: 'rlsPolicyFilterList',
+              rlsPolicyId,
+            })
+          ).list as ColumnFilterType[]
+        }
+      } else if (isWebhook || hookId) {
+        if (parentId.value) {
+          filters.value = (
+            await internalGet(apiWorkspaceId.value!, apiBaseId.value!, {
+              operation: 'filterChildrenList',
+              filterId: parentId.value,
+            })
+          ).list as ColumnFilterType[]
         } else if (hookId && !isNestedRoot) {
-          filters.value = (await $api.dbTableWebhookFilter.read(hookId)).list as ColumnFilterType[]
+          filters.value = (
+            await internalGet(apiWorkspaceId.value!, apiBaseId.value!, {
+              operation: 'hookFilterList',
+              hookId,
+            })
+          ).list as ColumnFilterType[]
         }
       } else {
         if (isLink || linkColId?.value) {
           if (parentId.value) {
-            filters.value = (await $api.dbTableFilter.childrenRead(parentId.value)).list as ColumnFilterType[]
+            filters.value = (
+              await internalGet(apiWorkspaceId.value!, apiBaseId.value!, {
+                operation: 'filterChildrenList',
+                filterId: parentId.value,
+              })
+            ).list as ColumnFilterType[]
           } else if (linkColId?.value && !isNestedRoot) {
-            filters.value = (await $api.dbTableLinkFilter.read(linkColId?.value)).list as ColumnFilterType[]
+            filters.value = (
+              await internalGet(apiWorkspaceId.value!, apiBaseId.value!, {
+                operation: 'linkFilterList',
+                columnId: linkColId.value,
+              })
+            ).list as ColumnFilterType[]
           }
-        } else if (isWidget || widgetId?.value) {
+        } else if (isButton || buttonColId?.value) {
           if (parentId.value) {
-            filters.value = (await $api.dbTableFilter.childrenRead(parentId.value)).list as ColumnFilterType[]
-          } else if (widgetId?.value && !isNestedRoot) {
-            filters.value = (await $api.dbWidgetFilter.read(widgetId?.value)).list as ColumnFilterType[]
+            filters.value = (
+              await internalGet(apiWorkspaceId.value!, apiBaseId.value!, {
+                operation: 'filterChildrenList',
+                filterId: parentId.value,
+              })
+            ).list as ColumnFilterType[]
+          } else if (buttonColId?.value && !isNestedRoot) {
+            filters.value = (
+              await internalGet(apiWorkspaceId.value!, apiBaseId.value!, {
+                operation: 'buttonFilterList',
+                buttonColId: buttonColId.value,
+              })
+            ).list as ColumnFilterType[]
+          }
+        } else if (isWidget || widgetId) {
+          if (parentId.value) {
+            filters.value = (
+              await internalGet(apiWorkspaceId.value!, apiBaseId.value!, {
+                operation: 'filterChildrenList',
+                filterId: parentId.value,
+              })
+            ).list as ColumnFilterType[]
+          } else if (widgetId && !isNestedRoot) {
+            filters.value = (
+              await internalGet(apiWorkspaceId.value!, apiBaseId.value!, {
+                operation: 'widgetFilterList',
+                widgetId,
+              })
+            ).list as ColumnFilterType[]
           }
         } else {
           if (parentId.value) {
-            filters.value = (await $api.dbTableFilter.childrenRead(parentId.value)).list as ColumnFilterType[]
+            filters.value = (
+              await internalGet(apiWorkspaceId.value!, apiBaseId.value!, {
+                operation: 'filterChildrenList',
+                filterId: parentId.value,
+              })
+            ).list as ColumnFilterType[]
           } else {
-            filters.value = (await $api.dbTableFilter.read(view.value!.id!)).list as ColumnFilterType[]
+            if (!canListFilter.value) {
+              return
+            }
+
+            // Synthetic interface views live only client-side — there is
+            // nothing to load, and the server would 404/403 the unknown view
+            // id. The interface runtime seeds/edits filters locally.
+            if (isInterfaceSyntheticViewId(view.value?.id)) {
+              return
+            }
+
+            filters.value = (
+              await internalGet(apiWorkspaceId.value!, apiBaseId.value!, {
+                operation: 'filterList',
+                viewId: view.value!.id!,
+              })
+            ).list as ColumnFilterType[]
+
             if (loadAllFilters) {
               allFilters.value = [...filters.value] as FilterType[]
               await loadAllChildFilters(allFilters.value as ColumnFilterType[])
@@ -332,66 +532,161 @@ export function useViewFilters(
 
   const sync = async ({
     hookId,
+    rlsPolicyId,
     linkId,
     widgetId,
+    buttonId,
   }: {
     hookId?: string
+    rlsPolicyId?: string
     nested?: boolean
     linkId?: string
     widgetId?: string
+    buttonId?: string
   }) => {
     try {
       for (const [i, filter] of Object.entries(filters.value)) {
         if (filter.status === 'delete') {
-          await $api.dbTableFilter.delete(filter.id as string)
+          await $api.internal.postOperation(
+            apiWorkspaceId.value!,
+            apiBaseId.value!,
+            {
+              operation: 'filterDelete',
+              filterId: filter.id as string,
+            },
+            {},
+          )
           if (filter.is_group) {
             deleteFilterGroupFromAllFilters(filter)
           } else {
-            if (!isLink && !isWebhook && !isWidget) allFilters.value = allFilters.value.filter((f) => f.id !== filter.id)
+            if (!isLink && !isWebhook && !isWidget && !isRlsPolicy && !buttonColId?.value)
+              allFilters.value = allFilters.value.filter((f) => f.id !== filter.id)
           }
         } else if (filter.status === 'update') {
-          await $api.dbTableFilter.update(filter.id as string, {
-            ...filter,
-            fk_parent_id: parentId.value,
-          })
+          await $api.internal.postOperation(
+            apiWorkspaceId.value!,
+            apiBaseId.value!,
+            {
+              operation: 'filterUpdate',
+              filterId: filter.id as string,
+            },
+            stripFilterApiBody({
+              ...filter,
+              fk_parent_id: parentId.value,
+            }),
+          )
+
+          // EE only: Sync updated filter properties to the smartsheet store's allFilters
+          // so PinnedFilters and other consumers see changes immediately
+          if (isEeUI && !isLink && !isWebhook && !isWidget && !isRlsPolicy && !buttonColId?.value) {
+            const storeFilter = allFilters.value.find((f) => f.id === filter.id)
+            if (storeFilter) {
+              Object.assign(storeFilter, {
+                value: filter.value,
+                comparison_op: filter.comparison_op,
+                comparison_sub_op: filter.comparison_sub_op,
+                fk_column_id: filter.fk_column_id,
+                enabled: filter.enabled,
+                meta: filter.meta,
+              })
+            }
+          }
         } else if (filter.status === 'create') {
           // extract children value if found to restore
           const children = filters.value[+i]?.children
           if (hookId) {
-            filters.value[+i] = (await $api.dbTableWebhookFilter.create(hookId, {
-              ...filter,
-              children: undefined,
-              fk_parent_id: parentId.value,
-            } as FilterType)) as ColumnFilterType
-          } else if (linkId || linkColId?.value) {
-            filters.value[+i] = (await $api.dbTableLinkFilter.create(linkId || linkColId.value, {
-              ...filter,
-              children: undefined,
-              fk_parent_id: parentId.value,
-            } as FilterType)) as ColumnFilterType
-          } else if (widgetId || widgetId?.value) {
-            filters.value[+i] = (await $api.dbWidgetFilter.create(widgetId || widgetId.value, {
-              ...filter,
-              children: undefined,
-              fk_parent_id: parentId.value,
-            } as FilterType)) as ColumnFilterType
-          } else {
-            filters.value[+i] = (await $api.dbTableFilter.create(
-              view?.value?.id as string,
+            filters.value[+i] = (await $api.internal.postOperation(
+              apiWorkspaceId.value!,
+              apiBaseId.value!,
               {
+                operation: 'hookFilterCreate',
+                hookId,
+              },
+              stripFilterApiBody({
+                ...filter,
+                children: undefined,
+                fk_parent_id: parentId.value,
+              }) as FilterType,
+            )) as ColumnFilterType
+          } else if (rlsPolicyId) {
+            filters.value[+i] = (await $api.internal.postOperation(
+              apiWorkspaceId.value!,
+              apiBaseId.value!,
+              {
+                operation: 'rlsPolicyFilterCreate',
+              },
+              stripFilterApiBody({
+                ...filter,
+                children: undefined,
+                fk_parent_id: parentId.value,
+                fk_rls_policy_id: rlsPolicyId,
+              }) as FilterType,
+            )) as ColumnFilterType
+          } else if (linkId || linkColId?.value) {
+            filters.value[+i] = (await $api.internal.postOperation(
+              apiWorkspaceId.value!,
+              apiBaseId.value!,
+              {
+                operation: 'linkFilterCreate',
+                columnId: linkId || linkColId!.value,
+              },
+              stripFilterApiBody({
+                ...filter,
+                children: undefined,
+                fk_parent_id: parentId.value,
+              }) as FilterType,
+            )) as ColumnFilterType
+          } else if (buttonId || buttonColId?.value) {
+            filters.value[+i] = (await $api.internal.postOperation(
+              apiWorkspaceId.value!,
+              apiBaseId.value!,
+              {
+                operation: 'buttonFilterCreate',
+                buttonColId: buttonId || buttonColId!.value,
+              },
+              stripFilterApiBody({
+                ...filter,
+                children: undefined,
+                fk_parent_id: parentId.value,
+              }) as FilterType,
+            )) as ColumnFilterType
+          } else if (widgetId) {
+            filters.value[+i] = (await $api.internal.postOperation(
+              apiWorkspaceId.value!,
+              apiBaseId.value!,
+              {
+                operation: 'widgetFilterCreate',
+                widgetId,
+              },
+              stripFilterApiBody({
+                ...filter,
+                children: undefined,
+                fk_parent_id: parentId.value,
+              }) as FilterType,
+            )) as ColumnFilterType
+          } else {
+            filters.value[+i] = (await $api.internal.postOperation(
+              apiWorkspaceId.value!,
+              apiBaseId.value!,
+              {
+                operation: 'filterCreate',
+                viewId: view?.value?.id as string,
+              },
+              stripFilterApiBody({
                 ...filter,
                 fk_parent_id: parentId.value,
-              } as FilterType,
+              }) as FilterType,
             )) as ColumnFilterType
           }
 
           if (children) filters.value[+i].children = children
 
-          if (!isLink && !isWebhook && !isWidget) allFilters.value.push(filters.value[+i] as FilterType)
+          if (!isLink && !isWebhook && !isWidget && !isRlsPolicy && !buttonColId?.value)
+            allFilters.value.push(filters.value[+i] as FilterType)
         }
       }
 
-      if (!isWebhook && !isLink && !isWidget) reloadData?.()
+      if (!isWebhook && !isLink && !isWidget && !isRlsPolicy && !buttonColId?.value) reloadData?.()
     } catch (e: any) {
       console.log(e)
       message.error(await extractSdkResponseErrorMsg(e))
@@ -400,110 +695,169 @@ export function useViewFilters(
 
   const saveOrUpdateDebounced = useCachedDebouncedFunction(saveOrUpdate, 500, (_filter: ColumnFilterType, i: number) => i)
 
-  async function saveOrUpdate(filter: ColumnFilterType, i: number, force = false, undo = false, skipDataReload = false) {
+  async function saveOrUpdate(
+    filter: ColumnFilterType,
+    i: number,
+    force = false,
+    resortAfterSave = false,
+    skipDataReload = false,
+    lastFilterIndex: number | undefined = undefined,
+  ) {
+    // A draft removed while its debounced save was pending must not be created.
+    if (filter.status === 'delete' && !filter.id) return
+
     // if already in progress the debounced function which will call this function again with 500ms delay until it's not saving
     if (savingStatus[i]) {
-      return saveOrUpdateDebounced(filter, i, force, undo, skipDataReload)
+      return saveOrUpdateDebounced(filter, i, force, resortAfterSave, skipDataReload, lastFilterIndex)
     }
     // wait if any previous filter save is in progress, it's to avoid messing up the order of filters
     else if (Array.from({ length: i }).some((_, index) => savingStatus[index])) {
-      return saveOrUpdateDebounced(filter, i, force, undo, skipDataReload)
+      return saveOrUpdateDebounced(filter, i, force, resortAfterSave, skipDataReload, lastFilterIndex)
     }
     savingStatus[i] = true
-
-    if (!view.value && !linkColId?.value && !widgetId?.value) return
-
-    if (!undo && !(isForm.value && !isWebhook)) {
-      const lastFilter = lastFilters.value[i]
-      if (lastFilter) {
-        const delta = clone(getFieldDelta(filter, lastFilter))
-        if (Object.keys(delta).length > 0) {
-          addUndo({
-            undo: {
-              fn: (prop: string, data: any) => {
-                const f = filters.value[i]
-                if (f) {
-                  f[prop as keyof ColumnFilterType] = data
-                  saveOrUpdate(f, i, force, true)
-                }
-              },
-              args: [Object.keys(delta)[0], Object.values(delta)[0]],
-            },
-            redo: {
-              fn: (prop: string, data: any) => {
-                const f = filters.value[i]
-                if (f) {
-                  f[prop as keyof ColumnFilterType] = data
-                  saveOrUpdate(f, i, force, true)
-                }
-              },
-              args: [Object.keys(delta)[0], filter[Object.keys(delta)[0] as keyof ColumnFilterType]],
-            },
-            scope: defineViewScope({ view: activeView.value }),
-          })
-        }
-      }
+    if (ncIsUndefined(lastFilterIndex)) {
+      lastFilterIndex = i
     }
+
+    if (!view.value && !linkColId?.value && !widgetId?.value && !buttonColId?.value && !isRlsPolicy) return
+
     try {
-      if (nestedMode.value) {
+      if (nestedMode.value || isWorkflow) {
         filters.value[i] = { ...filter }
-        filters.value = [...filters.value]
+        filters.value = [...filters.value].sort((a, b) => ncArrSortCallback(a, b, { key: 'order' }))
       } else if (!autoApply?.value && !force) {
         filter.status = filter.id ? 'update' : 'create'
+        isFilterUpdated.value = true
       } else if (filters.value[i]?.id && filters.value[i]?.status !== 'create') {
-        await $api.dbTableFilter.update(filters.value[i].id!, {
-          ...filter,
-          fk_parent_id: parentId.value,
-        })
+        await $api.internal.postOperation(
+          apiWorkspaceId.value!,
+          apiBaseId.value!,
+          {
+            operation: 'filterUpdate',
+            filterId: filters.value[i].id!,
+          },
+          stripFilterApiBody({
+            ...filter,
+            fk_parent_id: parentId.value,
+          }),
+        )
         $e('a:filter:update', {
           logical: filter.logical_op,
           comparison: filter.comparison_op,
+          order: filter.order,
           link: !!isLink,
           widget: !!isWidget,
           webHook: !!isWebhook,
+          workflow: !!isWorkflow,
         })
-      } else {
-        if (linkColId?.value) {
-          const savedFilter = await $api.dbTableLinkFilter.create(linkColId.value, {
-            ...filter,
-            fk_parent_id: parentId.value,
-          })
-          // extract id from saved filter and update the filter object
-          // avoiding whole object update to prevent overwriting of current filter object changes
-          filters.value[i] = {
-            ...filters.value[i],
-            fk_parent_id: parentId.value,
-            id: savedFilter.id,
-            status: undefined,
-          }
-        } else if (widgetId?.value) {
-          const savedFilter = await $api.dbWidgetFilter.create(widgetId.value, {
-            ...filter,
-            fk_parent_id: parentId.value,
-          })
-          // extract id from saved filter and update the filter object
-          // avoiding whole object update to prevent overwriting of current filter object changes
-          filters.value[i] = {
-            ...filters.value[i],
-            fk_parent_id: parentId.value,
-            id: savedFilter.id,
-            status: undefined,
-          }
-        } else {
-          const savedFilter = await $api.dbTableFilter.create(view.value!.id!, {
-            ...filter,
-            fk_parent_id: parentId.value,
-          })
-          // extract id from saved filter and update the filter object
-          // avoiding whole object update to prevent overwriting of current filter object changes
-          filters.value[i] = {
-            ...filters.value[i],
-            fk_parent_id: parentId.value,
-            id: savedFilter.id,
-            status: undefined,
+
+        // EE only: Sync updated filter to the smartsheet store's allFilters
+        // so PinnedFilters and other consumers see changes immediately
+        if (isEeUI && !isLink && !isWebhook && !isWidget && !isRlsPolicy && !buttonColId?.value) {
+          const storeFilter = allFilters.value.find((f) => f.id === filter.id)
+          if (storeFilter) {
+            Object.assign(storeFilter, {
+              value: filter.value,
+              comparison_op: filter.comparison_op,
+              comparison_sub_op: filter.comparison_sub_op,
+              fk_column_id: filter.fk_column_id,
+              enabled: filter.enabled,
+              meta: filter.meta,
+            })
           }
         }
-        if (!isLink && !isWebhook && !isWidget) allFilters.value.push(filters.value[+i] as FilterType)
+
+        if (resortAfterSave) {
+          filters.value = [...filters.value].sort((a, b) => ncArrSortCallback(a, b, { key: 'order' }))
+        }
+      } else {
+        if (linkColId?.value) {
+          const savedFilter = await $api.internal.postOperation(
+            apiWorkspaceId.value!,
+            apiBaseId.value!,
+            {
+              operation: 'linkFilterCreate',
+              columnId: linkColId.value,
+            },
+            stripFilterApiBody({
+              ...filter,
+              fk_parent_id: parentId.value,
+            }),
+          )
+          // extract id from saved filter and update the filter object
+          // avoiding whole object update to prevent overwriting of current filter object changes
+          filters.value[i] = {
+            ...filters.value[i],
+            fk_parent_id: parentId.value,
+            id: savedFilter.id,
+            status: undefined,
+          } as ColumnFilterType
+        } else if (buttonColId?.value) {
+          const savedFilter = await $api.internal.postOperation(
+            apiWorkspaceId.value!,
+            apiBaseId.value!,
+            {
+              operation: 'buttonFilterCreate',
+              buttonColId: buttonColId.value,
+            },
+            stripFilterApiBody({
+              ...filter,
+              fk_parent_id: parentId.value,
+            }),
+          )
+          filters.value[i] = {
+            ...filters.value[i],
+            fk_parent_id: parentId.value,
+            id: savedFilter.id,
+            status: undefined,
+          } as ColumnFilterType
+        } else if (widgetId?.value) {
+          const savedFilter = await $api.internal.postOperation(
+            apiWorkspaceId.value!,
+            apiBaseId.value!,
+            {
+              operation: 'widgetFilterCreate',
+              widgetId: widgetId.value,
+            },
+            stripFilterApiBody({
+              ...filter,
+              fk_parent_id: parentId.value,
+            }),
+          )
+          // extract id from saved filter and update the filter object
+          // avoiding whole object update to prevent overwriting of current filter object changes
+          filters.value[i] = {
+            ...filters.value[i],
+            fk_parent_id: parentId.value,
+            id: savedFilter.id,
+            status: undefined,
+          } as ColumnFilterType
+        } else {
+          const savedFilter = await $api.internal.postOperation(
+            apiWorkspaceId.value!,
+            apiBaseId.value!,
+            {
+              operation: 'filterCreate',
+              viewId: view.value!.id!,
+            },
+            stripFilterApiBody({
+              ...filter,
+              fk_parent_id: parentId.value,
+            }),
+          )
+          // extract id from saved filter and update the filter object
+          // avoiding whole object update to prevent overwriting of current filter object changes
+          filters.value[i] = {
+            ...filters.value[i],
+            fk_parent_id: parentId.value,
+            id: savedFilter.id,
+            status: undefined,
+          }
+
+          filters.value = filters.value.sort((a, b) => ncArrSortCallback(a, b, { key: 'order' }))
+        }
+        if (!isLink && !isWebhook && !isWidget && !isRlsPolicy && !buttonColId?.value)
+          allFilters.value.push(filters.value[+i] as FilterType)
       }
     } catch (e: any) {
       console.log(e)
@@ -512,55 +866,43 @@ export function useViewFilters(
       savingStatus[i] = false
     }
 
-    lastFilters.value = clone(filters.value)
+    lastFilters.value = deepClone(filters.value)
 
-    if (!isWebhook && !skipDataReload && !isLink && !isWidget) reloadData?.()
+    if (!isWebhook && !skipDataReload && !isLink && !isWidget && !isRlsPolicy) reloadData?.()
   }
 
   function deleteFilterGroupFromAllFilters(filter: ColumnFilterType) {
+    if (!filter) return
+
     // if (!isLink && !isWebhook) return
 
     // Find all child filters of the specified parentId
-    const childFilters = allFilters.value.filter((f) => f.fk_parent_id === filter.id)
+    const childFilters = allFilters.value.filter((f) => f && f.fk_parent_id === filter.id)
 
     // Recursively delete child filter of child filter
     childFilters.forEach((childFilter) => {
-      if (childFilter.is_group) {
+      if (childFilter?.is_group) {
         deleteFilterGroupFromAllFilters(childFilter as ColumnFilterType)
       }
     })
 
     // Remove the parent object and its children from the array
-    allFilters.value = allFilters.value.filter((f) => f.id !== filter.id && f.fk_parent_id !== filter.id)
+    allFilters.value = allFilters.value.filter((f) => f && f.id !== filter.id && f.fk_parent_id !== filter.id)
   }
 
-  const deleteFilter = async (filter: ColumnFilterType, i: number, undo = false) => {
+  const deleteFilter = async (filter: ColumnFilterType, i: number) => {
+    if (!filter) return
+
     // update the filter status
     filter.status = 'delete'
-    if (!undo && !filter.is_group && !(isForm.value && !isWebhook)) {
-      addUndo({
-        undo: {
-          fn: async (fl: ColumnFilterType) => {
-            fl.status = 'create'
-            filters.value.splice(i, 0, fl)
-            await saveOrUpdate(fl, i, false, true)
-          },
-          args: [clone(filter)],
-        },
-        redo: {
-          fn: async (index: number) => {
-            await deleteFilter(filters.value[index], index, true)
-          },
-          args: [i],
-        },
-        scope: defineViewScope({ view: activeView.value }),
-      })
-    }
+
+    isFilterUpdated.value = true
+
     // if shared or sync permission not allowed simply remove it from array
-    if (nestedMode.value) {
+    if (nestedMode.value || isWorkflow) {
       filters.value.splice(i, 1)
-      filters.value = [...filters.value]
-      if (!isWebhook && !isLink && !isWidget) reloadData?.()
+      filters.value = [...filters.value].sort((a, b) => ncArrSortCallback(a, b, { key: 'order' }))
+      if (!isWebhook && !isLink && !isWidget && !isWorkflow && !isRlsPolicy && !buttonColId?.value) reloadData?.()
     } else {
       if (filter.id) {
         // if auto-apply disabled mark it as disabled
@@ -570,8 +912,16 @@ export function useViewFilters(
           // no splice is required here
         } else {
           try {
-            await $api.dbTableFilter.delete(filter.id)
-            if (!isWebhook && !isLink && !isWidget) reloadData?.()
+            await $api.internal.postOperation(
+              apiWorkspaceId.value!,
+              apiBaseId.value!,
+              {
+                operation: 'filterDelete',
+                filterId: filter.id,
+              },
+              {},
+            )
+            if (!isWebhook && !isLink && !isWidget && !isRlsPolicy && !buttonColId?.value) reloadData?.()
 
             // find item index by using id and remove it from array since item index may change
             const itemIndex = filters.value.findIndex((f) => f.id === filter.id)
@@ -585,71 +935,150 @@ export function useViewFilters(
       } else {
         filters.value.splice(i, 1)
       }
-      $e('a:filter:delete', { length: nonDeletedFilters.value.length, link: !!isLink, webHook: !!isWebhook, widget: !!isWidget })
+      $e('a:filter:delete', {
+        length: nonDeletedFilters.value.length,
+        link: !!isLink,
+        webHook: !!isWebhook,
+        widget: !!isWidget,
+        workflow: !!isWorkflow,
+      })
     }
 
     if (filter.is_group) {
       deleteFilterGroupFromAllFilters(filter)
     } else {
-      if (!isLink && !isWebhook && !isWidget) allFilters.value = allFilters.value.filter((f) => f.id !== filter.id)
+      if (!isLink && !isWebhook && !isWidget && !isRlsPolicy && !buttonColId?.value)
+        allFilters.value = allFilters.value.filter((f) => f.id !== filter.id)
     }
   }
-  const addFilter = async (undo = false, draftFilter: Partial<FilterType> = {}) => {
-    filters.value.push(
-      (draftFilter?.fk_column_id ? { ...placeholderFilter(), ...draftFilter } : placeholderFilter()) as ColumnFilterType,
-    )
-    if (!undo && !(isForm.value && !isWebhook)) {
-      addUndo({
-        undo: {
-          fn: async function undo(this: UndoRedoAction, i: number) {
-            this.redo.args = [i, clone(filters.value[i])]
-            await deleteFilter(filters.value[i], i, true)
-          },
-          args: [filters.value.length - 1],
-        },
-        redo: {
-          fn: async (i: number, fl: ColumnFilterType) => {
-            fl.status = 'create'
-            filters.value.splice(i, 0, fl)
-            await saveOrUpdate(fl, i, false, true)
-          },
-          args: [],
-        },
-        scope: defineViewScope({ view: activeView.value }),
+
+  const STRIP_KEYS = ['id', 'tmp_id', 'status', 'fk_parent_id']
+
+  function normalizeFilterNode(filter: FilterType = {}, extra_strip_keys: Array<string> = []): ColumnFilterType {
+    const raw = deepClone(filter) as any
+
+    // remove runtime / persisted props
+    for (const key of STRIP_KEYS) {
+      delete raw[key]
+    }
+
+    for (const key of extra_strip_keys) {
+      delete raw[key]
+    }
+
+    // 🔹 GROUP FILTER
+    if (raw.is_group) {
+      const group = placeholderGroupFilter()
+
+      // apply allowed props (logical_op, fk_column_id, etc.)
+      Object.assign(group, raw)
+
+      // children must exist for group
+      group.children = ncIsArray(raw.children)
+        ? raw.children.filter((child) => child && child.status !== 'delete').map((child) => normalizeFilterNode(child))
+        : []
+
+      // reset order for children
+      group.children!.forEach((child, index) => {
+        child.order = child.order ?? index + 1
       })
+
+      return group
     }
 
-    lastFilters.value = clone(filters.value)
+    // 🔹 LEAF FILTER
+    const leaf = placeholderFilter(raw.fk_column_id, raw.comparison_op)
+    Object.assign(leaf, raw)
 
-    $e('a:filter:add', { length: filters.value.length, link: !!isLink, webHook: !!isWebhook, widget: !!isWidget })
+    return leaf
   }
 
-  const addFilterGroup = async () => {
-    const child = placeholderFilter()
+  const addFilter = async (draftFilter: Partial<FilterType> = {}) => {
+    isFilterUpdated.value = true
 
-    const placeHolderGroupFilter: ColumnFilterType = placeholderGroupFilter()
+    filters.value.push(
+      (draftFilter?.fk_column_id
+        ? // Strip only 'order' from the draft so it gets a fresh order from placeholderFilter.
+          // Preserve 'logical_op' from the draft when provided (e.g. AI-generated filters may use 'or'),
+          // otherwise normalizeFilterNode falls back to placeholderFilter's default.
+          {
+            ...placeholderFilter(draftFilter.fk_column_id, draftFilter.comparison_op),
+            ...normalizeFilterNode(draftFilter, ['order']),
+          }
+        : {
+            ...placeholderFilter(),
+            ...(draftFilter.fk_level_id
+              ? {
+                  fk_level_id: draftFilter.fk_level_id,
+                }
+              : {}),
+          }) as ColumnFilterType,
+    )
 
-    if (nestedMode.value) placeHolderGroupFilter.children = [child]
+    // if we copy filter then save it immediately
+    if (draftFilter && Object.keys(draftFilter).length > 1 && !(isForm.value && !isWebhook)) {
+      await saveOrUpdate(filters.value[filters.value.length - 1], filters.value.length - 1, false, true)
+    }
+
+    lastFilters.value = deepClone(filters.value)
+
+    $e('a:filter:add', {
+      length: filters.value.length,
+      link: !!isLink,
+      webHook: !!isWebhook,
+      widget: !!isWidget,
+      workflow: !!isWorkflow,
+    })
+  }
+
+  const addFilterGroup = async (draftFilter: Partial<ColumnFilterType> = {}) => {
+    isFilterUpdated.value = true
+
+    const placeHolderGroupFilter: ColumnFilterType = {
+      ...placeholderGroupFilter(),
+      ...(draftFilter?.fk_level_id ? { fk_level_id: draftFilter.fk_level_id } : {}),
+    } as ColumnFilterType
+
+    const draftFilterHasChildren = draftFilter && ncIsArray(draftFilter.children) && draftFilter.children.length > 0
+
+    if (draftFilterHasChildren) {
+      draftFilter.children = draftFilter.children.map((child) => normalizeFilterNode(child))
+
+      placeHolderGroupFilter.children = draftFilter.children
+    } else if (nestedMode.value || isWorkflow) {
+      const child = placeholderFilter()
+      child.order = 1
+
+      placeHolderGroupFilter.children = [child]
+    }
 
     filters.value.push(placeHolderGroupFilter)
 
     const index = filters.value.length - 1
 
-    await saveOrUpdate(filters.value[index], index)
+    await saveOrUpdate(filters.value[index], index, false, !!draftFilterHasChildren)
 
-    lastFilters.value = clone(filters.value)
+    lastFilters.value = deepClone(filters.value)
 
-    $e('a:filter:add', { length: filters.value.length, group: true, link: !!isLink, webHook: !!isWebhook, widget: !!isWidget })
+    $e('a:filter:add', {
+      length: filters.value.length,
+      group: true,
+      link: !!isLink,
+      webHook: !!isWebhook,
+      widget: !!isWidget,
+      workflow: !!isWorkflow,
+    })
   }
 
   /** on column delete reload filters, identify by checking columns count */
   watch(
     () => {
-      if (!view?.value || !metas?.value?.[view?.value?.fk_model_id as string]) {
-        return 0
-      }
+      if (!view?.value) return 0
 
-      return metas?.value?.[view?.value?.fk_model_id as string]?.columns?.length || 0
+      const tableMeta = getMetaByKey(meta.value?.base_id as string, view.value.fk_model_id as string)
+      if (!tableMeta) return 0
+
+      return tableMeta.columns?.length || 0
     },
     async (nextColsLength: number, oldColsLength: number) => {
       if (nextColsLength && nextColsLength < oldColsLength) await loadFilters()
@@ -664,11 +1093,12 @@ export function useViewFilters(
       for (const col of meta.value?.columns || []) {
         if (col.uidt !== UITypes.Lookup) continue
         let nextCol: ColumnType | undefined = col
+        let currentBaseId = meta.value!.base_id!
         // check all the relation of nested lookup columns is bt or not
         // include the column only if all only if all relations are bt
         while (nextCol && nextCol.uidt === UITypes.Lookup) {
           // extract the relation column meta
-          const lookupRelation = (await getMeta(nextCol.fk_model_id!))?.columns?.find(
+          const lookupRelation = (await getMeta({ baseId: currentBaseId, tableIdOrTitle: nextCol.fk_model_id! }))?.columns?.find(
             (c) => c.id === (nextCol!.colOptions as LookupType).fk_relation_column_id,
           )
 
@@ -677,8 +1107,18 @@ export function useViewFilters(
             break
           }
 
-          const relatedTableMeta = await getMeta((lookupRelation?.colOptions as LinkToAnotherRecordType).fk_related_model_id!)
+          // Get the related base_id from the link column options (for cross-base links)
+          const relatedBaseId = (lookupRelation?.colOptions as any)?.fk_related_base_id || currentBaseId
+
+          const relatedTableMeta = await getMeta({
+            baseId: relatedBaseId,
+            tableIdOrTitle: (lookupRelation?.colOptions as LinkToAnotherRecordType).fk_related_model_id!,
+            disableError: true,
+          })
           nextCol = relatedTableMeta?.columns?.find((c) => c.id === (nextCol!.colOptions as LookupType).fk_lookup_column_id)
+
+          // Update currentBaseId for the next iteration
+          currentBaseId = relatedBaseId
 
           // if next column is same as root lookup column then break the loop
           // since it's going to be a circular loop
@@ -696,47 +1136,72 @@ export function useViewFilters(
   }
 
   const evtListener = (evt: string, payload: any) => {
-    if (payload.fk_view_id !== view.value?.id) return
+    // Webhook filters: bundled-update on the backend wipes + re-inserts all
+    // filter rows. Refetch from the server to pick up the new ids/order.
+    if (evt === 'hook_filters_replaced' && isWebhook && lastLoadedHookId.value && payload?.hookId === lastLoadedHookId.value) {
+      loadFilters({ hookId: lastLoadedHookId.value, isWebhook: true })
+      return
+    }
+
+    if (payload.fk_view_id !== view.value?.id || isTempFilters) return
+
+    // Every mounted instance of the view hears the event: patch idempotently, and reload only if something changed.
+    let changed = false
 
     if (evt === 'filter_create') {
-      allFilters.value.push(payload)
-      if (!payload.fk_parent_id || payload.fk_parent_id === parentId.value) {
-        filters.value.push(payload)
+      if (!allFilters.value.some((f) => f.id === payload.id)) {
+        allFilters.value.push(payload)
+        changed = true
       }
-      reloadHook?.trigger()
+      if (
+        ((!payload.fk_parent_id && !parentId.value) || payload.fk_parent_id === parentId.value) &&
+        !filters.value.some((f) => f.id === payload.id)
+      ) {
+        filters.value.push(payload)
+        changed = true
+      }
     } else if (evt === 'filter_update') {
       const index = filters.value.findIndex((f) => f.id === payload.id)
-      if (index !== -1) {
+      if (index !== -1 && isMetaRowChanged(filters.value[index], payload)) {
         filters.value[index] = payload
+        filters.value = [...filters.value].sort((a, b) => ncArrSortCallback(a, b, { key: 'order' }))
+        changed = true
       }
 
       const allIndex = allFilters.value.findIndex((f) => f.id === payload.id)
-      if (allIndex !== -1) {
+      if (allIndex !== -1 && isMetaRowChanged(allFilters.value[allIndex], payload)) {
         allFilters.value[allIndex] = payload
+        changed = true
       }
-
-      reloadHook?.trigger()
     } else if (evt === 'filter_delete') {
-      filters.value = filters.value.filter((f) => f.id !== payload.id)
-      if (payload.is_group) {
-        deleteFilterGroupFromAllFilters(payload)
-      } else {
-        allFilters.value = allFilters.value.filter((f) => f.id !== payload.id)
+      if (filters.value.some((f) => f.id === payload.id)) {
+        filters.value = filters.value.filter((f) => f.id !== payload.id)
+        changed = true
       }
-      reloadHook?.trigger()
+      if (allFilters.value.some((f) => f.id === payload.id)) {
+        if (payload.is_group) {
+          deleteFilterGroupFromAllFilters(payload)
+        } else {
+          allFilters.value = allFilters.value.filter((f) => f.id !== payload.id)
+        }
+        changed = true
+      }
     }
+
+    if (changed) schedulePeerViewReload(reloadHook)
   }
 
   onMounted(() => {
-    $eventBus.realtimeViewMetaEventBus.on(evtListener)
+    if (!isTempFilters) $eventBus.realtimeViewMetaEventBus.on(evtListener)
   })
 
   onBeforeUnmount(() => {
-    $eventBus.realtimeViewMetaEventBus.off(evtListener)
+    if (!isTempFilters) $eventBus.realtimeViewMetaEventBus.off(evtListener)
   })
 
   return {
     filters,
+    lastFilters,
     nonDeletedFilters,
     loadFilters,
     sync,
@@ -750,5 +1215,7 @@ export function useViewFilters(
     loadBtLookupTypes,
     btLookupTypesMap,
     types,
+    isFilterUpdated,
+    canSyncFilter,
   }
 }

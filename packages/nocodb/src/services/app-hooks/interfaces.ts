@@ -1,11 +1,13 @@
 import type { SyncSource } from '~/models';
 import type {
+  AbuseReportType,
   BaseType,
   ColumnType,
   CommentType,
   FilterType,
   HookType,
   IntegrationType,
+  InviteLinkType,
   PluginTestReqType,
   PluginType,
   ProjectRoles,
@@ -33,6 +35,30 @@ export interface ProjectInviteEvent extends NcBaseEvent {
   user: UserType;
   invitedBy: UserType;
   role: ProjectRoles | string;
+  /** Set when the membership came from redeeming an invite link. */
+  via?: 'invite_link';
+}
+
+/**
+ * Invite links. `link` never carries the token: an event fans out to audit and
+ * telemetry sinks, none of which may hold a redeemable secret.
+ */
+export interface InviteLinkEvent extends NcBaseEvent {
+  link: InviteLinkType;
+  base?: BaseType;
+  workspace?: { id: string; title: string };
+  interface?: { id: string; title: string };
+  /** `team_title` is the team an app link adds people to. */
+  app?: { id: string; title: string; team_title?: string };
+}
+
+export interface InviteLinkUpdateEvent extends InviteLinkEvent {
+  oldLink: InviteLinkType;
+}
+
+export interface InviteLinkAcceptEvent extends InviteLinkEvent {
+  user: UserType;
+  already_member: boolean;
 }
 
 export interface RowCommentEvent extends NcBaseEvent {
@@ -42,6 +68,12 @@ export interface RowCommentEvent extends NcBaseEvent {
   rowId: string;
   comment: CommentType;
   ip?: string;
+  /**
+   * Source surface when the comment rode an interface-scoped op — mention
+   * notifications stamp it so clicks route back to the interface. Absent =
+   * posted in the data app.
+   */
+  source?: { interfaceId: string; pageId: string };
 }
 
 export interface RowMentionEvent extends NcBaseEvent {
@@ -52,11 +84,24 @@ export interface RowMentionEvent extends NcBaseEvent {
   mentions: string[];
 }
 
+export interface RowUserAssignEvent extends NcBaseEvent {
+  model: TableType;
+  user?: UserType;
+  // one entry per newly added user; a bulk write is grouped per user
+  assignments: {
+    userId: string;
+    rowIds: string[];
+    columnIds: string[];
+  }[];
+}
+
 export interface ProjectUserUpdateEvent extends NcBaseEvent {
   base: BaseType;
   user: UserType;
   baseUser: Partial<ProjectUserReqType>;
   oldBaseUser: Partial<ProjectUserReqType>;
+  /** Set when the role change came from redeeming an invite link. */
+  via?: 'invite_link';
 }
 export interface UserProfileUpdateEvent
   extends Optional<NcBaseEvent, 'context'> {
@@ -117,6 +162,13 @@ export interface UserSigninEvent extends Optional<NcBaseEvent, 'context'> {
   user: UserType;
 }
 
+export interface UserSigninFailedEvent
+  extends Optional<NcBaseEvent, 'context' | 'req'> {
+  email?: string;
+  provider?: string;
+  reason?: string;
+}
+
 export interface UserSignoutEvent extends Optional<NcBaseEvent, 'context'> {
   user: UserType;
 }
@@ -128,6 +180,12 @@ export interface ApiCreatedEvent extends NcBaseEvent {
 export interface UserPasswordChangeEvent
   extends Optional<NcBaseEvent, 'context'> {
   user: UserType;
+}
+
+export interface UserSessionsRevokeEvent
+  extends Optional<NcBaseEvent, 'context'> {
+  user: UserType;
+  disconnectApps: boolean;
 }
 
 export interface UserPasswordForgotEvent
@@ -213,10 +271,38 @@ export interface CalendarViewUpdateEvent extends NcBaseEvent {
   owner: UserType;
 }
 
+export interface MapViewUpdateEvent extends NcBaseEvent {
+  view: ViewType;
+  mapView: any;
+  oldMapView: any;
+  owner: UserType;
+}
+
+export interface TimelineViewUpdateEvent extends NcBaseEvent {
+  view: ViewType;
+  timelineView: any;
+  oldTimelineView: any;
+  owner: UserType;
+}
+
+export interface GanttViewUpdateEvent extends NcBaseEvent {
+  view: ViewType;
+  ganttView: any;
+  oldGanttView: any;
+  owner: UserType;
+}
+
 export interface FormViewUpdateEvent extends NcBaseEvent {
   view: ViewType;
   formView: any;
   oldFormView: any;
+  owner: UserType;
+}
+
+export interface ListViewUpdateEvent extends NcBaseEvent {
+  view: ViewType;
+  listView: any;
+  oldListView: any;
   owner: UserType;
 }
 
@@ -272,6 +358,50 @@ export interface OrgUserInviteEvent extends Omit<NcBaseEvent, 'context'> {
   context?: NcContext;
 }
 
+export interface OrgUserUpdateEvent extends Omit<NcBaseEvent, 'context'> {
+  userId: string;
+  orgId: string;
+  oldRole?: string;
+  newRole: string;
+  context?: NcContext;
+}
+
+export interface OrgUserBlockEvent extends Omit<NcBaseEvent, 'context'> {
+  userId: string;
+  email: string;
+  reason?: string;
+  context?: NcContext;
+}
+
+export interface AbuseReportAdminEvent extends Omit<NcBaseEvent, 'context'> {
+  report: AbuseReportType;
+  context?: NcContext;
+}
+
+export interface OrgUserDeleteEvent extends Omit<NcBaseEvent, 'context'> {
+  userId: string;
+  context?: NcContext;
+}
+
+export interface OrgUserAddEvent extends Omit<NcBaseEvent, 'context'> {
+  userId: string;
+  orgId: string;
+  role: string;
+  context?: NcContext;
+}
+
+export interface OrgUserRemoveEvent extends Omit<NcBaseEvent, 'context'> {
+  userId: string;
+  orgId: string;
+  context?: NcContext;
+}
+
+export interface OrgWorkspaceEvent extends Omit<NcBaseEvent, 'context'> {
+  workspaceId: string;
+  orgId: string;
+  context?: NcContext;
+}
+
 export interface ViewColumnEvent extends NcBaseEvent {
   viewColumn: any;
   view: ViewType;
@@ -305,12 +435,20 @@ export interface ApiTokenCreateEvent extends Optional<NcBaseEvent, 'context'> {
   userId: string;
   tokenId: string;
   tokenTitle: string;
+  scopeCount?: number;
+  permissionCategories?: string[];
+  hasExpiry?: boolean;
+  ipAllowlistCount?: number;
 }
 
 export interface ApiTokenUpdateEvent extends Optional<NcBaseEvent, 'context'> {
   userId: string;
+  tokenId: string;
   tokenTitle: string;
-  oldTokenTitle: string;
+  scopeCount?: number;
+  permissionCategories?: string[];
+  hasExpiry?: boolean;
+  ipAllowlistCount?: number;
 }
 
 export interface ApiTokenDeleteEvent extends Optional<NcBaseEvent, 'context'> {
@@ -441,7 +579,23 @@ export interface IntegrationUpdateEvent extends IntegrationEvent {
 export interface DataExportEvent extends NcBaseEvent {
   view: ViewType;
   table: TableType;
-  type: 'excel' | 'csv';
+  type: 'excel' | 'csv' | 'json' | 'ics';
+}
+
+export interface RecordsSoftDeleteEvent extends NcBaseEvent {
+  tableId: string;
+  rowIds: string[];
+  deletedAt: string;
+}
+
+export interface RecordsRestoreEvent extends NcBaseEvent {
+  tableId: string;
+  rowIds: string[];
+}
+
+export interface RecordsPermanentDeleteEvent extends NcBaseEvent {
+  tableId: string;
+  rowIds: string[];
 }
 
 export type AppEventPayload =
@@ -458,5 +612,22 @@ export type AppEventPayload =
   | SortEvent
   | RowCommentEvent
   | RowMentionEvent
+  | RowUserAssignEvent
   | WebhookTriggerEvent
-  | ColumnEvent;
+  | ColumnEvent
+  | ResourceRestoreEvent
+  | ResourcePermanentDeleteEvent;
+
+export interface ResourceRestoreEvent extends NcBaseEvent {
+  resourceType: string;
+  resourceId: string;
+  name: string;
+  user: Partial<UserType>;
+}
+
+export interface ResourcePermanentDeleteEvent extends NcBaseEvent {
+  resourceType: string;
+  resourceId: string;
+  name: string;
+  user: Partial<UserType>;
+}

@@ -6,6 +6,27 @@ import { isPrimitiveValue } from 'nocodb-sdk'
 import NcAlert, { type NcAlertProps } from '../components/nc/Alert.vue'
 import { getI18n } from '~/plugins/a.i18n'
 
+// Sign-out transiently flips this on. While signing out, in-flight/watcher
+// requests (e.g. loading workspace bases) 401 as the token is cleared; the
+// axios interceptor already handles that by redirecting to sign-in, so the raw
+// "authentication required" toast is just noise. Scoped to the brief sign-out
+// window so it never hides genuine errors (e.g. wrong password on /signin).
+//
+// `message.error` is patched to `ncMessage.error` (plugins/ant.ts), so this
+// suppresses every error toast in the app — deliberate messages raised during
+// sign-out must opt out with `{ forceShow: true }`.
+let ncErrorToastsSuppressed = false
+export const setNcErrorToastsSuppressed = (suppressed: boolean) => {
+  ncErrorToastsSuppressed = suppressed
+}
+
+// Error payloads the axios interceptor already showed (its 402 warning). A caller passing the
+// same `extractSdkResponseErrorMsgv2` result to `message.error()` would show it a second time.
+const shownErrorPayloads = new WeakSet<object>()
+export const markErrorPayloadShown = (payload: unknown) => {
+  if (ncIsObject(payload)) shownErrorPayloads.add(payload)
+}
+
 interface NcAlertMessageProps
   extends Pick<
     NcAlertProps,
@@ -35,6 +56,11 @@ export interface NcMessageObjectProps extends NcAlertMessageProps, Omit<MessageA
   showDefaultMessage?: boolean
   showCopyBtn?: boolean
   /**
+   * Show even while error toasts are suppressed during sign-out — for deliberate,
+   * user-facing messages. See `ncErrorToastsSuppressed`.
+   */
+  forceShow?: boolean
+  /**
    * For internal use only
    */
   renderAsNcAlert?: boolean
@@ -45,12 +71,19 @@ export interface NcMessageObjectProps extends NcAlertMessageProps, Omit<MessageA
  */
 export type NcMessageProps = NcMessageObjectProps | VueNode
 
-export interface NcMessageExtraProps extends Pick<NcMessageObjectProps, 'showDefaultMessage' | 'showCopyBtn'> {}
+/**
+ * Use `copyText` & `copyBtnTooltip` to set the copy text & tooltip for the copy button if params is primitive value
+ */
+export interface NcMessageExtraProps
+  extends Pick<NcMessageObjectProps, 'showDefaultMessage' | 'showCopyBtn' | 'copyText' | 'copyBtnTooltip' | 'forceShow'> {}
 
 const defaultNcMessageExtraProps = {
   showDefaultMessage: false,
   showCopyBtn: true,
 }
+
+// Error messages that are handled via dedicated modals — suppress toasts for these
+const MODAL_HANDLED_MESSAGES = ['Two-factor authentication setup required for this workspace']
 
 /**
  * Default values for `NcMessageObjectProps`.
@@ -77,19 +110,50 @@ const initialToastTypeValue = {
 } as NcMessageObjectProps
 
 /**
- * Generates a unique key for each message instance.
- * @returns A unique string key for the message.
+ * Generates the key that identifies a message instance.
+ *
+ * Identical repeated messages (same type + title + content) reuse a single
+ * stable key so ant updates the one existing toast instead of stacking a
+ * duplicate — this collapses a flood of the same error into one. Falls back to
+ * a unique key for non-primitive content (VNode/function) or when the caller
+ * supplies an explicit `key`.
  */
-const generateMessageKey = (params: NcMessageProps) => {
-  if (ncIsString(params) || !params.key) {
-    return `ncMessage_${Date.now()}_${Math.random()}`
+const generateMessageKey = (
+  type: NcAlertProps['type'],
+  title: string | undefined,
+  content: NcMessageObjectProps['content'],
+  params: NcMessageProps,
+) => {
+  // caller-supplied key wins
+  if (!ncIsString(params) && (params as NcMessageObjectProps)?.key) {
+    return (params as NcMessageObjectProps).key
   }
 
-  return params.key
+  // dedup identical messages by hashing type + title + content (isPrimitiveValue also covers null/undefined)
+  if (isPrimitiveValue(content)) {
+    const raw = `${type}|${title ?? ''}|${content ?? ''}`
+    let hash = 0
+    for (let i = 0; i < raw.length; i++) {
+      hash = (Math.imul(31, hash) + raw.charCodeAt(i)) | 0
+    }
+    return `ncMessage_dedup_${hash >>> 0}`
+  }
+
+  return `ncMessage_${Date.now()}_${Math.random()}`
 }
 
 function isNcMessageObjectProps(params: any): params is NcMessageObjectProps {
   return !ncIsEmptyObject(params)
+}
+
+/**
+ * `extractSdkResponseErrorMsgv2` resolves `{ error, message }`, and many call sites pass that
+ * straight to `message.error()`. It has no `title`/`content`, so it used to render nothing.
+ */
+function isSdkErrorResult(params: unknown): params is { error?: string; message: string } {
+  return (
+    ncIsObject(params) && !('title' in params) && !('content' in params) && ncIsString((params as { message?: unknown }).message)
+  )
 }
 
 /**
@@ -108,6 +172,8 @@ const getMessageProps = (
   params: NcMessageProps,
   ncMessageExtraProps: NcMessageExtraProps = defaultNcMessageExtraProps,
 ): NcMessageObjectProps => {
+  if (isSdkErrorResult(params)) params = params.message
+
   const updatedParams = { ...initialValue, ...(type === 'toast' ? initialToastTypeValue : {}) }
   let content = ''
 
@@ -132,7 +198,7 @@ const getMessageProps = (
       ...updatedParams,
       title: ncMessageExtraProps.showDefaultMessage || !content ? getI18n().global.t(`objects.ncMessage.${type}`) : '',
       content,
-      copyText: ncMessageExtraProps.showCopyBtn ? content ?? '' : '',
+      copyText: ncMessageExtraProps.showCopyBtn ? ncMessageExtraProps.copyText ?? content ?? '' : '',
     }
   } else if (!isNcMessageObjectProps(params)) {
     content = params
@@ -153,8 +219,8 @@ const getMessageProps = (
     let copyText = ''
 
     if (showCopyBtn) {
-      if (params?.copyText) {
-        copyText = params?.copyText
+      if (params?.copyText || ncMessageExtraProps.copyText) {
+        copyText = params?.copyText || ncMessageExtraProps.copyText
       } else if (isPrimitiveValue(params.content)) {
         copyText = params.content?.toString() ?? params.title ?? ''
       }
@@ -189,6 +255,8 @@ const showMessage = (
   duration?: number,
   ncMessageExtraProps?: NcMessageExtraProps,
 ) => {
+  if (type === 'error' && ncIsObject(params) && shownErrorPayloads.has(params)) return
+
   const props = getMessageProps(type, params, ncMessageExtraProps)
 
   const {
@@ -204,13 +272,28 @@ const showMessage = (
     renderAsNcAlert,
     showCopyBtn: _showCopyBtn,
     showDefaultMessage: _showDefaultMessage,
+    forceShow,
     ...ncAlertProps
   } = props
 
   // If title & content is blank then no need to show blank toast message
   if (!title && !content) return
 
-  const key = generateMessageKey(params)
+  // Skip toast for errors already handled via dedicated modals
+  if (type === 'error' && ncIsString(content) && MODAL_HANDLED_MESSAGES.some((msg) => content.includes(msg))) return
+
+  // Skip error toasts while signing out — see ncErrorToastsSuppressed above.
+  // `forceShow` only reaches `props` for object params, so also honour it from the extra props.
+  if (type === 'error' && ncErrorToastsSuppressed && !forceShow && !ncMessageExtraProps?.forceShow) return
+
+  const key = generateMessageKey(type, title, content, params)
+
+  let ncDuration = duration ?? ncAlertProps.duration
+
+  // If showDuration is false and duration is not provided, then set duration to 3 seconds
+  if (!ncAlertProps.showDuration && !ncDuration) {
+    ncDuration = 3
+  }
 
   return message.open({
     key,
@@ -228,7 +311,7 @@ const showMessage = (
                 onClose?.()
                 message.destroy(key)
               },
-              duration: duration ?? ncAlertProps.duration,
+              duration: ncDuration,
             },
             {
               action: ncIsFunction(ncAlertProps.action)
@@ -241,7 +324,7 @@ const showMessage = (
           )
       : content,
     type: !renderAsNcAlert && type !== 'toast' ? type : undefined,
-    duration: duration ?? ncAlertProps.duration,
+    duration: ncDuration,
     prefixCls,
     rootPrefixCls,
     getPopupContainer,

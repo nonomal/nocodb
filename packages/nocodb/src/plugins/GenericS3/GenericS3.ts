@@ -2,17 +2,55 @@ import fs from 'fs';
 import { promisify } from 'util';
 import { Readable } from 'stream';
 import path from 'path';
-import axios from 'axios';
-import { useAgent } from 'request-filtering-agent';
+import { Logger } from '@nestjs/common';
 import {
   GetObjectCommand,
+  HeadObjectCommand,
   type PutObjectCommandInput,
 } from '@aws-sdk/client-s3';
 import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
 import { Upload } from '@aws-sdk/lib-storage';
 import type { PutObjectRequest, S3 as S3Client } from '@aws-sdk/client-s3';
-import type { IStorageAdapterV2, XcFile } from '~/types/nc-plugin';
-import { generateTempFilePath, waitForStreamClose } from '~/utils/pluginUtils';
+import type {
+  FileCreateByUrlOptions,
+  IStorageAdapterV2,
+  XcFile,
+} from '~/types/nc-plugin';
+import {
+  fetchSourceFile,
+  generateTempFilePath,
+  waitForStreamClose,
+} from '~/utils/pluginUtils';
+import { NcError } from '~/helpers/ncError';
+
+const logger = new Logger('GenericS3');
+
+/**
+ * `@aws-sdk/lib-storage` percent-encodes every key segment of the upload
+ * `Location`, and `getPathFromUrl()` encodes it again, so the stored url
+ * resolves to a key that does not exist (NoSuchKey). Decode per segment:
+ * `decodeURI` would leave `,` `&` `+` `(` `)` encoded.
+ */
+function decodeLocationPath(location: string): string {
+  const match = /^(https?:\/\/[^/]+)(\/.*)$/i.exec(location ?? '');
+  if (!match) return location;
+
+  const [, origin, pathname] = match;
+  return (
+    origin +
+    pathname
+      .split('/')
+      .map((segment) => {
+        try {
+          return decodeURIComponent(segment);
+        } catch {
+          // a provider-built Location may carry a raw `%`
+          return segment;
+        }
+      })
+      .join('/')
+  );
+}
 
 interface GenericObjectStorageInput {
   bucket: string;
@@ -46,7 +84,7 @@ export default class GenericS3 implements IStorageAdapterV2 {
   }
 
   protected patchUploadReturnKey(key: string): string {
-    return key;
+    return decodeLocationPath(key);
   }
 
   public async test(): Promise<boolean> {
@@ -63,36 +101,45 @@ export default class GenericS3 implements IStorageAdapterV2 {
       await promisify(fs.unlink)(tempFile);
       return true;
     } catch (e) {
-      throw e;
+      NcError._.pluginTestError(e?.message);
     }
   }
 
   public async fileRead(key: string): Promise<any> {
-    const fileStream = await this.fileReadByStream(key);
+    try {
+      const fileStream = await this.fileReadByStream(key);
 
-    return new Promise((resolve, reject) => {
-      const chunks: any[] = [];
-      fileStream.on('data', (chunk) => {
-        chunks.push(chunk);
-      });
+      return new Promise((resolve, reject) => {
+        const chunks: any[] = [];
+        fileStream.on('data', (chunk) => {
+          chunks.push(chunk);
+        });
 
-      fileStream.on('end', () => {
-        const buffer = Buffer.concat(chunks);
-        resolve(buffer);
-      });
+        fileStream.on('end', () => {
+          const buffer = Buffer.concat(chunks);
+          resolve(buffer);
+        });
 
-      fileStream.on('error', (err) => {
-        reject(err);
+        fileStream.on('error', (err) => {
+          reject(err);
+        });
       });
-    });
+    } catch (error) {
+      NcError._.storageFileReadError(error.message);
+    }
   }
 
   async fileCreate(key: string, file: XcFile): Promise<any> {
-    const fileStream = fs.createReadStream(file.path);
+    try {
+      // fileCreateByStream rejects on a stream error.
+      const fileStream = fs.createReadStream(file.path);
 
-    return this.fileCreateByStream(key, fileStream, {
-      mimetype: file?.mimetype,
-    });
+      return await this.fileCreateByStream(key, fileStream, {
+        mimetype: file?.mimetype,
+      });
+    } catch (error) {
+      NcError._.storageFileCreateError(error.message);
+    }
   }
 
   async fileCreateByStream(
@@ -120,36 +167,38 @@ export default class GenericS3 implements IStorageAdapterV2 {
 
       return await Promise.race([upload, streamError]);
     } catch (error) {
-      throw error;
+      NcError._.storageFileStreamError(error.message);
     }
   }
 
   async fileCreateByUrl(
     key: string,
     url: string,
-    { fetchOptions: { buffer } = { buffer: false } },
+    {
+      fetchOptions: { buffer } = { buffer: false },
+      source,
+    }: FileCreateByUrlOptions = {},
   ): Promise<any> {
-    try {
-      const response = await axios.get(url, {
-        httpAgent: useAgent(url, { stopPortScanningByUrlRedirection: true }),
-        httpsAgent: useAgent(url, { stopPortScanningByUrlRedirection: true }),
-        responseType: buffer ? 'arraybuffer' : 'stream',
-      });
-      const uploadParams: PutObjectRequest = {
-        ...this.defaultParams,
-        Body: response.data,
-        Key: key,
-        ContentType: response.headers['content-type'],
-      };
+    return fetchSourceFile(url, { buffer, source }, async (response) => {
+      try {
+        const uploadParams: PutObjectRequest = {
+          ...this.defaultParams,
+          Body: response.data,
+          Key: key,
+          ContentType: response.headers['content-type'] as string,
+        };
 
-      const data = await this.upload(uploadParams);
-      return {
-        url: data,
-        data: response.data,
-      };
-    } catch (error) {
-      throw error;
-    }
+        const data = await this.upload(uploadParams);
+        return {
+          url: data,
+          data: response.data,
+        };
+      } catch (error) {
+        NcError._.storageFileCreateError(
+          `Failed to create file from URL: ${error.message}`,
+        );
+      }
+    });
   }
 
   public async getSignedUrl(
@@ -157,14 +206,20 @@ export default class GenericS3 implements IStorageAdapterV2 {
     expiresInSeconds = 7200,
     pathParameters?: { [key: string]: string },
   ) {
-    const command = new GetObjectCommand({
-      Key: this.patchKey(key),
-      Bucket: this.input.bucket,
-      ...pathParameters,
-    });
-    return getSignedUrl(this.s3Client, command, {
-      expiresIn: expiresInSeconds,
-    });
+    try {
+      const command = new GetObjectCommand({
+        Key: this.patchKey(key),
+        Bucket: this.input.bucket,
+        ...pathParameters,
+      });
+      return await getSignedUrl(this.s3Client, command, {
+        expiresIn: expiresInSeconds,
+      });
+    } catch (error) {
+      NcError._.storageFileReadError(
+        `Failed to generate signed URL: ${error.message}`,
+      );
+    }
   }
 
   protected async upload(uploadParams: PutObjectCommandInput): Promise<any> {
@@ -181,46 +236,80 @@ export default class GenericS3 implements IStorageAdapterV2 {
 
       return this.patchUploadReturnKey(data.Location);
     } catch (error) {
-      console.error('Error uploading file', error);
-      throw error;
+      NcError._.storageFileCreateError(error.message);
     }
   }
 
-  async fileReadByStream(key: string): Promise<Readable> {
-    const command = new GetObjectCommand({
-      Key: this.patchKey(key),
-      Bucket: this.input.bucket,
-    });
+  async fileReadByStream(
+    key: string,
+    options?: { encoding?: string; start?: number; end?: number },
+  ): Promise<Readable> {
+    try {
+      const command = new GetObjectCommand({
+        Key: this.patchKey(key),
+        Bucket: this.input.bucket,
+        ...(options?.start !== undefined && {
+          Range: `bytes=${options.start}-${options.end ?? ''}`,
+        }),
+      });
 
-    const { Body } = await this.s3Client.send(command);
+      const { Body } = await this.s3Client.send(command);
 
-    const fileStream = Body as Readable;
+      const stream = Body as Readable;
 
-    return fileStream;
+      // Readers get the error from the stream; throwing in a listener would crash the process.
+      stream.on('error', (error) => {
+        logger.warn(`Storage read stream failed: ${error.message}`);
+      });
+
+      return stream;
+    } catch (error) {
+      NcError._.storageFileStreamError(error.message);
+    }
+  }
+
+  public async fileSize(key: string): Promise<number> {
+    try {
+      const { ContentLength } = await this.s3Client.send(
+        new HeadObjectCommand({
+          Key: this.patchKey(key),
+          Bucket: this.input.bucket,
+        }),
+      );
+
+      return ContentLength ?? 0;
+    } catch (error) {
+      NcError._.storageFileReadError(error.message);
+    }
   }
 
   public async getDirectoryList(prefix: string): Promise<string[]> {
-    return this.s3Client
-      .listObjectsV2({
+    try {
+      const response = await this.s3Client.listObjectsV2({
         Prefix: prefix,
         Bucket: this.input.bucket,
-      })
-      .then((response) => {
-        return response.Contents.map((content) => {
-          return path.basename(content.Key);
-        });
       });
+
+      return response.Contents.map((content) => {
+        return path.basename(content.Key);
+      });
+    } catch (error) {
+      NcError._.storageFileReadError(
+        `Failed to list directory: ${error.message}`,
+      );
+    }
   }
 
   public async fileDelete(key: string): Promise<any> {
-    return this.s3Client
-      .deleteObject({
+    try {
+      await this.s3Client.deleteObject({
         Key: this.patchKey(key),
         Bucket: this.input.bucket,
-      })
-      .then(() => {
-        return true;
       });
+      return true;
+    } catch (error) {
+      NcError._.storageFileDeleteError(error.message);
+    }
   }
 
   public async scanFiles(globPattern: string): Promise<Readable> {
@@ -238,38 +327,57 @@ export default class GenericS3 implements IStorageAdapterV2 {
     // S3 does not support glob so remove *
     globPattern = globPattern.replace(/\*/g, '');
 
-    const stream = new Readable({
-      read() {},
-    });
+    const s3Client = this.s3Client;
+    const bucket = this.input.bucket;
 
-    stream.setEncoding('utf8');
-
-    const listObjects = async (continuationToken?: string) => {
-      this.s3Client
-        .listObjectsV2({
-          Bucket: this.input.bucket,
+    // fetch the next page only when the consumer asks for more keys
+    async function* listKeys() {
+      let continuationToken: string | undefined;
+      do {
+        const response = await s3Client.listObjectsV2({
+          Bucket: bucket,
           Prefix: globPattern,
           ...(continuationToken
             ? { ContinuationToken: continuationToken }
             : {}),
-        })
-        .then((response) => {
-          response.Contents.forEach((content) => {
-            stream.push(content.Key);
-          });
-
-          if (response.IsTruncated) {
-            listObjects(response.NextContinuationToken);
-          } else {
-            stream.push(null);
-          }
         });
-    };
 
-    listObjects().catch((error) => {
-      stream.emit('error', error);
-    });
+        // the SDK omits Contents when nothing matches the prefix
+        for (const content of response.Contents ?? []) {
+          yield content.Key;
+        }
 
-    return stream;
+        continuationToken = response.IsTruncated
+          ? response.NextContinuationToken
+          : undefined;
+      } while (continuationToken);
+    }
+
+    return Readable.from(listKeys());
+  }
+
+  public async fileDeleteBatch(keys: string[]): Promise<number> {
+    let deleted = 0;
+    // DeleteObjects takes at most 1000 keys per request
+    for (let i = 0; i < keys.length; i += 1000) {
+      const chunk = keys.slice(i, i + 1000);
+      try {
+        const response = await this.s3Client.deleteObjects({
+          Bucket: this.input.bucket,
+          Delete: {
+            Objects: chunk.map((key) => ({ Key: this.patchKey(key) })),
+            Quiet: true,
+          },
+        });
+        deleted += chunk.length - (response.Errors?.length ?? 0);
+      } catch (error) {
+        NcError._.storageFileDeleteError(error.message);
+      }
+    }
+    return deleted;
+  }
+
+  getUploadedPath(path: string): { path?: string; url?: string } {
+    return { path };
   }
 }

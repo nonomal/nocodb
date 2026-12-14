@@ -3,25 +3,31 @@ import type { ViewType } from 'nocodb-sdk'
 
 interface Props {
   tableId?: string
+  baseId?: string
   viewId?: string
   value?: string
   forceLayout?: 'vertical' | 'horizontal'
   filterView?: (view: ViewType) => boolean
+  itemFlags?: (view: ViewType) => { disabled?: boolean; tooltip?: string }
   ignoreLoading?: boolean
   forceFetchViews?: boolean
-  labelDefaultViewAsDefault?: boolean
   disableLabel?: boolean
   autoSelect?: boolean
   disabled?: boolean
+  allowClear?: boolean
+  /** Pre-fetched views — skips the store fetch entirely. For tables the
+   *  current user can't list via their own ACL / aren't in the tables store
+   *  (e.g. a sync's source base read through a share-view-authorized call). */
+  views?: ViewType[]
 }
 
 const props = withDefaults(defineProps<Props>(), {
   ignoreLoading: false,
   forceFetchViews: false,
-  labelDefaultViewAsDefault: false,
   disableLabel: false,
   autoSelect: false,
   disabled: false,
+  allowClear: false,
 })
 
 const emit = defineEmits<{
@@ -32,47 +38,63 @@ const { t } = useI18n()
 
 const viewsStore = useViewsStore()
 const { viewsByTable } = storeToRefs(viewsStore)
+const { activeProjectId } = storeToRefs(useBases())
 
 const modelValue = useVModel(props, 'value', emit)
 
 const isOpenViewSelectDropdown = ref(false)
 
 const handleValueUpdate = (value: any) => {
-  const stringValue = String(value)
-  modelValue.value = stringValue
+  if (value === null || value === undefined || value === '') {
+    modelValue.value = undefined
+    return
+  }
+  modelValue.value = String(value)
 }
 
 const viewList = computedAsync(async () => {
-  if (!props.tableId) return []
+  let viewsList: ViewType[]
 
-  try {
-    await viewsStore.loadViews({
-      tableId: props.tableId,
-      ignoreLoading: props.ignoreLoading,
-      force: props.forceFetchViews,
-    })
-  } catch (e) {
-    console.error(e)
-    return []
-  }
+  if (props.views) {
+    viewsList = props.views
+  } else {
+    if (!props.tableId) return []
 
-  let viewsList: ViewType[] = viewsByTable.value.get(props.tableId) || []
+    try {
+      const effectiveBaseId = props.baseId || activeProjectId.value
+      if (!effectiveBaseId) {
+        console.error('[ViewSelector] baseId is required but was not provided')
+        return []
+      }
 
-  if (props.labelDefaultViewAsDefault) {
-    viewsList = viewsList.map((v) => ({ ...v, title: v.is_default ? 'Default View' : v.title }))
+      await viewsStore.loadViews({
+        tableId: props.tableId,
+        baseId: effectiveBaseId,
+        ignoreLoading: props.ignoreLoading,
+        force: props.forceFetchViews,
+      })
+    } catch (e) {
+      console.error(e)
+      return []
+    }
+
+    // Use composite key (baseId:tableId) to get views
+    const effectiveBaseId = props.baseId || activeProjectId.value
+    const key = `${effectiveBaseId}:${props.tableId}`
+
+    viewsList = viewsByTable.value.get(key) || []
   }
 
   if (props.filterView) {
     viewsList = viewsList.filter(props.filterView)
   }
   return viewsList.map((view) => {
-    const ncItemTooltip = ''
-
+    const flags = props.itemFlags?.(view) ?? {}
     return {
       label: view.title || view.id,
       value: view.id,
-      ncItemDisabled: false,
-      ncItemTooltip,
+      ncItemDisabled: !!flags.disabled,
+      ncItemTooltip: flags.tooltip ?? '',
       ...view,
     }
   })
@@ -145,13 +167,13 @@ defineExpose({
   >
     <template v-if="!disableLabel" #label>
       <div>
-        <slot name="label">{{ t('general.view') }}</slot>
+        <slot name="label">{{ t('objects.view') }}</slot>
       </div>
     </template>
     <NcListDropdown v-model:is-open="isOpenViewSelectDropdown" :disabled="disabled" :has-error="!!selectedView?.ncItemDisabled">
-      <div class="flex-1 flex items-center gap-2 min-w-0">
+      <div class="flex-1 flex group items-center gap-2 min-w-0">
         <div v-if="selectedView" class="min-w-5 flex items-center justify-center">
-          <NcIconView :view="selectedView" class="text-gray-500" />
+          <NcIconView :view="selectedView" class="text-nc-content-gray-muted" />
         </div>
         <NcTooltip hide-on-click class="flex-1 truncate" show-on-truncate-only>
           <span
@@ -162,12 +184,20 @@ defineExpose({
           >
             {{ selectedView?.label }}
           </span>
-          <span v-else class="text-sm flex-1 truncate text-nc-content-gray-muted">-- Select view --</span>
+          <span v-else class="text-sm flex-1 truncate text-nc-content-gray-muted">{{ $t('placeholder.selectViewDashed') }}</span>
 
           <template #title>
             {{ selectedView?.label || 'Select view' }}
           </template>
         </NcTooltip>
+
+        <GeneralIcon
+          v-if="selectedView && allowClear"
+          v-e="['c:view-selector:clear']"
+          class="hidden text-nc-content-gray-muted transition group-hover:!block h-4 w-4 cursor-pointer"
+          icon="ncXCircle"
+          @click.stop="handleValueUpdate(null)"
+        />
 
         <GeneralIcon
           icon="ncChevronDown"
@@ -186,21 +216,9 @@ defineExpose({
           @update:value="handleValueUpdate"
           @escape="onEsc"
         >
-          <template #item="{ item }">
-            <div class="w-full flex items-center gap-2">
-              <div class="min-w-5 flex items-center justify-center">
-                <NcIconView :view="item" class="text-gray-500" />
-              </div>
-              <NcTooltip class="flex-1 overflow-hidden whitespace-nowrap text-ellipsis" show-on-truncate-only>
-                <template #title>{{ item.label }}</template>
-                <span>{{ item.label }}</span>
-              </NcTooltip>
-              <component
-                :is="iconMap.check"
-                v-if="modelValue === item.value"
-                id="nc-selected-item-icon"
-                class="flex-none text-primary w-4 h-4"
-              />
+          <template #listItemExtraLeft="{ option }">
+            <div class="min-w-5 flex items-center justify-center">
+              <NcIconView :view="option" class="text-nc-content-gray-muted" />
             </div>
           </template>
         </NcList>
@@ -208,38 +226,3 @@ defineExpose({
     </NcListDropdown>
   </a-form-item>
 </template>
-
-<style lang="scss">
-.nc-view-selector.ant-form-item {
-  &.nc-force-layout-vertical {
-    @apply !flex-col;
-
-    & > .ant-form-item-label {
-      @apply pb-2 text-left;
-
-      &::after {
-        @apply hidden;
-      }
-
-      & > label {
-        @apply !h-auto;
-        &::after {
-          @apply !hidden;
-        }
-      }
-    }
-  }
-
-  &.nc-force-layout-horizontal {
-    @apply !flex-row !items-center;
-
-    & > .ant-form-item-label {
-      @apply pb-0 items-center;
-
-      &::after {
-        @apply content-[':'] !mr-2 !ml-0.5 relative top-[0.5px];
-      }
-    }
-  }
-}
-</style>

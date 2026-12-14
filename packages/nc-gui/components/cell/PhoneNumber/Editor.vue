@@ -1,6 +1,6 @@
 <script lang="ts" setup>
 import type { VNodeRef } from '@vue/runtime-core'
-import isMobilePhone from 'validator/lib/isMobilePhone'
+import { isValidPhoneNumber } from 'nocodb-sdk'
 
 interface Props {
   modelValue: string | null | number | undefined
@@ -14,7 +14,9 @@ const editEnabled = inject(EditModeInj, ref(false))
 const isEditColumn = inject(EditColumnInj, ref(false))
 const readOnly = inject(ReadonlyInj, ref(false))
 const column = inject(ColumnInj)!
-const isForm = inject(IsFormInj)!
+
+const cellAriaLabel = useCellAriaLabel()
+const isForm = inject(IsFormInj, ref(false))
 const isExpandedFormOpen = inject(IsExpandedFormOpenInj, ref(false))!
 const isCanvasInjected = inject(IsCanvasInjectionInj, false)
 
@@ -27,7 +29,13 @@ const vModel = computed({
   get: () => props.modelValue,
   set: (val) => {
     localState.value = val
-    if (!parseProp(column.value.meta)?.validate || (val && isMobilePhone(val)) || !val || isForm.value || isEditColumn.value) {
+    if (
+      !parseProp(column.value.meta)?.validate ||
+      (val && isValidPhoneNumber(val)) ||
+      !val ||
+      isForm.value ||
+      isEditColumn.value
+    ) {
       emit('update:modelValue', val)
     }
   },
@@ -42,7 +50,7 @@ const focus: VNodeRef = (el) => {
 }
 
 onBeforeUnmount(() => {
-  if (parseProp(column.value.meta)?.validate && localState.value && !isMobilePhone(localState.value.toString())) {
+  if (parseProp(column.value.meta)?.validate && localState.value && !isValidPhoneNumber(localState.value.toString())) {
     if (!isEditColumn.value) {
       message.error(t('msg.invalidPhoneNumber'))
     }
@@ -64,11 +72,13 @@ const onBlur = () => {
   isFocused.value = false
 }
 
-const validPhoneNumber = computed(() => vModel.value && isMobilePhone(vModel.value.toString()))
+const validPhoneNumber = computed(() => vModel.value && isValidPhoneNumber(vModel.value.toString()))
 
 const showClicableLink = computed(() => {
   return (isExpandedFormOpen.value || isForm.value) && !isFocused.value && validPhoneNumber.value
 })
+
+const formFieldAutocomplete = inject(FormFieldAutocompleteInj, ref(undefined))
 </script>
 
 <template>
@@ -77,12 +87,14 @@ const showClicableLink = computed(() => {
     v-bind="$attrs"
     :ref="focus"
     v-model="vModel"
+    :aria-label="cellAriaLabel"
     class="nc-cell-field w-full outline-none py-1"
     :class="{
       'nc-text-transparent': showClicableLink,
     }"
     :disabled="readOnly"
     inputmode="tel"
+    :autocomplete="formFieldAutocomplete"
     @blur="onBlur"
     @focus="isFocused = true"
     @keydown.down.stop

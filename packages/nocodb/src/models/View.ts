@@ -1,16 +1,28 @@
+import crypto from 'crypto';
 import {
   AppEvents,
   CommonAggregations,
+  DependencyTableType,
+  EventType,
   ExpandedFormMode,
+  getFirstNonPersonalView,
+  isBcryptHash,
   isSystemColumn,
+  NC_VIEW_PASSWORD_PROTECTED_SENTINEL,
+  NcBaseError,
   parseProp,
+  TABLE_META_HIDE_NEW_FIELDS,
   UITypes,
+  ViewLockType,
   ViewTypes,
 } from 'nocodb-sdk';
+import bcrypt from 'bcryptjs';
 import { Logger } from '@nestjs/common';
+import { isSupportedDisplayValueColumn } from 'nocodb-sdk';
 import type {
   BoolType,
   ColumnReqType,
+  ColumnType,
   ExpandedFormModeType,
   FilterType,
   NcRequest,
@@ -18,6 +30,12 @@ import type {
   ViewType,
 } from 'nocodb-sdk';
 import type { NcContext } from '~/interface/config';
+import { NcError } from '~/helpers/ncError';
+import { getReplay, isReplay } from '~/helpers/replayScope';
+import {
+  notDeletedKnexCondition,
+  notDeletedXcCondition,
+} from '~/utils/trashUtils';
 import { RowColorViewHelpers } from '~/helpers/rowColorViewHelpers';
 import Model from '~/models/Model';
 import FormView from '~/models/FormView';
@@ -25,9 +43,16 @@ import GridView from '~/models/GridView';
 import KanbanView from '~/models/KanbanView';
 import GalleryView from '~/models/GalleryView';
 import CalendarView from '~/models/CalendarView';
+import TimelineView from '~/models/TimelineView';
+import GanttView from '~/models/GanttView';
 import GridViewColumn from '~/models/GridViewColumn';
 import CalendarViewColumn from '~/models/CalendarViewColumn';
+import TimelineViewColumn from '~/models/TimelineViewColumn';
+import GanttViewColumn from '~/models/GanttViewColumn';
+import DateDependency from '~/models/DateDependency';
+import DependencyTracker from '~/models/DependencyTracker';
 import CalendarRange from '~/models/CalendarRange';
+import TimelineRange from '~/models/TimelineRange';
 import Sort from '~/models/Sort';
 import Filter from '~/models/Filter';
 import GalleryViewColumn from '~/models/GalleryViewColumn';
@@ -36,13 +61,22 @@ import KanbanViewColumn from '~/models/KanbanViewColumn';
 import Column from '~/models/Column';
 import MapView from '~/models/MapView';
 import MapViewColumn from '~/models/MapViewColumn';
+import ListView from '~/models/ListView';
+import ListViewColumn from '~/models/ListViewColumn';
+import ListViewLevel from '~/models/ListViewLevel';
 import { extractProps } from '~/helpers/extractProps';
+import {
+  captureViewColumnIds,
+  recordViewColumnId,
+  replayedViewColumnId,
+} from '~/helpers/viewColumnReplay';
 import NocoCache from '~/cache/NocoCache';
 import {
   CacheDelDirection,
   CacheGetType,
   CacheScope,
   MetaTable,
+  RootScopes,
 } from '~/utils/globals';
 import Noco from '~/Noco';
 import {
@@ -55,10 +89,33 @@ import { CustomUrl, LinkToAnotherRecordColumn } from '~/models';
 import { cleanCommandPaletteCache } from '~/helpers/commandPaletteHelpers';
 import { isEE } from '~/utils';
 import { cleanBaseSchemaCacheForBase } from '~/helpers/scriptHelper';
+import {
+  getModelContext,
+  setModelContext,
+  throwMissingContext,
+} from '~/helpers/modelContext';
+import NocoSocket from '~/socket/NocoSocket';
+import { tableForBroadcast } from '~/helpers/publicViewSecrets';
+import {
+  SINGLE_QUERY_DEFAULT_VIEW,
+  singleQueryCacheKey,
+} from '~/dbQueryClient/cross-db-utils/single-query-cache';
 
 const { v4: uuidv4 } = require('uuid');
 
 const logger = new Logger('View');
+
+const VIEW_COLUMN_META_TABLE: Partial<Record<ViewTypes, string>> = {
+  [ViewTypes.GRID]: MetaTable.GRID_VIEW_COLUMNS,
+  [ViewTypes.GALLERY]: MetaTable.GALLERY_VIEW_COLUMNS,
+  [ViewTypes.FORM]: MetaTable.FORM_VIEW_COLUMNS,
+  [ViewTypes.KANBAN]: MetaTable.KANBAN_VIEW_COLUMNS,
+  [ViewTypes.MAP]: MetaTable.MAP_VIEW_COLUMNS,
+  [ViewTypes.CALENDAR]: MetaTable.CALENDAR_VIEW_COLUMNS,
+  [ViewTypes.TIMELINE]: MetaTable.TIMELINE_VIEW_COLUMNS,
+  [ViewTypes.GANTT]: MetaTable.GANTT_VIEW_COLUMNS,
+  [ViewTypes.LIST]: MetaTable.LIST_VIEW_COLUMNS,
+};
 
 /*
 type ViewColumn =
@@ -83,13 +140,15 @@ export default class View implements ViewType {
   uuid?: string;
   password?: string;
   show: boolean;
-  is_default: boolean;
   order: number;
   type: ViewTypes;
   lock_type?: ViewType['lock_type'];
   row_coloring_mode?: ROW_COLORING_MODE;
+  attachment_mode_column_id?: string;
+  allow_sync?: boolean;
   created_by?: string;
   owned_by?: string;
+  deleted?: BoolType;
 
   fk_model_id: string;
   model?: Model;
@@ -99,7 +158,9 @@ export default class View implements ViewType {
     | KanbanView
     | GalleryView
     | MapView
-    | CalendarView;
+    | CalendarView
+    | TimelineView
+    | GanttView;
   columns?: Array<
     | FormViewColumn
     | GridViewColumn
@@ -107,6 +168,8 @@ export default class View implements ViewType {
     | KanbanViewColumn
     | MapViewColumn
     | CalendarViewColumn
+    | TimelineViewColumn
+    | GanttViewColumn
   >;
 
   sorts: Sort[];
@@ -117,6 +180,19 @@ export default class View implements ViewType {
   show_system_fields?: boolean;
   meta?: any;
   fk_custom_url_id?: string;
+  fk_view_section_id?: string;
+
+  get context(): NcContext {
+    const ctx = getModelContext(this);
+    if (ctx) return ctx;
+    if (this.fk_workspace_id && this.base_id) {
+      return {
+        workspace_id: this.fk_workspace_id,
+        base_id: this.base_id,
+      } as NcContext;
+    }
+    throwMissingContext('View');
+  }
 
   constructor(data: View) {
     Object.assign(this, data);
@@ -125,11 +201,13 @@ export default class View implements ViewType {
   public static async get(
     context: NcContext,
     viewId: string,
+    includeDeleted = false,
     ncMeta = Noco.ncMeta,
   ) {
     let view =
       viewId &&
       (await NocoCache.get(
+        context,
         `${CacheScope.VIEW}:${viewId}`,
         CacheGetType.TYPE_OBJECT,
       ));
@@ -142,12 +220,17 @@ export default class View implements ViewType {
       );
       if (view) {
         view.meta = parseMetaProp(view);
-
-        await NocoCache.set(`${CacheScope.VIEW}:${view.id}`, view);
+        await NocoCache.set(context, `${CacheScope.VIEW}:${view.id}`, view);
       }
     }
 
-    return view && new View(view);
+    if (view?.deleted && !includeDeleted) {
+      return null;
+    }
+
+    const instance = view && new View(view);
+    if (instance) setModelContext(instance, context);
+    return instance;
   }
 
   public static async getByTitleOrId(
@@ -158,6 +241,7 @@ export default class View implements ViewType {
     const viewId =
       titleOrId &&
       (await NocoCache.get(
+        context,
         `${CacheScope.VIEW_ALIAS}:${fk_model_id}:${titleOrId}`,
         CacheGetType.TYPE_STRING,
       ));
@@ -169,39 +253,37 @@ export default class View implements ViewType {
         { fk_model_id },
         null,
         {
-          _or: [
+          _and: [
             {
-              id: {
-                eq: titleOrId,
-              },
+              _or: [{ id: { eq: titleOrId } }, { title: { eq: titleOrId } }],
             },
-            {
-              title: {
-                eq: titleOrId,
-              },
-            },
+            notDeletedXcCondition,
           ],
         },
       );
 
       if (view) {
         await NocoCache.set(
+          context,
           `${CacheScope.VIEW}:${fk_model_id}:${view.id}`,
           view,
         );
         view.meta = parseMetaProp(view);
         // todo: cache - titleOrId can be viewId so we need a different scope here
         await NocoCache.set(
+          context,
           `${CacheScope.VIEW_ALIAS}:${fk_model_id}:${titleOrId}`,
           view.id,
         );
       }
-      return view && new View(view);
+      const instance = view && new View(view);
+      if (instance) setModelContext(instance, context);
+      return instance;
     }
     return viewId && this.get(context, viewId?.id || viewId);
   }
 
-  public static async getDefaultView(
+  public static async getFirstCollaborativeView(
     context: NcContext,
     fk_model_id: string,
     ncMeta = Noco.ncMeta,
@@ -209,35 +291,42 @@ export default class View implements ViewType {
     let view =
       fk_model_id &&
       (await NocoCache.get(
+        context,
         `${CacheScope.VIEW}:${fk_model_id}:default`,
         CacheGetType.TYPE_OBJECT,
       ));
     if (!view) {
-      view = await ncMeta.metaGet2(
-        context.workspace_id,
-        context.base_id,
-        MetaTable.VIEWS,
+      view = getFirstNonPersonalView(
+        await this.list(context, fk_model_id, false, ncMeta),
         {
-          fk_model_id,
-          is_default: 1,
+          includeViewType: ViewTypes.GRID,
         },
-        null,
       );
+
       if (view) {
         view.meta = parseMetaProp(view);
 
-        await NocoCache.set(`${CacheScope.VIEW}:${fk_model_id}:default`, view);
+        await NocoCache.set(
+          context,
+          `${CacheScope.VIEW}:${fk_model_id}:default`,
+          view,
+        );
       }
     }
-    return view && new View(view);
+    const instance = view && new View(view);
+    if (instance) setModelContext(instance, context);
+    return instance;
   }
 
   public static async list(
     context: NcContext,
     modelId: string,
+    includeDeleted = false,
     ncMeta = Noco.ncMeta,
   ) {
-    const cachedList = await NocoCache.getList(CacheScope.VIEW, [modelId]);
+    const cachedList = await NocoCache.getList(context, CacheScope.VIEW, [
+      modelId,
+    ]);
     let { list: viewsList } = cachedList;
     const { isNoneList } = cachedList;
     if (!isNoneList && !viewsList.length) {
@@ -257,14 +346,19 @@ export default class View implements ViewType {
       for (const view of viewsList) {
         view.meta = parseMetaProp(view);
       }
-      await NocoCache.setList(CacheScope.VIEW, [modelId], viewsList);
+      await NocoCache.setList(context, CacheScope.VIEW, [modelId], viewsList);
     }
+
+    if (!includeDeleted) {
+      viewsList = viewsList.filter((v) => !v.deleted);
+    }
+
     viewsList.sort(
       (a, b) =>
         (a.order != null ? a.order : Infinity) -
         (b.order != null ? b.order : Infinity),
     );
-    return viewsList?.map((v) => new View(v));
+    return viewsList?.map((v) => setModelContext(new View(v), context));
   }
 
   // todo: refactor and move duplicate logic to service
@@ -282,10 +376,13 @@ export default class View implements ViewType {
           | KanbanView
           | MapView
           | CalendarView
+          | TimelineView
+          | GanttView
         > & {
           copy_from_id?: string;
           fk_grp_col_id?: string;
           calendar_range?: Partial<CalendarRange>[];
+          timeline_range?: Partial<TimelineRange>[];
         };
       req: NcRequest;
     },
@@ -296,7 +393,6 @@ export default class View implements ViewType {
       const insertObj = extractProps(view, [
         'id',
         'title',
-        'is_default',
         'description',
         'type',
         'fk_model_id',
@@ -331,8 +427,8 @@ export default class View implements ViewType {
 
       copyFromView =
         view.copy_from_id &&
-        (await View.get(context, view.copy_from_id, ncMeta));
-      await copyFromView?.getView(context);
+        (await View.get(context, view.copy_from_id, false, ncMeta));
+      await copyFromView?.getView();
 
       const { id: view_id } = await ncMeta.metaInsert2(
         context.workspace_id,
@@ -341,9 +437,26 @@ export default class View implements ViewType {
         insertObj,
       );
 
-      let columns: any[] = await (
-        await Model.getByIdOrName(context, { id: view.fk_model_id }, ncMeta)
-      ).getColumns(context, ncMeta);
+      // Include trashed columns so brand-new views still get a view-column
+      // row for them (with show: false). Without this, restoring a trashed
+      // column wouldn't surface it in views created during the trash window.
+      const parentModel = await Model.getByIdOrName(
+        context,
+        { id: view.fk_model_id },
+        ncMeta,
+      );
+      if (!parentModel) {
+        NcError.get(context).tableNotFound(view.fk_model_id);
+      }
+      let columns: any[] = await parentModel.getColumns(
+        ncMeta,
+        undefined,
+        true,
+        true,
+      );
+
+      const levelIdMap = new Map<string, string>();
+      let defaultLevelId: string | undefined;
 
       // insert view metadata based on view type
       switch (view.type) {
@@ -368,6 +481,63 @@ export default class View implements ViewType {
             ncMeta,
           );
           break;
+        case ViewTypes.LIST: {
+          await ListView.insert(
+            context,
+            {
+              ...(copyFromView?.view || {}),
+              ...view,
+              fk_view_id: view_id,
+            },
+            ncMeta,
+          );
+
+          if (copyFromView?.view) {
+            const sourceLevels = await ListViewLevel.list(
+              context,
+              copyFromView.id,
+              ncMeta,
+            );
+
+            for (const level of sourceLevels) {
+              const newLevel = await ListViewLevel.insert(
+                context,
+                {
+                  ...extractProps(level, [
+                    'level',
+                    'fk_model_id',
+                    'fk_link_column_id',
+                    'enable_nested_records',
+                    'fk_self_link_column_id',
+                    'wrap_headers',
+                    'meta',
+                  ]),
+                  fk_view_id: view_id,
+                },
+                ncMeta,
+              );
+
+              if (level.id && newLevel?.id) {
+                levelIdMap.set(level.id, newLevel.id);
+              }
+              if (level.fk_model_id === view.fk_model_id && newLevel?.id) {
+                defaultLevelId = newLevel.id;
+              }
+            }
+          } else {
+            const defaultLevel = await ListViewLevel.insert(
+              context,
+              {
+                fk_view_id: view_id,
+                level: 0,
+                fk_model_id: view.fk_model_id,
+              },
+              ncMeta,
+            );
+            defaultLevelId = defaultLevel?.id;
+          }
+          break;
+        }
         case ViewTypes.GALLERY:
           await GalleryView.insert(
             context,
@@ -406,9 +576,13 @@ export default class View implements ViewType {
           );
           break;
         case ViewTypes.CALENDAR: {
+          // The CALENDAR_VIEW row must be written even with no range
+          // configured. Skipping it leaves the view orphaned, and
+          // CalendarView.get then resolves to undefined for a view that
+          // still exists in nc_views_v2 — which export/import dereferences.
           const obj = extractProps(view, ['calendar_range']);
-          if (!obj.calendar_range) break;
-          const calendarRange = obj.calendar_range as Partial<CalendarRange>[];
+          const calendarRange = (obj.calendar_range ??
+            []) as Partial<CalendarRange>[];
           calendarRange.forEach((range) => {
             range.fk_view_id = view_id;
           });
@@ -423,7 +597,84 @@ export default class View implements ViewType {
             ncMeta,
           );
 
-          await CalendarRange.bulkInsert(context, calendarRange, ncMeta);
+          if (calendarRange.length) {
+            await CalendarRange.bulkInsert(context, calendarRange, ncMeta);
+          }
+          break;
+        }
+        case ViewTypes.TIMELINE: {
+          // Same orphan hazard as CALENDAR above — always write the
+          // TIMELINE_VIEW row, the range is the optional part.
+          const obj = extractProps(view, ['timeline_range']);
+          const timelineRange = (obj.timeline_range ??
+            []) as Partial<TimelineRange>[];
+          timelineRange.forEach((range) => {
+            range.fk_view_id = view_id;
+          });
+
+          await TimelineView.insert(
+            context,
+            {
+              ...(copyFromView?.view || {}),
+              ...view,
+              fk_view_id: view_id,
+            },
+            ncMeta,
+          );
+
+          if (timelineRange.length) {
+            await TimelineRange.bulkInsert(context, timelineRange, ncMeta);
+          }
+          break;
+        }
+        case ViewTypes.GANTT: {
+          // Gantt resolves start/end/predecessor from a DateDependency
+          // rule — either view-owned (fk_gantt_view_id = view.id) or the
+          // table-level default (fk_gantt_view_id IS NULL). The per-view
+          // rule is the editor's primary surface, so a duplicate should
+          // re-create the rule pointing at the new view id — otherwise
+          // the user is forced to reconfigure the schedule from scratch
+          // on every duplicate.
+          await GanttView.insert(
+            context,
+            {
+              ...(copyFromView?.view || {}),
+              ...view,
+              fk_view_id: view_id,
+            },
+            ncMeta,
+          );
+
+          if (copyFromView?.id && copyFromView.type === ViewTypes.GANTT) {
+            const sourceRule = await DateDependency.getByGanttViewId(
+              context,
+              copyFromView.id,
+              ncMeta,
+            );
+            if (sourceRule) {
+              await DateDependency.insert(
+                context,
+                {
+                  fk_model_id: sourceRule.fk_model_id,
+                  fk_gantt_view_id: view_id,
+                  fk_start_date_field_id: sourceRule.fk_start_date_field_id,
+                  fk_end_date_field_id: sourceRule.fk_end_date_field_id,
+                  fk_duration_field_id: sourceRule.fk_duration_field_id,
+                  fk_dependency_linkrow_field_id:
+                    sourceRule.fk_dependency_linkrow_field_id,
+                  dependency_linkrow_role: sourceRule.dependency_linkrow_role,
+                  dependency_connection_type:
+                    sourceRule.dependency_connection_type,
+                  dependency_buffer_type: sourceRule.dependency_buffer_type,
+                  dependency_buffer_days: sourceRule.dependency_buffer_days,
+                  include_weekends: sourceRule.include_weekends,
+                  is_active: sourceRule.is_active,
+                },
+                ncMeta,
+              );
+            }
+          }
+          break;
         }
       }
 
@@ -439,21 +690,29 @@ export default class View implements ViewType {
           id: eventId,
         });
 
-        const sorts = await copyFromView.getSorts(context, ncMeta);
-        const filters = await copyFromView.getFilters(context, ncMeta);
-        columns = await copyFromView.getColumns(context, ncMeta);
+        const sorts = await copyFromView.getSorts(ncMeta);
+        const filters = await copyFromView.getFilters(ncMeta);
+        columns = await copyFromView.getColumns(ncMeta);
 
         for (const sort of sorts) {
+          const sortProps = extractProps(sort, [
+            'fk_column_id',
+            'fk_level_id',
+            'direction',
+            'order_by',
+            'base_id',
+            'source_id',
+            'order',
+            'enabled',
+          ]);
+          if (sortProps.fk_level_id) {
+            sortProps.fk_level_id =
+              levelIdMap.get(sortProps.fk_level_id) || sortProps.fk_level_id;
+          }
           await Sort.insert(
             context,
             {
-              ...extractProps(sort, [
-                'fk_column_id',
-                'direction',
-                'base_id',
-                'source_id',
-                'order',
-              ]),
+              ...sortProps,
               fk_view_id: view_id,
               id: null,
             },
@@ -471,23 +730,30 @@ export default class View implements ViewType {
         }
 
         for (const filter of filters.children) {
+          const filterProps = extractProps(filter, [
+            'id',
+            'fk_level_id',
+            'fk_parent_column_id',
+            'fk_column_id',
+            'comparison_op',
+            'comparison_sub_op',
+            'value',
+            'fk_parent_id',
+            'is_group',
+            'logical_op',
+            'base_id',
+            'source_id',
+            'order',
+          ]);
+          if (filterProps.fk_level_id) {
+            filterProps.fk_level_id =
+              levelIdMap.get(filterProps.fk_level_id) ||
+              filterProps.fk_level_id;
+          }
           const createdFilter = await Filter.insert(
             context,
             {
-              ...extractProps(filter, [
-                'id',
-                'fk_parent_column_id',
-                'fk_column_id',
-                'comparison_op',
-                'comparison_sub_op',
-                'value',
-                'fk_parent_id',
-                'is_group',
-                'logical_op',
-                'base_id',
-                'source_id',
-                'order',
-              ]),
+              ...filterProps,
               fk_view_id: view_id,
               id: null,
             },
@@ -510,10 +776,15 @@ export default class View implements ViewType {
         let order = 1;
         let galleryShowLimit = 0;
         let kanbanShowLimit = 0;
-        let calendarRanges: Array<string> | null = null;
+        let rangeColumns: Array<string> | null = null;
+        const viewColumnIds: Record<string, string> = {};
 
-        if (view.type === ViewTypes.CALENDAR) {
-          calendarRanges = await View.getRangeColumnsAsArray(
+        if (
+          view.type === ViewTypes.CALENDAR ||
+          view.type === ViewTypes.TIMELINE ||
+          view.type === ViewTypes.GANTT
+        ) {
+          rangeColumns = await View.getRangeColumnsAsArray(
             context,
             view_id,
             ncMeta,
@@ -588,11 +859,29 @@ export default class View implements ViewType {
               view_id,
               ncMeta,
             );
-            if (calendarRanges && calendarRanges.includes(vCol.id)) {
+            if (rangeColumns && rangeColumns.includes(vCol.id)) {
               show = true;
             } else
               show = vCol.id === calendarView?.fk_cover_image_col_id || vCol.pv;
             // Show all Fields in Ranges
+          } else if (view.type === ViewTypes.TIMELINE && !copyFromView) {
+            // Timeline has no cover image, just show range columns and primary value
+            if (rangeColumns && rangeColumns.includes(vCol.id)) {
+              show = true;
+            } else {
+              show = vCol.pv;
+            }
+            // Show all Fields in Ranges
+          } else if (view.type === ViewTypes.GANTT && !copyFromView) {
+            // Gantt: default to only the display value (matches Timeline
+            // and Gantt's own bulkInsertFromMeta path). The bar gets its
+            // label from pv and the sidebar shows row identity; other
+            // fields are opt-in via the Fields panel. The per-view
+            // DateDependency rule is created AFTER this code runs, so
+            // rangeColumns is always empty here — range fields stay
+            // hidden until the user configures the dependency, then
+            // opts them in.
+            show = vCol.pv;
           } else if (view.type === ViewTypes.MAP && !copyFromView) {
             const mapView = await MapView.get(context, view_id, ncMeta);
             if (vCol.id === mapView?.fk_geo_data_col_id) {
@@ -602,11 +891,25 @@ export default class View implements ViewType {
 
           // if columns is list of virtual columns then get the parent column
           const col = vCol.fk_column_id
-            ? await Column.get(context, { colId: vCol.fk_column_id }, ncMeta)
+            ? await Column.get(
+                context,
+                { colId: vCol.fk_column_id, includeDeleted: true },
+                ncMeta,
+              )
             : vCol;
 
           if (isSystemColumn(col)) show = false;
-          await View.insertColumn(
+
+          // Trashed columns get a row but stay hidden — they only become
+          // visible if/when the field is restored.
+          if (col?.deleted) show = false;
+
+          const resolvedLevelId =
+            vCol.fk_level_id && levelIdMap.has(vCol.fk_level_id)
+              ? levelIdMap.get(vCol.fk_level_id)
+              : defaultLevelId || undefined;
+
+          const insertedViewColumn = await View.insertColumn(
             context,
             {
               order: order++,
@@ -619,10 +922,20 @@ export default class View implements ViewType {
               bold,
               italic,
               id: null,
+              ...(resolvedLevelId ? { fk_level_id: resolvedLevelId } : {}),
             },
             ncMeta,
           );
+
+          recordViewColumnId(
+            view_id,
+            vCol.fk_column_id || vCol.id,
+            (insertedViewColumn as { id?: string })?.id,
+            viewColumnIds,
+          );
         }
+
+        captureViewColumnIds(viewColumnIds);
       }
 
       cleanCommandPaletteCache(context.workspace_id).catch(() => {
@@ -641,8 +954,9 @@ export default class View implements ViewType {
           context,
         });
       }
-      return View.get(context, view_id, ncMeta).then(async (v) => {
+      return View.get(context, view_id, false, ncMeta).then(async (v) => {
         await NocoCache.appendToList(
+          context,
           CacheScope.VIEW,
           [view.fk_model_id],
           `${CacheScope.VIEW}:${view_id}`,
@@ -658,8 +972,13 @@ export default class View implements ViewType {
           req,
           context,
         });
+        if (e instanceof NcError || e instanceof NcBaseError) throw e;
+        logger.error('Failed to Duplicate View', e);
+        NcError.get(context).internalServerError('Failed to Duplicate View');
       }
-      throw e;
+      if (e instanceof NcError || e instanceof NcBaseError) throw e;
+      logger.error('Failed to Duplicate View', e);
+      NcError.get(context).internalServerError('Failed to Create View');
     }
   }
 
@@ -668,6 +987,7 @@ export default class View implements ViewType {
     viewId: string,
     ncMeta,
   ) {
+    // Try CalendarRange first
     const calRange = await CalendarRange.read(context, viewId, ncMeta);
     if (calRange) {
       const calIds: Set<string> = new Set();
@@ -676,6 +996,17 @@ export default class View implements ViewType {
       });
       return Array.from(calIds) as Array<string>;
     }
+    // Try TimelineRange
+    const tlRange = await TimelineRange.read(context, viewId, ncMeta);
+    if (tlRange) {
+      const tlIds: Set<string> = new Set();
+      tlRange.ranges.forEach((range) => {
+        if (range.fk_from_column_id) tlIds.add(range.fk_from_column_id);
+        if (range.fk_to_column_id) tlIds.add(range.fk_to_column_id);
+      });
+      return Array.from(tlIds) as Array<string>;
+    }
+    // Gantt has no per-view range — skip.
     return [];
   }
 
@@ -689,6 +1020,8 @@ export default class View implements ViewType {
         show: boolean;
         view_id?: any;
       };
+      // Set by callers that re-add an existing field, not a new one.
+      skip_hide_new_fields?: boolean;
     } & Pick<ColumnReqType, 'column_order'>,
     ncMeta = Noco.ncMeta,
   ) {
@@ -698,43 +1031,79 @@ export default class View implements ViewType {
       order: param.order,
       show: param.column_show.show,
     };
-    const views = await this.list(context, param.fk_model_id, ncMeta);
+    const views = await this.list(context, param.fk_model_id, false, ncMeta);
+    const tableHidesNewFields =
+      !param.skip_hide_new_fields &&
+      !!parseProp(
+        (await Model.get(context, param.fk_model_id, false, ncMeta))?.meta,
+      )?.[TABLE_META_HIDE_NEW_FIELDS];
 
-    const tableColumns = await Column.list(
+    const newColumn = await Column.get(
       context,
-      { fk_model_id: param.fk_model_id },
+      { colId: param.fk_column_id },
       ncMeta,
     );
-    // keep a map of column id to column object for easy access
-    const colIdMap = new Map(tableColumns.map((c) => [c.id, c]));
+    // The whole table is read only for a gallery or kanban view's visible count.
+    let colIdMap: Map<string, Column> | undefined;
+    const tableColumnsById = async () =>
+      (colIdMap ??= new Map(
+        (
+          await Column.list(context, { fk_model_id: param.fk_model_id }, ncMeta)
+        ).map((c) => [c.id, c]),
+      ));
+
+    const viewColumnIds: Record<string, string> = {};
 
     for (const view of views) {
+      let inserted: { id?: string } | undefined;
+
+      const hidesNewFields =
+        tableHidesNewFields && param.column_show?.view_id !== view.id;
+      // Map, list, calendar, timeline and gantt insert from this, not modifiedInsertObj.
+      const viewInsertObj =
+        param.column_show?.view_id === view.id
+          ? { ...insertObj, show: true }
+          : hidesNewFields
+          ? { ...insertObj, show: false }
+          : insertObj;
+
       const modifiedInsertObj = {
         ...insertObj,
         fk_view_id: view.id,
         source_id: view.source_id,
       };
 
-      if (colIdMap.get(param.fk_column_id)?.uidt === UITypes.Order) {
+      if (newColumn?.uidt === UITypes.Order) {
         modifiedInsertObj.show = false;
       } else if (param.column_show?.view_id === view.id) {
         modifiedInsertObj.show = true;
+      } else if (hidesNewFields) {
+        modifiedInsertObj.show = false;
+      } else if (
+        view.lock_type === ViewLockType.Personal ||
+        view.lock_type === ViewLockType.Locked
+      ) {
+        // New fields should not auto-appear in personal/locked views;
+        // their owners must add them explicitly.
+        modifiedInsertObj.show = false;
       } else if (view.uuid) {
         // if view is shared, then keep the show state as it is
       }
       // if gallery/kanban view, show only 3 columns(excluding system columns)
       else if (view.type === ViewTypes.GALLERY) {
+        const columnsById = await tableColumnsById();
         const visibleColumnsCount = (
           await GalleryViewColumn.list(context, view.id, ncMeta)
         )?.filter(
-          (c) => c.show && !isSystemColumn(colIdMap.get(c.fk_column_id)),
+          (c) => c.show && !isSystemColumn(columnsById.get(c.fk_column_id)),
         ).length;
         modifiedInsertObj.show = visibleColumnsCount < 3;
       } else if (view.type === ViewTypes.KANBAN) {
+        const columnsById = await tableColumnsById();
         const visibleColumnsCount = (
           await KanbanViewColumn.list(context, view.id, ncMeta)
         )?.filter(
-          (c) => c.show && !isSystemColumn(colIdMap.get(c.fk_column_id)),
+          (c) => c.show && !isSystemColumn(columnsById.get(c.fk_column_id)),
         ).length;
         modifiedInsertObj.show = visibleColumnsCount < 3;
       } else if (view.type !== ViewTypes.FORM) {
@@ -747,40 +1116,110 @@ export default class View implements ViewType {
 
       switch (view.type) {
         case ViewTypes.GRID:
-          await GridViewColumn.insert(context, modifiedInsertObj, ncMeta);
+          inserted = await GridViewColumn.insert(
+            context,
+            modifiedInsertObj,
+            ncMeta,
+          );
           break;
         case ViewTypes.GALLERY:
-          await GalleryViewColumn.insert(context, modifiedInsertObj, ncMeta);
+          inserted = await GalleryViewColumn.insert(
+            context,
+            modifiedInsertObj,
+            ncMeta,
+          );
           break;
 
         case ViewTypes.MAP:
-          await MapViewColumn.insert(
+          inserted = await MapViewColumn.insert(
             context,
             {
-              ...insertObj,
+              ...viewInsertObj,
               fk_view_id: view.id,
             },
             ncMeta,
           );
           break;
-        case ViewTypes.KANBAN:
-          await KanbanViewColumn.insert(context, modifiedInsertObj, ncMeta);
-          break;
-        case ViewTypes.CALENDAR:
-          await CalendarViewColumn.insert(
+        case ViewTypes.LIST: {
+          // Insert the column to the list view level matching the model id
+          const level = (
+            (await ListViewLevel.list(context, view.id, ncMeta)) || []
+          ).find((l) => l.fk_model_id === param.fk_model_id);
+          const listOrder = level?.id
+            ? await ListViewColumn.getNextOrderForLevel(
+                context,
+                view.id,
+                level.id,
+                ncMeta,
+              )
+            : undefined;
+          inserted = await ListViewColumn.insert(
             context,
             {
-              ...insertObj,
+              ...viewInsertObj,
+              fk_level_id: level?.id,
+              fk_view_id: view.id,
+              order: listOrder,
+            },
+            ncMeta,
+          );
+          break;
+        }
+        case ViewTypes.KANBAN:
+          inserted = await KanbanViewColumn.insert(
+            context,
+            modifiedInsertObj,
+            ncMeta,
+          );
+          break;
+        case ViewTypes.CALENDAR:
+          inserted = await CalendarViewColumn.insert(
+            context,
+            {
+              ...viewInsertObj,
+              fk_view_id: view.id,
+            },
+            ncMeta,
+          );
+          break;
+        case ViewTypes.TIMELINE:
+          inserted = await TimelineViewColumn.insert(
+            context,
+            {
+              ...viewInsertObj,
+              fk_view_id: view.id,
+            },
+            ncMeta,
+          );
+          break;
+        case ViewTypes.GANTT:
+          inserted = await GanttViewColumn.insert(
+            context,
+            {
+              ...viewInsertObj,
               fk_view_id: view.id,
             },
             ncMeta,
           );
           break;
         case ViewTypes.FORM:
-          await FormViewColumn.insert(context, modifiedInsertObj, ncMeta);
+          inserted = await FormViewColumn.insert(
+            context,
+            modifiedInsertObj,
+            ncMeta,
+          );
           break;
       }
+
+      recordViewColumnId(
+        view.id,
+        param.fk_column_id,
+        inserted?.id,
+        viewColumnIds,
+      );
     }
+
+    captureViewColumnIds(viewColumnIds);
   }
 
   static async insertColumn(
@@ -798,7 +1237,7 @@ export default class View implements ViewType {
       Partial<CalendarViewColumn>,
     ncMeta = Noco.ncMeta,
   ) {
-    const view = await this.get(context, param.view_id, ncMeta);
+    const view = await this.get(context, param.view_id, false, ncMeta);
 
     let col;
     switch (view.type) {
@@ -829,6 +1268,18 @@ export default class View implements ViewType {
       case ViewTypes.MAP:
         {
           col = await MapViewColumn.insert(
+            context,
+            {
+              ...param,
+              fk_view_id: view.id,
+            },
+            ncMeta,
+          );
+        }
+        break;
+      case ViewTypes.LIST:
+        {
+          col = await ListViewColumn.insert(
             context,
             {
               ...param,
@@ -874,6 +1325,30 @@ export default class View implements ViewType {
           );
         }
         break;
+      case ViewTypes.TIMELINE:
+        {
+          col = await TimelineViewColumn.insert(
+            context,
+            {
+              ...param,
+              fk_view_id: view.id,
+            },
+            ncMeta,
+          );
+        }
+        break;
+      case ViewTypes.GANTT:
+        {
+          col = await GanttViewColumn.insert(
+            context,
+            {
+              ...param,
+              fk_view_id: view.id,
+            },
+            ncMeta,
+          );
+        }
+        break;
     }
 
     return col;
@@ -884,9 +1359,9 @@ export default class View implements ViewType {
     id: string,
     ncMeta = Noco.ncMeta,
   ) {
-    const list = await this.list(context, id, ncMeta);
+    const list = await this.list(context, id, false, ncMeta);
     for (const item of list) {
-      await item.getViewWithInfo(context, ncMeta);
+      await item.getViewWithInfo(ncMeta);
     }
     return list;
   }
@@ -903,10 +1378,20 @@ export default class View implements ViewType {
       | KanbanViewColumn
       | MapViewColumn
       | CalendarViewColumn
+      | TimelineViewColumn
+      | GanttViewColumn
     >
   > {
     let columns: Array<GridViewColumn | any> = [];
-    const view = await this.get(context, viewId, ncMeta);
+    const view = await this.get(context, viewId, false, ncMeta);
+
+    // Guard: a stale fk_view_id reference (e.g. a column's column_order.view_id
+    // pointing at a deleted view, or a list-view-level referencing a deleted
+    // view) returns null here. Without this guard, `view.type` blows up with
+    // "Cannot read properties of null (reading 'type')" and the whole caller
+    // chain (Column.list → Model.getColumns → ColumnsService.columnAdd/Update)
+    // dies. Treat the view as having no columns and let the caller proceed.
+    if (!view) return columns;
 
     // todo:  just get - order & show props
     switch (view.type) {
@@ -919,6 +1404,9 @@ export default class View implements ViewType {
       case ViewTypes.MAP:
         columns = await MapViewColumn.list(context, viewId, ncMeta);
         break;
+      case ViewTypes.LIST:
+        columns = await ListViewColumn.list(context, viewId, ncMeta);
+        break;
       case ViewTypes.FORM:
         columns = await FormViewColumn.list(context, viewId, ncMeta);
         break;
@@ -927,6 +1415,12 @@ export default class View implements ViewType {
         break;
       case ViewTypes.CALENDAR:
         columns = await CalendarViewColumn.list(context, viewId, ncMeta);
+        break;
+      case ViewTypes.TIMELINE:
+        columns = await TimelineViewColumn.list(context, viewId, ncMeta);
+        break;
+      case ViewTypes.GANTT:
+        columns = await GanttViewColumn.list(context, viewId, ncMeta);
         break;
     }
 
@@ -965,6 +1459,11 @@ export default class View implements ViewType {
         cacheScope = CacheScope.MAP_VIEW_COLUMN;
 
         break;
+      case ViewTypes.LIST:
+        tableName = MetaTable.LIST_VIEW_COLUMNS;
+        cacheScope = CacheScope.LIST_VIEW_COLUMN;
+
+        break;
       case ViewTypes.FORM:
         tableName = MetaTable.FORM_VIEW_COLUMNS;
         cacheScope = CacheScope.FORM_VIEW_COLUMN;
@@ -980,10 +1479,20 @@ export default class View implements ViewType {
         cacheScope = CacheScope.CALENDAR_VIEW_COLUMN;
 
         break;
+      case ViewTypes.TIMELINE:
+        tableName = MetaTable.TIMELINE_VIEW_COLUMNS;
+        cacheScope = CacheScope.TIMELINE_VIEW_COLUMN;
+
+        break;
+      case ViewTypes.GANTT:
+        tableName = MetaTable.GANTT_VIEW_COLUMNS;
+        cacheScope = CacheScope.GANTT_VIEW_COLUMN;
+
+        break;
     }
 
-    const key = `${cacheScope}:viewColumnId:${colId}`;
-    const o = await NocoCache.get(key, CacheGetType.TYPE_STRING);
+    const key = `${cacheScope}:viewColumnId:${viewId}:${colId}`;
+    const o = await NocoCache.get(context, key, CacheGetType.TYPE_STRING);
     if (o) return o;
 
     const viewColumn = await ncMeta.metaGet2(
@@ -997,7 +1506,7 @@ export default class View implements ViewType {
     );
     if (!viewColumn) return undefined;
 
-    await NocoCache.set(key, viewColumn.id);
+    await NocoCache.set(context, key, viewColumn.id);
 
     return viewColumn.id;
   }
@@ -1012,10 +1521,17 @@ export default class View implements ViewType {
       underline?: BoolType;
       bold?: BoolType;
       italic?: BoolType;
+      group_by?: BoolType;
+      group_by_order?: number;
+      group_by_sort?: string;
+      group_by_enabled?: BoolType;
     },
     ncMeta = Noco.ncMeta,
+    // Set when colId was read from this view's own columns.
+    { skipViewCheck = false }: { skipViewCheck?: boolean } = {},
   ) {
-    const view = await this.get(context, viewId, ncMeta);
+    const view = await this.get(context, viewId, false, ncMeta);
+    if (!view) NcError.viewNotFound(viewId);
     let table;
     let cacheScope;
     switch (view.type) {
@@ -1026,6 +1542,10 @@ export default class View implements ViewType {
       case ViewTypes.MAP:
         table = MetaTable.MAP_VIEW_COLUMNS;
         cacheScope = CacheScope.MAP_VIEW_COLUMN;
+        break;
+      case ViewTypes.LIST:
+        table = MetaTable.LIST_VIEW_COLUMNS;
+        cacheScope = CacheScope.LIST_VIEW_COLUMN;
         break;
       case ViewTypes.GALLERY:
         table = MetaTable.GALLERY_VIEW_COLUMNS;
@@ -1042,40 +1562,113 @@ export default class View implements ViewType {
       case ViewTypes.CALENDAR:
         table = MetaTable.CALENDAR_VIEW_COLUMNS;
         cacheScope = CacheScope.CALENDAR_VIEW_COLUMN;
+        break;
+      case ViewTypes.TIMELINE:
+        table = MetaTable.TIMELINE_VIEW_COLUMNS;
+        cacheScope = CacheScope.TIMELINE_VIEW_COLUMN;
+        break;
+      case ViewTypes.GANTT:
+        table = MetaTable.GANTT_VIEW_COLUMNS;
+        cacheScope = CacheScope.GANTT_VIEW_COLUMN;
     }
+    // Only touch a column row that belongs to this view.
+    if (
+      !skipViewCheck &&
+      !(await this.getColumnOfView(context, view, colId, ncMeta))
+    ) {
+      return;
+    }
+
+    // Grid width/group_by* go through GridViewColumn.update
     let updateObj = extractProps(colData, ['order', 'show']);
 
     // keep primary_value_column always visible and first in grid view
     if (view.type === ViewTypes.GRID) {
-      const primary_value_column_meta = await ncMeta.metaGet2(
-        context.workspace_id,
-        context.base_id,
-        MetaTable.COLUMNS,
-        {
-          fk_model_id: view.fk_model_id,
-          pv: true,
-        },
+      // Junction (m2m) tables don't have a display value column — skip pv logic
+      const model = await Model.getByIdOrName(
+        context,
+        { id: view.fk_model_id },
+        ncMeta,
       );
 
-      const primary_value_column = await ncMeta.metaGet2(
-        context.workspace_id,
-        context.base_id,
-        MetaTable.GRID_VIEW_COLUMNS,
-        {
-          fk_view_id: view.id,
-          fk_column_id: primary_value_column_meta.id,
-        },
-      );
+      if (!model?.mm) {
+        let primary_value_column_meta = await ncMeta.metaGet2(
+          context.workspace_id,
+          context.base_id,
+          MetaTable.COLUMNS,
+          {
+            fk_model_id: view.fk_model_id,
+            pv: true,
+          },
+          undefined,
+          notDeletedXcCondition,
+        );
+        if (!primary_value_column_meta) {
+          const metaColumns = await ncMeta.metaList2(
+            context.workspace_id,
+            context.base_id,
+            MetaTable.COLUMNS,
+            {
+              xcCondition: (qb) => {
+                qb.where('fk_model_id', view.fk_model_id);
+                qb.andWhere((subQb) => {
+                  subQb.where('system', false).orWhereNull('system');
+                });
+                // Column.get rejects deleted rows, so never pick one here.
+                qb.andWhere(notDeletedKnexCondition);
+              },
+              orderBy: { order: 'asc' },
+            },
+          );
+          primary_value_column_meta = metaColumns.find((col) =>
+            isSupportedDisplayValueColumn(col),
+          );
+          if (!primary_value_column_meta) {
+            NcError.get(context).internalServerError(
+              `No display field setup for table`,
+            );
+          }
+          await Column.update(context, primary_value_column_meta.id, {
+            pv: true,
+          });
+        }
 
-      if (primary_value_column && primary_value_column.id === colId) {
-        updateObj.order = 1;
-        updateObj.show = true;
+        const primary_value_column = await ncMeta.metaGet2(
+          context.workspace_id,
+          context.base_id,
+          MetaTable.GRID_VIEW_COLUMNS,
+          {
+            fk_view_id: view.id,
+            fk_column_id: primary_value_column_meta.id,
+          },
+        );
+
+        if (primary_value_column && primary_value_column.id === colId) {
+          updateObj.order = 1;
+          updateObj.show = true;
+        }
       }
     }
-    if (view.type === ViewTypes.CALENDAR) {
+    if (
+      view.type === ViewTypes.CALENDAR ||
+      view.type === ViewTypes.TIMELINE ||
+      view.type === ViewTypes.GANTT
+    ) {
       updateObj = {
         ...updateObj,
         ...extractProps(colData, ['underline', 'bold', 'italic']),
+      };
+    }
+
+    if (view.type === ViewTypes.GALLERY) {
+      updateObj = {
+        ...updateObj,
+        ...extractProps(colData, [
+          'group_by',
+          'group_by_order',
+          'group_by_sort',
+          'group_by_enabled',
+        ]),
       };
     }
 
@@ -1088,7 +1681,7 @@ export default class View implements ViewType {
       colId,
     );
 
-    await NocoCache.update(`${cacheScope}:${colId}`, updateObj);
+    await NocoCache.update(context, `${cacheScope}:${colId}`, updateObj);
 
     // on view column update, delete corresponding single query cache
     await View.clearSingleQueryCache(context, view.fk_model_id, [view], ncMeta);
@@ -1102,22 +1695,48 @@ export default class View implements ViewType {
     colId: string,
     ncMeta = Noco.ncMeta,
   ) {
-    const view = await this.get(context, viewId, ncMeta);
-    switch (view.type) {
+    const view = await this.get(context, viewId, false, ncMeta);
+    return this.getColumnOfView(context, view, colId, ncMeta);
+  }
+
+  private static async getColumnOfView(
+    context: NcContext,
+    view: View,
+    colId: string,
+    ncMeta = Noco.ncMeta,
+  ) {
+    let viewColumn;
+    switch (view?.type) {
       case ViewTypes.GRID:
-        return GridViewColumn.get(context, colId, ncMeta);
+        viewColumn = await GridViewColumn.get(context, colId, ncMeta);
+        break;
       case ViewTypes.MAP:
-        return MapViewColumn.get(context, colId, ncMeta);
+        viewColumn = await MapViewColumn.get(context, colId, ncMeta);
+        break;
+      case ViewTypes.LIST:
+        viewColumn = await ListViewColumn.get(context, colId, ncMeta);
+        break;
       case ViewTypes.GALLERY:
-        return GalleryViewColumn.get(context, colId, ncMeta);
+        viewColumn = await GalleryViewColumn.get(context, colId, ncMeta);
+        break;
       case ViewTypes.KANBAN:
-        return KanbanViewColumn.get(context, colId, ncMeta);
+        viewColumn = await KanbanViewColumn.get(context, colId, ncMeta);
+        break;
       case ViewTypes.FORM:
-        return FormViewColumn.get(context, colId, ncMeta);
+        viewColumn = await FormViewColumn.get(context, colId, ncMeta);
+        break;
       case ViewTypes.CALENDAR:
-        return CalendarViewColumn.get(context, colId, ncMeta);
+        viewColumn = await CalendarViewColumn.get(context, colId, ncMeta);
+        break;
+      case ViewTypes.TIMELINE:
+        viewColumn = await TimelineViewColumn.get(context, colId, ncMeta);
+        break;
+      case ViewTypes.GANTT:
+        viewColumn = await GanttViewColumn.get(context, colId, ncMeta);
+        break;
     }
-    return null;
+    // Ids are table-wide; a column row of another view is not this view's.
+    return viewColumn && viewColumn.fk_view_id === view.id ? viewColumn : null;
   }
 
   static async insertOrUpdateColumn(
@@ -1137,7 +1756,8 @@ export default class View implements ViewType {
     | MapViewColumn
     | any
   > {
-    const view = await this.get(context, viewId, ncMeta);
+    const view = await this.get(context, viewId, false, ncMeta);
+    if (!view) NcError.viewNotFound(viewId);
     const table = this.extractViewColumnsTableName(view);
 
     const existingCol = await ncMeta.metaGet2(
@@ -1217,6 +1837,17 @@ export default class View implements ViewType {
             },
             ncMeta,
           );
+        case ViewTypes.LIST:
+          return await ListViewColumn.insert(
+            context,
+            {
+              fk_view_id: viewId,
+              fk_column_id: fkColId,
+              order: colData.order,
+              show: colData.show,
+            },
+            ncMeta,
+          );
         case ViewTypes.FORM:
           return await FormViewColumn.insert(
             context,
@@ -1230,6 +1861,28 @@ export default class View implements ViewType {
           );
         case ViewTypes.CALENDAR:
           return await CalendarViewColumn.insert(
+            context,
+            {
+              fk_view_id: viewId,
+              fk_column_id: fkColId,
+              order: colData.order,
+              show: colData.show,
+            },
+            ncMeta,
+          );
+        case ViewTypes.TIMELINE:
+          return await TimelineViewColumn.insert(
+            context,
+            {
+              fk_view_id: viewId,
+              fk_column_id: fkColId,
+              order: colData.order,
+              show: colData.show,
+            },
+            ncMeta,
+          );
+        case ViewTypes.GANTT:
+          return await GanttViewColumn.insert(
             context,
             {
               fk_view_id: viewId,
@@ -1262,23 +1915,28 @@ export default class View implements ViewType {
     ncMeta = Noco.ncMeta,
   ) {
     const view = await ncMeta.metaGet2(
-      context.workspace_id,
-      context.base_id,
+      RootScopes.FULL_BYPASS,
+      RootScopes.FULL_BYPASS,
       MetaTable.VIEWS,
       {
         uuid,
       },
+      undefined,
+      notDeletedXcCondition,
     );
 
     if (view) {
       view.meta = parseMetaProp(view);
     }
 
-    return view && new View(view);
+    const instance = view && new View(view);
+    if (instance) setModelContext(instance, context);
+    return instance;
   }
 
   static async share(context: NcContext, viewId, ncMeta = Noco.ncMeta) {
     const view = await this.get(context, viewId);
+    if (!view) NcError.get(context).viewNotFound(viewId);
     if (!view.uuid) {
       const uuid = uuidv4();
       view.uuid = uuid;
@@ -1294,14 +1952,15 @@ export default class View implements ViewType {
         viewId,
       );
 
-      await NocoCache.update(`${CacheScope.VIEW}:${view.id}`, {
+      await NocoCache.update(context, `${CacheScope.VIEW}:${view.id}`, {
         uuid: view.uuid,
       });
     }
+    // Download stays off until the owner turns it on.
     if (!view.meta || !('allowCSVDownload' in view.meta)) {
       const defaultMeta = {
         ...(view.meta ?? {}),
-        allowCSVDownload: true,
+        allowCSVDownload: false,
       };
       view.meta = defaultMeta;
 
@@ -1317,6 +1976,7 @@ export default class View implements ViewType {
       );
 
       await NocoCache.update(
+        context,
         `${CacheScope.VIEW}:${view.id}`,
         prepareForResponse({
           meta: defaultMeta,
@@ -1332,20 +1992,77 @@ export default class View implements ViewType {
     { password }: { password: string },
     ncMeta = Noco.ncMeta,
   ) {
+    // Sentinel: client signals "password unchanged" — skip update entirely.
+    // Pre-hashed input: refuse to re-hash (defends against stale clients that
+    // echo the stored hash back to us).
+    if (
+      password === NC_VIEW_PASSWORD_PROTECTED_SENTINEL ||
+      isBcryptHash(password)
+    ) {
+      return;
+    }
+
+    const hashedPassword = password
+      ? await bcrypt.hash(password, 10)
+      : password;
+
     // set meta
     await ncMeta.metaUpdate(
       context.workspace_id,
       context.base_id,
       MetaTable.VIEWS,
       {
-        password,
+        password: hashedPassword,
       },
       viewId,
     );
 
-    await NocoCache.update(`${CacheScope.VIEW}:${viewId}`, {
-      password,
+    await NocoCache.update(context, `${CacheScope.VIEW}:${viewId}`, {
+      password: hashedPassword,
     });
+  }
+
+  /**
+   * Mask the stored password value before returning a view to an
+   * owner-facing API consumer.
+   *
+   * - Any stored value, bcrypt hash or legacy plaintext → replaced with the
+   *   sentinel; the frontend renders a masked locked state.
+   * - Empty/null → unchanged.
+   *
+   * Returns a copy when masking is needed so we don't mutate cached View
+   * instances. Preserves the prototype so the returned value is still a
+   * `View` (methods stay callable on it).
+   */
+  static maskPasswordForResponse<T extends { password?: string | null }>(
+    view: T,
+  ): T {
+    if (!view || !view.password) return view;
+    return Object.assign(Object.create(Object.getPrototypeOf(view)), view, {
+      password: NC_VIEW_PASSWORD_PROTECTED_SENTINEL,
+    });
+  }
+
+  static async verifyPassword(
+    view: { password?: string },
+    inputPassword: string,
+  ): Promise<boolean> {
+    if (!view.password) return true;
+    if (!inputPassword) return false;
+
+    // Support bcrypt hashed passwords (new) and plaintext (legacy)
+    if (isBcryptHash(view.password)) {
+      return bcrypt.compare(inputPassword, view.password);
+    }
+
+    // Timing-safe plaintext fallback for pre-migration view passwords.
+    const a = Buffer.from(inputPassword, 'utf-8');
+    const b = Buffer.from(view.password, 'utf-8');
+    if (a.length !== b.length) {
+      crypto.timingSafeEqual(a, Buffer.alloc(a.length));
+      return false;
+    }
+    return crypto.timingSafeEqual(a, b);
   }
 
   static async sharedViewDelete(
@@ -1367,7 +2084,7 @@ export default class View implements ViewType {
 
     await CustomUrl.delete({ view_id: viewId });
 
-    await NocoCache.update(`${CacheScope.VIEW}:${viewId}`, {
+    await NocoCache.update(context, `${CacheScope.VIEW}:${viewId}`, {
       uuid: null,
       ...(isEE ? { fk_custom_url_id: null } : {}),
     });
@@ -1389,7 +2106,9 @@ export default class View implements ViewType {
       expanded_record_mode?: ExpandedFormModeType;
       attachment_mode_column_id?: string;
       fk_custom_url_id?: string;
+      fk_view_section_id?: string | null;
       row_coloring_mode?: ROW_COLORING_MODE;
+      allow_sync?: BoolType;
     },
     includeCreatedByAndUpdateBy = false,
     ncMeta = Noco.ncMeta,
@@ -1404,10 +2123,33 @@ export default class View implements ViewType {
       'meta',
       'uuid',
       'row_coloring_mode',
+      'allow_sync',
       ...(isEE ? ['fk_custom_url_id'] : []),
+      ...(isEE ? ['fk_view_section_id'] : []),
       ...(includeCreatedByAndUpdateBy ? ['owned_by', 'created_by'] : []),
       ...(isEE ? ['expanded_record_mode', 'attachment_mode_column_id'] : []),
     ]);
+
+    // Password handling:
+    //  - Sentinel → "no change", strip from update so the stored hash is preserved.
+    //  - Already-hashed value (stale client echoing back the hash) → strip,
+    //    so we never re-hash an existing hash and invalidate the password.
+    //  - Plaintext → hash with bcrypt before storage.
+    //  - Environment promote carries the lane's hash, applied as is.
+    const isPromotedHash =
+      isReplay() &&
+      !!updateObj.password &&
+      updateObj.password === getReplay('promotedPasswordHash');
+    if (!isPromotedHash) {
+      if (
+        updateObj.password === NC_VIEW_PASSWORD_PROTECTED_SENTINEL ||
+        isBcryptHash(updateObj.password)
+      ) {
+        delete updateObj.password;
+      } else if (updateObj.password) {
+        updateObj.password = await bcrypt.hash(updateObj.password, 10);
+      }
+    }
 
     if (isEE) {
       if (!updateObj?.attachment_mode_column_id) {
@@ -1417,7 +2159,7 @@ export default class View implements ViewType {
       }
     }
 
-    const oldView = await this.get(context, viewId, ncMeta);
+    const oldView = await this.get(context, viewId, false, ncMeta);
 
     // set meta
     await ncMeta.metaUpdate(
@@ -1430,22 +2172,42 @@ export default class View implements ViewType {
 
     // reset alias cache
     await NocoCache.del(
+      context,
       `${CacheScope.VIEW}:${oldView.fk_model_id}:${oldView.title}`,
     );
 
     await NocoCache.update(
+      context,
       `${CacheScope.VIEW}:${viewId}`,
       prepareForResponse(updateObj),
     );
 
-    if (oldView.is_default) {
-      await NocoCache.update(
+    // Also invalidate bypass-context cache to prevent stale reads
+    // (e.g. internal API ACL checks that may use bypass context)
+    const bypassContext = {
+      workspace_id: RootScopes.BYPASS,
+      base_id: RootScopes.BYPASS,
+    };
+    await NocoCache.del(bypassContext, `${CacheScope.VIEW}:${viewId}`);
+
+    // Get the first collaborative grid view to update default view cache
+    const defaultView = getFirstNonPersonalView(
+      await this.list(context, oldView.fk_model_id, false, ncMeta),
+      {
+        includeViewType: ViewTypes.GRID,
+      },
+    );
+
+    // Update the default view cache if the first collaborative grid view has changed
+    if (defaultView) {
+      await NocoCache.set(
+        context,
         `${CacheScope.VIEW}:${oldView.fk_model_id}:default`,
-        prepareForResponse(updateObj),
+        defaultView,
       );
     }
 
-    const view = await this.get(context, viewId, ncMeta);
+    const view = await this.get(context, viewId, false, ncMeta);
 
     if (view.type === ViewTypes.GRID) {
       if ('show_system_fields' in updateObj) {
@@ -1467,11 +2229,32 @@ export default class View implements ViewType {
     return view;
   }
 
+  static async softDelete(
+    context: NcContext,
+    viewId: string,
+    deleted: boolean,
+    ncMeta = Noco.ncMeta,
+  ) {
+    await ncMeta.metaUpdate(
+      context.workspace_id,
+      context.base_id,
+      MetaTable.VIEWS,
+      { deleted },
+      viewId,
+    );
+    await NocoCache.update(context, `${CacheScope.VIEW}:${viewId}`, {
+      deleted,
+    });
+    cleanCommandPaletteCache(context.workspace_id).catch(() => {});
+  }
+
   // @ts-ignore
   static async delete(context: NcContext, viewId, ncMeta = Noco.ncMeta) {
-    const view = await this.get(context, viewId, ncMeta);
+    const view = await this.get(context, viewId, false, ncMeta);
     await Sort.deleteAll(context, viewId, ncMeta);
-    await Filter.deleteAll(context, viewId, ncMeta);
+    await Filter.deleteAll(context, viewId, ncMeta, {
+      includeFieldConditions: true,
+    });
     const table = this.extractViewTableName(view);
 
     const tableScope = this.extractViewTableNameScope(view);
@@ -1498,6 +2281,7 @@ export default class View implements ViewType {
       viewId,
     );
     await NocoCache.deepDel(
+      context,
       `${tableScope}:${viewId}`,
       CacheDelDirection.CHILD_TO_PARENT,
     );
@@ -1513,19 +2297,85 @@ export default class View implements ViewType {
         },
       );
       await NocoCache.deepDel(
+        context,
         `${CacheScope.CALENDAR_VIEW_RANGE}:${viewId}`,
         CacheDelDirection.CHILD_TO_PARENT,
       );
     }
+
+    // For List View, delete the levels associated with viewId
+    if (view.type === ViewTypes.LIST) {
+      await ncMeta.metaDelete(
+        context.workspace_id,
+        context.base_id,
+        MetaTable.LIST_VIEW_LEVELS,
+        {
+          fk_view_id: viewId,
+        },
+      );
+      await NocoCache.deepDel(
+        context,
+        `${CacheScope.LIST_VIEW_LEVEL}:${viewId}`,
+        CacheDelDirection.CHILD_TO_PARENT,
+      );
+    }
+
+    // For Timeline View, delete the range associated with viewId
+    if (view.type === ViewTypes.TIMELINE) {
+      await ncMeta.metaDelete(
+        context.workspace_id,
+        context.base_id,
+        MetaTable.TIMELINE_VIEW_RANGE,
+        {
+          fk_view_id: viewId,
+        },
+      );
+      await NocoCache.deepDel(
+        context,
+        `${CacheScope.TIMELINE_VIEW_RANGE}:${viewId}`,
+        CacheDelDirection.CHILD_TO_PARENT,
+      );
+    }
+
+    // For Gantt View, delete the per-view DateDependency rule (if any) — each
+    // Gantt view owns its own rule via nc_date_dependency.fk_gantt_view_id.
+    // The table-level default rule (fk_gantt_view_id IS NULL) is untouched.
+    //
+    // Route through the DateDependency model (instead of a raw metaDelete) so
+    // we also (a) clean up nc_dependency_tracker rows that reference this
+    // rule's id, and (b) invalidate the per-rule cache key
+    // `${CacheScope.DATE_DEPENDENCY}:${rule.id}` — CHILD_TO_PARENT from
+    // `:list` does NOT walk to child id-keys, so the previous flow left
+    // stale `DateDependency.get(ruleId)` cache entries after the row was
+    // gone.
+    if (view.type === ViewTypes.GANTT) {
+      const ganttRule = await DateDependency.getByGanttViewId(
+        context,
+        viewId,
+        ncMeta,
+      );
+      if (ganttRule?.id) {
+        await DependencyTracker.clearDependencies(
+          context,
+          DependencyTableType.DateDependency,
+          ganttRule.id,
+          ncMeta,
+        );
+        await DateDependency.deleteByGanttViewId(context, viewId, ncMeta);
+      }
+    }
+
     await NocoCache.deepDel(
+      context,
       `${columnTableScope}:${viewId}`,
       CacheDelDirection.CHILD_TO_PARENT,
     );
     await NocoCache.deepDel(
+      context,
       `${CacheScope.VIEW}:${viewId}`,
       CacheDelDirection.CHILD_TO_PARENT,
     );
-    await NocoCache.del([
+    await NocoCache.del(context, [
       `${CacheScope.VIEW_ALIAS}:${view.fk_model_id}:${view.title}`,
       `${CacheScope.VIEW_ALIAS}:${view.fk_model_id}:${view.id}`,
     ]);
@@ -1543,9 +2393,44 @@ export default class View implements ViewType {
         },
       );
 
+      const contextRef = { ...context };
       for (const link of links) {
-        await LinkToAnotherRecordColumn.update(context, link.fk_column_id, {
-          fk_target_view_id: null,
+        await LinkToAnotherRecordColumn.update(
+          context,
+          link.fk_column_id,
+          {
+            fk_target_view_id: null,
+          },
+          ncMeta,
+        );
+
+        // notify all sockets of the change in the related column
+        (async (l) => {
+          NocoSocket.broadcastEvent(contextRef, {
+            event: EventType.META_EVENT,
+            payload: {
+              action: 'column_update',
+              payload: await Column.get(
+                context,
+                {
+                  colId: l.fk_column_id,
+                },
+                ncMeta,
+              ).then(async (col) => ({
+                column: col,
+                table: tableForBroadcast(
+                  await Model.getWithInfo(
+                    context,
+                    { id: col.fk_model_id },
+                    ncMeta,
+                  ),
+                ),
+                skipDataReload: true,
+              })),
+            },
+          });
+        })(link).catch((err) => {
+          console.log(`Error in related column cache clear:`, err);
         });
       }
     }
@@ -1573,30 +2458,32 @@ export default class View implements ViewType {
     viewId,
     ignoreColdIds = [],
     ncMeta = Noco.ncMeta,
+    levelId?: string,
   ) {
     const view = await this.get(context, viewId);
     const table = this.extractViewColumnsTableName(view);
     const scope = this.extractViewColumnsTableNameScope(view);
 
     const columns = await view
-      .getModel(context, ncMeta)
-      .then((meta) => meta.getColumns(context, ncMeta));
+      .getModel(ncMeta)
+      .then((meta) => meta.getColumns(ncMeta));
     const viewColumns = await this.getColumns(context, viewId, ncMeta);
     const availableColumnsInView = viewColumns.map(
       (column) => column.fk_column_id,
     );
 
     // get existing cache
-    const cachedList = await NocoCache.getList(scope, [viewId]);
+    const cachedList = await NocoCache.getList(context, scope, [viewId]);
     const { list: dataList } = cachedList;
     const { isNoneList } = cachedList;
     if (!isNoneList && dataList?.length) {
       for (const o of dataList) {
+        if (levelId && o.fk_level_id !== levelId) continue;
         if (!ignoreColdIds?.length || !ignoreColdIds.includes(o.fk_column_id)) {
           // set data
           o.show = true;
           // set cache
-          await NocoCache.set(`${scope}:${o.id}`, o);
+          await NocoCache.set(context, `${scope}:${o.id}`, o);
         }
       }
     }
@@ -1607,14 +2494,20 @@ export default class View implements ViewType {
 
       const colIndex = availableColumnsInView.indexOf(col.id);
       if (colIndex > -1) {
+        // Skip columns not belonging to the specified level
+        if (levelId && (viewColumns[colIndex] as any).fk_level_id !== levelId)
+          continue;
+
         await this.updateColumn(
           context,
           viewId,
           viewColumns[colIndex].id,
           { show: true },
           ncMeta,
+          { skipViewCheck: true },
         );
-      } else {
+      } else if (!levelId) {
+        // Only insert new columns when not level-scoped
         await this.insertColumn(
           context,
           {
@@ -1655,12 +2548,13 @@ export default class View implements ViewType {
     viewId,
     ignoreColdIds = [],
     ncMeta = Noco.ncMeta,
+    levelId?: string,
   ) {
-    const view = await this.get(context, viewId, ncMeta);
+    const view = await this.get(context, viewId, false, ncMeta);
     const table = this.extractViewColumnsTableName(view);
     const scope = this.extractViewColumnsTableNameScope(view);
 
-    if (view.type === ViewTypes.GRID) {
+    if (view.type === ViewTypes.GRID || view.type === ViewTypes.LIST) {
       const primary_value_column = await ncMeta.metaGet2(
         context.workspace_id,
         context.base_id,
@@ -1669,6 +2563,8 @@ export default class View implements ViewType {
           fk_model_id: view.fk_model_id,
           pv: true,
         },
+        undefined,
+        notDeletedXcCondition,
       );
 
       // keep primary_value_column always visible
@@ -1678,7 +2574,7 @@ export default class View implements ViewType {
     }
 
     // get existing cache
-    const cachedList = await NocoCache.getList(scope, [viewId]);
+    const cachedList = await NocoCache.getList(context, scope, [viewId]);
     const { list: dataList } = cachedList;
     const { isNoneList } = cachedList;
 
@@ -1691,6 +2587,7 @@ export default class View implements ViewType {
 
     if (!isNoneList && dataList?.length) {
       for (const o of dataList) {
+        if (levelId && o.fk_level_id !== levelId) continue;
         if (
           !mergedIgnoreColdIds?.length ||
           !mergedIgnoreColdIds.includes(o.fk_column_id)
@@ -1698,19 +2595,25 @@ export default class View implements ViewType {
           // set data
           o.show = false;
           // set cache
-          await NocoCache.set(`${scope}:${o.id}`, o);
+          await NocoCache.set(context, `${scope}:${o.id}`, o);
         }
       }
     }
+
     // set meta
+    const condition: Record<string, any> = {
+      fk_view_id: viewId,
+    };
+    if (levelId) {
+      condition.fk_level_id = levelId;
+    }
+
     return await ncMeta.metaUpdate(
       context.workspace_id,
       context.base_id,
       table,
       { show: false },
-      {
-        fk_view_id: viewId,
-      },
+      condition,
       mergedIgnoreColdIds?.length
         ? {
             _not: {
@@ -1728,7 +2631,7 @@ export default class View implements ViewType {
     viewId,
     ncMeta = Noco.ncMeta,
   ) {
-    const view = await this.get(context, viewId, ncMeta);
+    const view = await this.get(context, viewId, false, ncMeta);
     if (!view.uuid) return null;
 
     let viewType;
@@ -1745,8 +2648,17 @@ export default class View implements ViewType {
       case ViewTypes.MAP:
         viewType = 'map';
         break;
+      case ViewTypes.LIST:
+        viewType = 'list';
+        break;
       case ViewTypes.CALENDAR:
         viewType = 'calendar';
+        break;
+      case ViewTypes.TIMELINE:
+        viewType = 'timeline';
+        break;
+      case ViewTypes.GANTT:
+        viewType = 'gantt';
         break;
       default:
         viewType = 'view';
@@ -1764,31 +2676,14 @@ export default class View implements ViewType {
     tableId,
     ncMeta = Noco.ncMeta,
   ) {
-    const cachedList = await NocoCache.getList(CacheScope.VIEW, [tableId]);
-    let { list: sharedViews } = cachedList;
-    const { isNoneList } = cachedList;
-    if (!isNoneList && !sharedViews.length) {
-      sharedViews = await ncMeta.metaList2(
-        context.workspace_id,
-        context.base_id,
-        MetaTable.VIEWS,
-        {
-          xcCondition: {
-            fk_model_id: {
-              eq: tableId,
-            },
-            _not: {
-              uuid: {
-                eq: null,
-              },
-            },
-          },
-        },
-      );
-      await NocoCache.setList(CacheScope.VIEW, [tableId], sharedViews);
-    }
-    sharedViews = sharedViews.filter((v) => v.uuid !== null);
-    return sharedViews?.map((v) => new View(v));
+    // Reuse the full view list and filter — must NOT write to
+    // `view:{tableId}:list` ourselves, since that's the same key
+    // `View.list` reads from. Caching a shared-only subset here
+    // poisons every subsequent View.list call for this table:
+    // tables with no shared views end up with a `NONE` list cache,
+    // which then drops them from `getAccessibleTables`.
+    const views = await this.list(context, tableId, false, ncMeta);
+    return views.filter((v) => v.uuid !== null);
   }
 
   static async fixPVColumnForView(
@@ -1810,18 +2705,34 @@ export default class View implements ViewType {
         },
       },
     );
-    const view_columns_meta = [];
-
-    // get column meta for each view column
-    for (const col of view_columns) {
-      const col_meta = await ncMeta.metaGet2(
+    // Batched, not one read per view column: a view keeps rows for trashed
+    // columns, so per-row reads grew with every column ever deleted.
+    const liveColumns = new Map<string, ColumnType>();
+    const columnIds = [
+      ...new Set(view_columns.map((col) => col.fk_column_id).filter(Boolean)),
+    ];
+    // Chunked to stay under SQLite's bound-parameter limit.
+    for (let i = 0; i < columnIds.length; i += 500) {
+      const chunk = await ncMeta.metaList2(
         context.workspace_id,
         context.base_id,
         MetaTable.COLUMNS,
-        col.fk_column_id,
+        {
+          xcCondition: {
+            _and: [
+              { id: { in: columnIds.slice(i, i + 500) } },
+              notDeletedXcCondition,
+            ],
+          },
+        },
       );
-      if (col_meta) view_columns_meta.push(col_meta);
+      for (const col of chunk) liveColumns.set(col.id, col);
     }
+
+    // Same order as the view, so the first display value column in view order wins.
+    const view_columns_meta = view_columns
+      .map((col) => liveColumns.get(col.fk_column_id))
+      .filter(Boolean);
 
     const primary_value_column_meta = view_columns_meta.find((col) => col.pv);
 
@@ -1845,6 +2756,7 @@ export default class View implements ViewType {
           primary_value_column.id,
         );
         await NocoCache.set(
+          context,
           `${CacheScope.GRID_VIEW_COLUMN}:${primary_value_column.id}`,
           primary_value_column,
         );
@@ -1873,6 +2785,7 @@ export default class View implements ViewType {
             view_columns[i].id,
           );
           await NocoCache.set(
+            context,
             `${CacheScope.GRID_VIEW_COLUMN}:${view_columns[i].id}`,
             view_columns[i],
           );
@@ -1893,7 +2806,12 @@ export default class View implements ViewType {
         },
       },
     );
-    await NocoCache.setList(CacheScope.GRID_VIEW_COLUMN, [viewId], views);
+    await NocoCache.setList(
+      context,
+      CacheScope.GRID_VIEW_COLUMN,
+      [viewId],
+      views,
+    );
   }
 
   public static async clearSingleQueryCache(
@@ -1906,7 +2824,8 @@ export default class View implements ViewType {
 
     // get all views of the model
     let viewsList =
-      views || (await NocoCache.getList(CacheScope.VIEW, [modelId])).list;
+      views ||
+      (await NocoCache.getList(context, CacheScope.VIEW, [modelId])).list;
 
     if (!views && !viewsList?.length) {
       viewsList = await ncMeta.metaList2(
@@ -1921,23 +2840,19 @@ export default class View implements ViewType {
       );
     }
 
-    const deleteKeys = [];
-
+    // Every singleQuery plan for a (model, view) is a FIELD of a single
+    // `singleQuery_v5:{modelId}:{viewIdOrDefault}` HASH, so one `del` wipes
+    // every variant for the view (`:queries`, `:count`, `:read:N`, `:ltar`,
+    // `:deleted`, `:primaries`, `:rls:*`, `:dvc:*`, and any combination)
+    // atomically. There is no separate index to expire or race against, so an
+    // entry can never be orphaned and replay stale SQL after a schema change.
     for (const view of viewsList) {
-      deleteKeys.push(
-        `${CacheScope.SINGLE_QUERY}:${modelId}:${view.id}:queries`,
-        `${CacheScope.SINGLE_QUERY}:${modelId}:${view.id}:count`,
-        `${CacheScope.SINGLE_QUERY}:${modelId}:${view.id}:read`,
-      );
+      await NocoCache.del(context, singleQueryCacheKey(modelId, view.id));
     }
-
-    deleteKeys.push(
-      `${CacheScope.SINGLE_QUERY}:${modelId}:default:queries`,
-      `${CacheScope.SINGLE_QUERY}:${modelId}:default:count`,
-      `${CacheScope.SINGLE_QUERY}:${modelId}:default:read`,
+    await NocoCache.del(
+      context,
+      singleQueryCacheKey(modelId, SINGLE_QUERY_DEFAULT_VIEW),
     );
-
-    await NocoCache.del(deleteKeys);
   }
 
   static async bulkColumnInsertToViews(
@@ -1959,6 +2874,8 @@ export default class View implements ViewType {
         | KanbanViewColumn
         | MapViewColumn
         | CalendarViewColumn
+        | TimelineViewColumn
+        | GanttViewColumn
       )[];
     },
     view: View,
@@ -1973,34 +2890,40 @@ export default class View implements ViewType {
             ? prepareForDb(viewColumns[i])
             : viewColumns[i];
 
+        const props = extractProps(column, [
+          'fk_view_id',
+          'fk_column_id',
+          'fk_level_id',
+          'show',
+          'base_id',
+          'source_id',
+          'order',
+          ...(view.type === ViewTypes.CALENDAR ||
+          view.type === ViewTypes.TIMELINE ||
+          view.type === ViewTypes.GANTT
+            ? ['bold', 'italic', 'underline']
+            : []),
+          ...(view.type === ViewTypes.FORM
+            ? [
+                'label',
+                'help',
+                'description',
+                'required',
+                'enable_scanner',
+                'meta',
+              ]
+            : [
+                'width',
+                'group_by',
+                'group_by_order',
+                'group_by_sort',
+                'group_by_enabled',
+                'aggregation',
+              ]),
+        ]);
+
         insertObjs.push({
-          ...extractProps(column, [
-            'fk_view_id',
-            'fk_column_id',
-            'show',
-            'base_id',
-            'source_id',
-            'order',
-            ...(view.type === ViewTypes.CALENDAR
-              ? ['bold', 'italic', 'underline']
-              : []),
-            ...(view.type === ViewTypes.FORM
-              ? [
-                  'label',
-                  'help',
-                  'description',
-                  'required',
-                  'enable_scanner',
-                  'meta',
-                ]
-              : [
-                  'width',
-                  'group_by',
-                  'group_by_order',
-                  'group_by_sort',
-                  'aggregation',
-                ]),
-          ]),
+          ...props,
           fk_view_id: view.id,
           base_id: view.base_id,
           source_id: view.source_id,
@@ -2039,7 +2962,22 @@ export default class View implements ViewType {
             ])
             .flat();
         }
+      } else if (view.type == ViewTypes.TIMELINE) {
+        const timelineRange = await TimelineRange.read(
+          context,
+          view.id,
+          ncMeta,
+        );
+        if (timelineRange) {
+          calendarRangeColumns = timelineRange.ranges
+            .map((range) => [
+              range.fk_from_column_id,
+              (range as any).fk_to_column_id,
+            ])
+            .flat();
+        }
       }
+      // Gantt: no per-view range — start/end come from table-level DateDependency.
 
       for (let i = 0; i < columns.length; i++) {
         const column = columns[i];
@@ -2104,6 +3042,29 @@ export default class View implements ViewType {
           if (calendarRangeColumns.includes(column.id)) {
             show = true;
           }
+        } else if (view.type === ViewTypes.TIMELINE) {
+          if (!calendarRangeColumns) break;
+          if (calendarRangeColumns.includes(column.id)) {
+            show = true;
+          } else if (!copyFromView && !column.pv) {
+            // Fresh timeline views default to a minimal visible set:
+            // display value (pv) + the configured range columns. Other
+            // fields stay hidden so the windowed-fetch payload is a few
+            // fields × N records, not the entire row. Users can opt
+            // additional fields into the bar via the Fields menu —
+            // visibility is per-view-column, fully reversible. Skipped
+            // when duplicating a view so the source's column choices
+            // carry over.
+            show = false;
+          }
+        } else if (view.type === ViewTypes.GANTT) {
+          // Gantt: default-show only the display value (pv) so the bar
+          // gets a label and the sidebar shows row identity. Other fields
+          // stay hidden — users opt them in via the Fields panel. The
+          // date range columns don't need to be `show=true` here since
+          // bars read dates straight from row data via ganttRange, not
+          // via per-view-column visibility.
+          show = !!column.pv;
         }
 
         insertObjs.push({
@@ -2120,6 +3081,31 @@ export default class View implements ViewType {
             : {}),
         });
       }
+    }
+
+    // Safe to pre-assign here (unlike the per-model inserts): `insertObjs` is
+    // built internally, so no caller-supplied `id` can reach it.
+    const target = VIEW_COLUMN_META_TABLE[view.type];
+    const viewColumnIds: Record<string, string> = {};
+    if (target) {
+      const replayed = insertObjs.map((o) =>
+        replayedViewColumnId(view.id, o.fk_column_id),
+      );
+      const newIds = await ncMeta.genNanoids(
+        target,
+        replayed.filter((id) => id == null).length,
+      );
+      let nextId = 0;
+      for (const [i, insertObj] of insertObjs.entries()) {
+        insertObj.id = replayed[i] ?? newIds[nextId++];
+        recordViewColumnId(
+          view.id,
+          insertObj.fk_column_id,
+          insertObj.id,
+          viewColumnIds,
+        );
+      }
+      captureViewColumnIds(viewColumnIds);
     }
 
     switch (view.type) {
@@ -2147,6 +3133,14 @@ export default class View implements ViewType {
           insertObjs,
         );
         break;
+      case ViewTypes.LIST:
+        await ncMeta.bulkMetaInsert(
+          context.workspace_id,
+          context.base_id,
+          MetaTable.LIST_VIEW_COLUMNS,
+          insertObjs,
+        );
+        break;
       case ViewTypes.KANBAN:
         await ncMeta.bulkMetaInsert(
           context.workspace_id,
@@ -2170,6 +3164,22 @@ export default class View implements ViewType {
           MetaTable.CALENDAR_VIEW_COLUMNS,
           insertObjs,
         );
+        break;
+      case ViewTypes.TIMELINE:
+        await ncMeta.bulkMetaInsert(
+          context.workspace_id,
+          context.base_id,
+          MetaTable.TIMELINE_VIEW_COLUMNS,
+          insertObjs,
+        );
+        break;
+      case ViewTypes.GANTT:
+        await ncMeta.bulkMetaInsert(
+          context.workspace_id,
+          context.base_id,
+          MetaTable.GANTT_VIEW_COLUMNS,
+          insertObjs,
+        );
     }
   }
 
@@ -2188,17 +3198,21 @@ export default class View implements ViewType {
           | KanbanView
           | MapView
           | CalendarView
+          | TimelineView
+          | GanttView
         > & {
           copy_from_id?: string;
           fk_grp_col_id?: string;
           calendar_range?: Partial<CalendarRange>[];
+          timeline_range?: Partial<TimelineRange>[];
+          dependency?: Partial<DateDependency>;
           created_by: string;
           owned_by: string;
           expanded_record_mode?: ExpandedFormModeType;
           attachment_mode_column_id?: string;
         };
       model: {
-        getColumns: (context: NcContext, ncMeta?) => Promise<Column[]>;
+        getColumns: (ncMeta?) => Promise<Column[]>;
       };
       req: NcRequest;
     },
@@ -2207,7 +3221,6 @@ export default class View implements ViewType {
     const insertObj = extractProps(view, [
       'id',
       'title',
-      'is_default',
       'description',
       'type',
       'fk_model_id',
@@ -2222,9 +3235,43 @@ export default class View implements ViewType {
             'expanded_record_mode',
             'attachment_mode_column_id',
             'row_coloring_mode',
+            'fk_view_section_id',
           ]
         : []),
     ]);
+
+    const copyFromView =
+      view.copy_from_id &&
+      (await View.get(context, view.copy_from_id, false, ncMeta));
+    await copyFromView?.getView();
+
+    // A duplicate inherits the source's meta and attachment mode unless the
+    // body sets them. Only within the same table: both reference its columns.
+    const inheritFromSource =
+      copyFromView && copyFromView.fk_model_id === view.fk_model_id;
+
+    if (inheritFromSource && !insertObj.meta && copyFromView.meta) {
+      insertObj.meta = copyFromView.meta;
+    }
+
+    if (
+      isEE &&
+      inheritFromSource &&
+      insertObj.attachment_mode_column_id === undefined &&
+      copyFromView.attachment_mode_column_id
+    ) {
+      insertObj.attachment_mode_column_id =
+        copyFromView.attachment_mode_column_id;
+    }
+
+    if (
+      isEE &&
+      inheritFromSource &&
+      insertObj.row_coloring_mode == null &&
+      copyFromView.row_coloring_mode
+    ) {
+      insertObj.row_coloring_mode = copyFromView.row_coloring_mode;
+    }
 
     if (isEE) {
       if (!insertObj?.attachment_mode_column_id) {
@@ -2249,9 +3296,12 @@ export default class View implements ViewType {
 
     insertObj.meta = stringifyMetaProp(insertObj);
 
-    const copyFromView =
-      view.copy_from_id && (await View.get(context, view.copy_from_id, ncMeta));
-    await copyFromView?.getView(context);
+    // When duplicating a view, keep the copy inside the same section as the
+    // source view. A caller-supplied value always wins — including `null`,
+    // which means "create at top level, not in the source's section".
+    if (isEE && copyFromView && insertObj.fk_view_section_id === undefined) {
+      insertObj.fk_view_section_id = copyFromView.fk_view_section_id;
+    }
 
     const table = await Model.getByIdOrName(
       context,
@@ -2272,6 +3322,10 @@ export default class View implements ViewType {
     );
 
     const { id: view_id } = insertedView;
+
+    // Map old level IDs to new level IDs for sort/filter duplication (list view)
+    const levelIdMap = new Map<string, string>();
+    let defaultLevelId: string | undefined;
 
     // insert view metadata based on view type
     switch (view.type) {
@@ -2296,6 +3350,61 @@ export default class View implements ViewType {
           ncMeta,
         );
         break;
+      case ViewTypes.LIST: {
+        await ListView.insert(
+          context,
+          {
+            ...(copyFromView?.view || {}),
+            ...view,
+            fk_view_id: view_id,
+          },
+          ncMeta,
+        );
+
+        if (copyFromView?.view) {
+          const sourceLevels = await ListViewLevel.list(
+            context,
+            copyFromView.id,
+            ncMeta,
+          );
+          for (const level of sourceLevels) {
+            const newLevel = await ListViewLevel.insert(
+              context,
+              {
+                ...extractProps(level, [
+                  'level',
+                  'fk_model_id',
+                  'fk_link_column_id',
+                  'enable_nested_records',
+                  'fk_self_link_column_id',
+                  'meta',
+                ]),
+                fk_view_id: view_id,
+              },
+              ncMeta,
+            );
+            if (level.id && newLevel?.id) {
+              levelIdMap.set(level.id, newLevel.id);
+            }
+            if (level.fk_model_id === view.fk_model_id && newLevel?.id) {
+              defaultLevelId = newLevel.id;
+            }
+          }
+        } else {
+          // Auto-create level 0 with the view's table
+          const defaultLevel = await ListViewLevel.insert(
+            context,
+            {
+              fk_view_id: view_id,
+              level: 0,
+              fk_model_id: view.fk_model_id,
+            },
+            ncMeta,
+          );
+          defaultLevelId = defaultLevel?.id;
+        }
+        break;
+      }
       case ViewTypes.GALLERY:
         await GalleryView.insert(
           context,
@@ -2334,14 +3443,20 @@ export default class View implements ViewType {
         );
         break;
       case ViewTypes.CALENDAR: {
+        // The CALENDAR_VIEW row must be written even with no range
+        // configured. Skipping it leaves the view orphaned, and
+        // CalendarView.get then resolves to undefined for a view that
+        // still exists in nc_views_v2 — which export/import dereferences.
         const obj = extractProps(view, ['calendar_range']);
-        if (!obj.calendar_range) break;
-        const calendarRange = obj.calendar_range as Partial<CalendarRange>[];
+        const calendarRange = (obj.calendar_range ??
+          []) as Partial<CalendarRange>[];
         calendarRange.forEach((range) => {
           range.fk_view_id = view_id;
         });
 
-        await CalendarRange.bulkInsert(context, calendarRange, ncMeta);
+        if (calendarRange.length) {
+          await CalendarRange.bulkInsert(context, calendarRange, ncMeta);
+        }
         await CalendarView.insert(
           context,
           {
@@ -2351,6 +3466,96 @@ export default class View implements ViewType {
           },
           ncMeta,
         );
+
+        break;
+      }
+      case ViewTypes.TIMELINE: {
+        // Same orphan hazard as CALENDAR above — always write the
+        // TIMELINE_VIEW row, the range is the optional part.
+        const obj = extractProps(view, ['timeline_range']);
+        const timelineRange = (obj.timeline_range ??
+          []) as Partial<TimelineRange>[];
+        timelineRange.forEach((range) => {
+          range.fk_view_id = view_id;
+        });
+
+        if (timelineRange.length) {
+          await TimelineRange.bulkInsert(context, timelineRange, ncMeta);
+        }
+        await TimelineView.insert(
+          context,
+          {
+            ...(copyFromView?.view || {}),
+            ...view,
+            fk_view_id: view_id,
+          },
+          ncMeta,
+        );
+
+        break;
+      }
+      case ViewTypes.GANTT: {
+        // Gantt resolves start/end/predecessor from a DateDependency rule
+        // — either view-owned (fk_gantt_view_id = view.id) or the
+        // table-level default (fk_gantt_view_id IS NULL). Three create
+        // paths land here, only one of which lands a rule:
+        //  - duplicate of an existing Gantt → clone the source's rule
+        //  - fresh create with `dependency` payload → insert that rule
+        //  - either with no rule data → view falls back to the table-level
+        //    default until the user configures one via the dialog
+        // Sitting next to the GanttView.insert call (same ncMeta, same
+        // switch arm) mirrors how Calendar/Timeline insert their
+        // CalendarRange / TimelineRange — keeping the view + its config
+        // row in one place so the failure mode is symmetric.
+        await GanttView.insert(
+          context,
+          {
+            ...(copyFromView?.view || {}),
+            ...view,
+            fk_view_id: view_id,
+          },
+          ncMeta,
+        );
+
+        if (copyFromView?.id && copyFromView.type === ViewTypes.GANTT) {
+          const sourceRule = await DateDependency.getByGanttViewId(
+            context,
+            copyFromView.id,
+            ncMeta,
+          );
+          if (sourceRule) {
+            await DateDependency.insert(
+              context,
+              {
+                fk_model_id: sourceRule.fk_model_id,
+                fk_gantt_view_id: view_id,
+                fk_start_date_field_id: sourceRule.fk_start_date_field_id,
+                fk_end_date_field_id: sourceRule.fk_end_date_field_id,
+                fk_duration_field_id: sourceRule.fk_duration_field_id,
+                fk_dependency_linkrow_field_id:
+                  sourceRule.fk_dependency_linkrow_field_id,
+                dependency_linkrow_role: sourceRule.dependency_linkrow_role,
+                dependency_connection_type:
+                  sourceRule.dependency_connection_type,
+                dependency_buffer_type: sourceRule.dependency_buffer_type,
+                dependency_buffer_days: sourceRule.dependency_buffer_days,
+                include_weekends: sourceRule.include_weekends,
+                is_active: sourceRule.is_active,
+              },
+              ncMeta,
+            );
+          }
+        } else if (view.dependency) {
+          await DateDependency.insert(
+            context,
+            {
+              ...view.dependency,
+              fk_model_id: view.fk_model_id,
+              fk_gantt_view_id: view_id,
+            },
+            ncMeta,
+          );
+        }
 
         break;
       }
@@ -2377,25 +3582,32 @@ export default class View implements ViewType {
             idMap: new Map<string, string>([[copyFromView.id, view_id]]),
           });
 
-        const sorts = await copyFromView.getSorts(context, ncMeta);
+        const sorts = await copyFromView.getSorts(ncMeta);
         const filters = await Filter.rootFilterList(
           context,
           { viewId: copyFromView.id },
           ncMeta,
         );
-        const viewColumns = await copyFromView.getColumns(context, ncMeta);
+        const viewColumns = await copyFromView.getColumns(ncMeta);
 
         const sortInsertObjs = [];
         const filterInsertObjs = [];
 
         for (const sort of sorts) {
+          const sortProps = extractProps(sort, [
+            'fk_column_id',
+            'fk_level_id',
+            'direction',
+            'base_id',
+            'source_id',
+            'enabled',
+          ]);
+          if (sortProps.fk_level_id) {
+            sortProps.fk_level_id =
+              levelIdMap.get(sortProps.fk_level_id) || sortProps.fk_level_id;
+          }
           sortInsertObjs.push({
-            ...extractProps(sort, [
-              'fk_column_id',
-              'direction',
-              'base_id',
-              'source_id',
-            ]),
+            ...sortProps,
             fk_view_id: view_id,
             id: undefined,
           });
@@ -2418,32 +3630,38 @@ export default class View implements ViewType {
           const fn = async (filter, parentId: string = null) => {
             const generatedId = await ncMeta.genNanoid(MetaTable.FILTER_EXP);
 
+            const filterProps = extractProps(filter, [
+              'fk_level_id',
+              'fk_parent_column_id',
+              'fk_row_color_condition_id',
+              'fk_column_id',
+              'comparison_op',
+              'comparison_sub_op',
+              'value',
+              'fk_parent_id',
+              'is_group',
+              'logical_op',
+              'base_id',
+              'source_id',
+              'order',
+              'meta',
+            ]);
+            if (filterProps.fk_level_id) {
+              filterProps.fk_level_id =
+                levelIdMap.get(filterProps.fk_level_id) ||
+                filterProps.fk_level_id;
+            }
             filterInsertObjs.push({
-              ...extractProps(filter, [
-                'fk_parent_column_id',
-                'fk_row_color_condition_id',
-                'fk_column_id',
-                'comparison_op',
-                'comparison_sub_op',
-                'value',
-                'fk_parent_id',
-                'is_group',
-                'logical_op',
-                'base_id',
-                'source_id',
-                'order',
-              ]),
+              ...filterProps,
               fk_view_id: view_id,
               id: generatedId,
               fk_parent_id: parentId,
             });
             if (filter.is_group)
               await Promise.all(
-                ((await filter.getChildren(context)) || []).map(
-                  async (child) => {
-                    await fn(child, generatedId);
-                  },
-                ),
+                ((await filter.getChildren()) || []).map(async (child) => {
+                  await fn(child, generatedId);
+                }),
               );
 
             Noco.appHooksService.emit(AppEvents.FILTER_CREATE, {
@@ -2493,9 +3711,44 @@ export default class View implements ViewType {
         // populate view columns
         await View.bulkColumnInsertToViews(
           context,
-          { columns: (await model.getColumns(context, ncMeta)) as any[] },
+          { columns: (await model.getColumns(ncMeta)) as any[] },
           insertedView,
         );
+      }
+
+      // Associate bulk-inserted list view columns with the correct level
+      if (view.type === ViewTypes.LIST) {
+        if (copyFromView && levelIdMap.size > 0) {
+          // Remap fk_level_id from source to new level IDs
+          for (const [oldLevelId, newLevelId] of levelIdMap) {
+            await ncMeta.metaUpdate(
+              context.workspace_id,
+              context.base_id,
+              MetaTable.LIST_VIEW_COLUMNS,
+              { fk_level_id: newLevelId },
+              { fk_view_id: view_id, fk_level_id: oldLevelId },
+            );
+          }
+          // Columns without fk_level_id (shouldn't happen, but safety net)
+          if (defaultLevelId) {
+            await ncMeta.metaUpdate(
+              context.workspace_id,
+              context.base_id,
+              MetaTable.LIST_VIEW_COLUMNS,
+              { fk_level_id: defaultLevelId },
+              { fk_view_id: view_id, fk_level_id: null },
+            );
+          }
+        } else if (defaultLevelId) {
+          // New view (not a copy): assign all columns to the default level
+          await ncMeta.metaUpdate(
+            context.workspace_id,
+            context.base_id,
+            MetaTable.LIST_VIEW_COLUMNS,
+            { fk_level_id: defaultLevelId },
+            { fk_view_id: view_id },
+          );
+        }
       }
 
       if (copyFromView) {
@@ -2516,9 +3769,13 @@ export default class View implements ViewType {
           req,
           context,
         });
+        if (e instanceof NcError || e instanceof NcBaseError) throw e;
+        logger.error('Failed to Duplicate View', e);
+        NcError.get(context).internalServerError('Failed to Duplicate View');
       }
-
-      throw e;
+      if (e instanceof NcError || e instanceof NcBaseError) throw e;
+      logger.error('Failed to create View', e);
+      NcError.get(context).internalServerError('Failed to create View');
     }
   }
 
@@ -2540,8 +3797,17 @@ export default class View implements ViewType {
       case ViewTypes.MAP:
         table = MetaTable.MAP_VIEW_COLUMNS;
         break;
+      case ViewTypes.LIST:
+        table = MetaTable.LIST_VIEW_COLUMNS;
+        break;
       case ViewTypes.CALENDAR:
         table = MetaTable.CALENDAR_VIEW_COLUMNS;
+        break;
+      case ViewTypes.TIMELINE:
+        table = MetaTable.TIMELINE_VIEW_COLUMNS;
+        break;
+      case ViewTypes.GANTT:
+        table = MetaTable.GANTT_VIEW_COLUMNS;
         break;
     }
     return table;
@@ -2565,8 +3831,17 @@ export default class View implements ViewType {
       case ViewTypes.MAP:
         table = MetaTable.MAP_VIEW;
         break;
+      case ViewTypes.LIST:
+        table = MetaTable.LIST_VIEW;
+        break;
       case ViewTypes.CALENDAR:
         table = MetaTable.CALENDAR_VIEW;
+        break;
+      case ViewTypes.TIMELINE:
+        table = MetaTable.TIMELINE_VIEW;
+        break;
+      case ViewTypes.GANTT:
+        table = MetaTable.GANTT_VIEW;
         break;
     }
     return table;
@@ -2584,6 +3859,9 @@ export default class View implements ViewType {
       case ViewTypes.MAP:
         scope = CacheScope.MAP_VIEW_COLUMN;
         break;
+      case ViewTypes.LIST:
+        scope = CacheScope.LIST_VIEW_COLUMN;
+        break;
       case ViewTypes.KANBAN:
         scope = CacheScope.KANBAN_VIEW_COLUMN;
         break;
@@ -2592,6 +3870,12 @@ export default class View implements ViewType {
         break;
       case ViewTypes.CALENDAR:
         scope = CacheScope.CALENDAR_VIEW_COLUMN;
+        break;
+      case ViewTypes.TIMELINE:
+        scope = CacheScope.TIMELINE_VIEW_COLUMN;
+        break;
+      case ViewTypes.GANTT:
+        scope = CacheScope.GANTT_VIEW_COLUMN;
         break;
     }
     return scope;
@@ -2609,6 +3893,9 @@ export default class View implements ViewType {
       case ViewTypes.MAP:
         scope = CacheScope.MAP_VIEW;
         break;
+      case ViewTypes.LIST:
+        scope = CacheScope.LIST_VIEW;
+        break;
       case ViewTypes.KANBAN:
         scope = CacheScope.KANBAN_VIEW;
         break;
@@ -2618,11 +3905,18 @@ export default class View implements ViewType {
       case ViewTypes.CALENDAR:
         scope = CacheScope.CALENDAR_VIEW;
         break;
+      case ViewTypes.TIMELINE:
+        scope = CacheScope.TIMELINE_VIEW;
+        break;
+      case ViewTypes.GANTT:
+        scope = CacheScope.GANTT_VIEW;
+        break;
     }
     return scope;
   }
 
-  async getModel(context: NcContext, ncMeta = Noco.ncMeta): Promise<Model> {
+  async getModel(ncMeta = Noco.ncMeta): Promise<Model> {
+    const context = this.context;
     return (this.model = await Model.getByIdOrName(
       context,
       { id: this.fk_model_id },
@@ -2630,10 +3924,8 @@ export default class View implements ViewType {
     ));
   }
 
-  async getModelWithInfo(
-    context: NcContext,
-    ncMeta = Noco.ncMeta,
-  ): Promise<Model> {
+  async getModelWithInfo(ncMeta = Noco.ncMeta): Promise<Model> {
+    const context = this.context;
     return (this.model = await Model.getWithInfo(
       context,
       { id: this.fk_model_id },
@@ -2641,7 +3933,8 @@ export default class View implements ViewType {
     ));
   }
 
-  async getView<T>(context: NcContext, ncMeta = Noco.ncMeta): Promise<T> {
+  async getView<T>(ncMeta = Noco.ncMeta): Promise<T> {
+    const context = this.context;
     switch (this.type) {
       case ViewTypes.GRID:
         this.view = await GridView.get(context, this.id, ncMeta);
@@ -2655,20 +3948,29 @@ export default class View implements ViewType {
       case ViewTypes.MAP:
         this.view = await MapView.get(context, this.id, ncMeta);
         break;
+      case ViewTypes.LIST:
+        this.view = await ListView.get(context, this.id, ncMeta);
+        break;
       case ViewTypes.FORM:
         this.view = await FormView.getWithInfo(context, this.id, ncMeta);
         break;
       case ViewTypes.CALENDAR:
         this.view = await CalendarView.get(context, this.id, ncMeta);
         break;
+      case ViewTypes.TIMELINE:
+        this.view = await TimelineView.get(context, this.id, ncMeta);
+        break;
+      case ViewTypes.GANTT:
+        this.view = await GanttView.get(context, this.id, ncMeta);
+        break;
     }
     return <T>this.view;
   }
 
   async getViewWithInfo(
-    context: NcContext,
     ncMeta = Noco.ncMeta,
   ): Promise<FormView | GridView | KanbanView | GalleryView> {
+    const context = this.context;
     switch (this.type) {
       case ViewTypes.GRID:
         this.view = await GridView.getWithInfo(context, this.id, ncMeta);
@@ -2682,17 +3984,27 @@ export default class View implements ViewType {
       case ViewTypes.MAP:
         this.view = await MapView.get(context, this.id, ncMeta);
         break;
+      case ViewTypes.LIST:
+        this.view = await ListView.get(context, this.id, ncMeta);
+        break;
       case ViewTypes.FORM:
         this.view = await FormView.get(context, this.id, ncMeta);
         break;
       case ViewTypes.CALENDAR:
         this.view = await CalendarView.get(context, this.id, ncMeta);
         break;
+      case ViewTypes.TIMELINE:
+        this.view = await TimelineView.get(context, this.id, ncMeta);
+        break;
+      case ViewTypes.GANTT:
+        this.view = await GanttView.get(context, this.id, ncMeta);
+        break;
     }
     return this.view;
   }
 
-  public async getFilters(context: NcContext, ncMeta = Noco.ncMeta) {
+  public async getFilters(ncMeta = Noco.ncMeta) {
+    const context = this.context;
     return (this.filter = (await Filter.getFilterObject(
       context,
       {
@@ -2702,15 +4014,18 @@ export default class View implements ViewType {
     )) as any);
   }
 
-  public async getSorts(context: NcContext, ncMeta = Noco.ncMeta) {
+  public async getSorts(ncMeta = Noco.ncMeta) {
+    const context = this.context;
     return (this.sorts = await Sort.list(context, { viewId: this.id }, ncMeta));
   }
 
-  async getColumns(context: NcContext, ncMeta = Noco.ncMeta) {
+  async getColumns(ncMeta = Noco.ncMeta) {
+    const context = this.context;
     return (this.columns = await View.getColumns(context, this.id, ncMeta));
   }
 
-  async delete(context: NcContext, ncMeta = Noco.ncMeta) {
+  async delete(ncMeta = Noco.ncMeta) {
+    const context = this.context;
     await View.delete(context, this.id, ncMeta);
   }
 

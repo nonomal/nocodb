@@ -2,7 +2,7 @@ import type { WorkspaceUserRoles } from 'nocodb-sdk'
 import { IconType, ProjectRoles, WorkspaceRolesToProjectRoles, isCreatedOrLastModifiedByCol } from 'nocodb-sdk'
 import { defaultOffscreen2DContext, isBoxHovered, renderSingleLineText, renderTag, roundedRect } from '../utils/canvas'
 import type { RenderRectangleProps } from '../utils/types'
-import { getSelectedUsers } from '../../../../cell/User/utils'
+import { getSelectedUsers, isRecordStampingServiceUser } from '../../../../cell/User/utils'
 
 const tagPadding = 8
 const tagSpacingY = 4
@@ -44,9 +44,9 @@ const usernameInitials = (username: string, email: string) => {
   }
 }
 
-const backgroundColor = (username: string, email: string, userIcon: ReturnType<typeof getUserIcon>) => {
+const backgroundColor = (username: string, email: string, userIcon: ReturnType<typeof getUserIcon>, getColor: GetColorType) => {
   const color = username ? stringToColor(username) : email ? stringToColor(email) : '#FFFFFF'
-  const bgColor = '#F4F4F5'
+  const bgColor = getColor('var(--nc-bg-gray-light)', 'var(--nc-bg-gray-medium)')
 
   if (userIcon.icon) {
     switch (userIcon.iconType) {
@@ -63,9 +63,37 @@ const backgroundColor = (username: string, email: string, userIcon: ReturnType<t
   return color || '#FFFFFF'
 }
 
+const isServiceUser = (user: { id?: string; email?: string }) =>
+  isRecordStampingServiceUser(user.id) || isRecordStampingServiceUser(user.email)
+
+// Carried-over values (e.g. from a duplicated base) can reference users outside this base.
+// Undecidable without a loaded member list (public views, still loading); service users never count.
+const isNotBaseMember = (
+  baseUsers: CellRendererOptions['baseUsers'],
+  user: { id?: string; email?: string },
+  isPublic?: boolean,
+) =>
+  !isPublic &&
+  !!baseUsers?.length &&
+  !isServiceUser(user) &&
+  !baseUsers.some((u) => (user.id && u.id === user.id) || (user.email && u.email === user.email))
+
 export const UserFieldCellRenderer: CellRenderer = {
   render: (ctx, props) => {
-    const { value, x: _x, y: _y, width: _width, height, column, spriteLoader, padding, imageLoader } = props
+    const {
+      value,
+      x: _x,
+      y: _y,
+      width: _width,
+      height,
+      column,
+      spriteLoader,
+      padding,
+      imageLoader,
+      getColor,
+      baseUsers,
+      isPublic,
+    } = props
     let x = _x + padding
     let y = _y
     let width = _width - padding * 2
@@ -83,9 +111,10 @@ export const UserFieldCellRenderer: CellRenderer = {
     for (const user of users) {
       const userDisplayName = user.display_name?.trim() ?? ''
       const userEmail = user.email ?? ''
-      const displayName = userDisplayName || userEmail
+      const displayName = extractUserDisplayNameOrEmail(user)
 
       const isDeleted = user.deleted
+      const isNonMember = !isDeleted && isNotBaseMember(baseUsers, { id: user.value, email: user.email }, isPublic)
 
       const { text: truncatedText, width: textWidth } = renderSingleLineText(ctx, {
         text: displayName,
@@ -95,7 +124,7 @@ export const UserFieldCellRenderer: CellRenderer = {
       const minTagWidth = iconSize + 8 + textWidth + tagPadding * 2
 
       if (x + minTagWidth > _x + _width - padding * 2) {
-        if (y + tagHeight * 2 + tagSpacingY > _y + height || line >= rowHeightTruncateLines(height, true)) {
+        if (y + tagHeight * 2 + tagSpacingY > _y + height || line >= (props.maxLines ?? rowHeightTruncateLines(height, true))) {
           renderSingleLineText(ctx, {
             x: x + padding + tagSpacingX,
             y,
@@ -104,7 +133,7 @@ export const UserFieldCellRenderer: CellRenderer = {
             textAlign: 'right',
             verticalAlign: 'middle',
             fontFamily: '500 13px Inter',
-            fillStyle: isDeleted ? '#4a5268' : '#0b1d05',
+            fillStyle: isDeleted ? getColor('var(--nc-content-gray-subtle2)') : getColor('var(--nc-content-gray-subtle)'),
             height,
           })
           x = x + padding + tagSpacingX + ellipsisWidth
@@ -124,23 +153,27 @@ export const UserFieldCellRenderer: CellRenderer = {
         width: minTagWidth,
         height: tagHeight,
         radius: 12,
-        fillStyle: '#e7e7e9',
+        fillStyle: getColor('var(--nc-bg-gray-medium)', 'var(--nc-bg-gray-light)'),
       })
 
       const userIcon = getUserIcon(user.meta)
-      const isImage = userIcon.icon && userIcon.iconType === IconType.IMAGE && !!userIcon.icon[0]
-      const initials = usernameInitials(userDisplayName, userEmail)
+      const isImage = !isNonMember && userIcon.icon && userIcon.iconType === IconType.IMAGE && !!userIcon.icon[0]
+      const initials = usernameInitials(displayName, userEmail)
       const circleSize = 19
       const circleRadius = circleSize / 2
       const enableBackground = isDeleted ? true : !isImage
-      const bgColor = isImage ? 'transparent' : backgroundColor(userDisplayName, userEmail, userIcon)
-      const textColor = isColorDark(bgColor) ? 'white' : 'black'
+      const bgColor = isImage
+        ? 'transparent'
+        : isNonMember
+        ? getColor('var(--nc-bg-gray-dark)')
+        : backgroundColor(userDisplayName, userEmail, userIcon, getColor)
+      const textColor = isNonMember ? getColor('var(--nc-content-gray-muted)') : isColorDark(bgColor) ? 'white' : 'black'
 
       const icon = userIcon.icon as string
 
       if (enableBackground) {
         roundedRect(ctx, x, y + 6.5, circleSize, circleSize, circleRadius, {
-          backgroundColor: isDeleted ? themeV3Colors.gray[300] : bgColor,
+          backgroundColor: isDeleted ? getColor('var(--nc-bg-gray-dark)') : bgColor,
         })
       }
 
@@ -151,17 +184,17 @@ export const UserFieldCellRenderer: CellRenderer = {
           imageLoader.renderImage(ctx, img, x, y + 6, circleSize, circleSize, circleRadius, { border: false })
           needsPlaceholder = false
         }
-      } else if (userIcon.icon && userIcon.iconType === IconType.EMOJI) {
+      } else if (!isNonMember && userIcon.icon && userIcon.iconType === IconType.EMOJI) {
         if (isUnicodeEmoji(icon)) {
-          renderSingleLineText(ctx, { x: x + 3.5, y: y + 1, text: icon })
+          renderSingleLineText(ctx, { x: x + 3.5, y: y + 1, text: icon, noSearchMark: true })
           needsPlaceholder = false
         } else {
           // TODO:
           needsPlaceholder = true
         }
-      } else if (userIcon.icon && userIcon.iconType === IconType.ICON) {
+      } else if (!isNonMember && userIcon.icon && userIcon.iconType === IconType.ICON) {
         spriteLoader.renderIcon(ctx, {
-          color: 'black',
+          color: getColor('var(--nc-content-gray)'),
           icon: icon as IconMapKey,
           size: 12,
           x: x + 4,
@@ -174,7 +207,7 @@ export const UserFieldCellRenderer: CellRenderer = {
           size: iconSize,
           x: x + 2.5,
           y: y + 6 + (tagHeight - iconSize) / 2,
-          color: themeV3Colors.gray[500],
+          color: getColor('var(--nc-content-gray-muted)'),
         })
         needsPlaceholder = false
       } else if (initials) {
@@ -186,6 +219,7 @@ export const UserFieldCellRenderer: CellRenderer = {
           textAlign: 'center',
           verticalAlign: 'middle',
           fillStyle: textColor,
+          noSearchMark: true,
         })
         needsPlaceholder = false
       }
@@ -208,7 +242,9 @@ export const UserFieldCellRenderer: CellRenderer = {
         textAlign: 'left',
         verticalAlign: 'middle',
         fontFamily: '500 13px Inter',
-        fillStyle: isDeleted ? themeV3Colors.gray[500] : '#0b1d05',
+        fillStyle: isDeleted
+          ? getColor('var(--nc-content-gray-muted)')
+          : getColor('var(--nc-content-gray)', 'var(--nc-content-gray-subtle2)'),
         height,
       })
 
@@ -224,11 +260,15 @@ export const UserFieldCellRenderer: CellRenderer = {
     }
   },
 
-  async handleHover({ column, getCellPosition, row, mousePosition, value, selected, baseUsers }) {
+  async handleHover({ column, getCellPosition, row, mousePosition, value, selected, baseUsers, isInterface, isPublic, t }) {
     const { hideTooltip, tryShowTooltip } = useTooltipStore()
     hideTooltip()
 
     if (!selected) return
+
+    // Interface pages: the chip already names the user — the name/email/base-role
+    // hover card is collaborator-facing chrome (and leaks roles to consumers).
+    if (isInterface) return
 
     const getUserRole = (email: string) => {
       const user = (baseUsers || []).find((user) => user.email === email)
@@ -255,12 +295,12 @@ export const UserFieldCellRenderer: CellRenderer = {
 
     if (!users.length) return
 
-    const boxes: (RenderRectangleProps & { display_name?: string; email: string; deleted?: boolean })[] = []
+    const boxes: (RenderRectangleProps & { id?: string; display_name?: string; email: string; deleted?: boolean })[] = []
     const ctx = defaultOffscreen2DContext
 
     let line = 1
     for (const user of users) {
-      const displayName = user.display_name?.trim() || user.email!
+      const displayName = extractUserDisplayNameOrEmail(user)
 
       const { width: textWidth } = renderSingleLineText(ctx, {
         text: displayName,
@@ -284,7 +324,8 @@ export const UserFieldCellRenderer: CellRenderer = {
         y: y + 6,
         width: minTagWidth,
         height: tagHeight,
-        display_name: user.display_name?.trim(),
+        id: user.value,
+        display_name: extractUserDisplayNameOrEmail(user),
         email: user.email,
         deleted: user.deleted,
       })
@@ -298,6 +339,10 @@ export const UserFieldCellRenderer: CellRenderer = {
 
     const hoveredBox = boxes.find((box) => isBoxHovered(box, mousePosition))
     if (!hoveredBox) return
+
+    const isDeletedMember = !!hoveredBox.deleted
+    const isNonBaseMember = !isDeletedMember && isNotBaseMember(baseUsers, hoveredBox, isPublic)
+
     tryShowTooltip({
       rect: hoveredBox,
       text: h('div', { class: 'flex flex-col gap-2' }, [
@@ -305,16 +350,27 @@ export const UserFieldCellRenderer: CellRenderer = {
           h('div', { class: !hoveredBox.display_name ? 'hidden' : 'text-small' }, hoveredBox.display_name),
           h('div', { class: ` ${!hoveredBox.display_name ? 'text-small' : 'text-tiny text-gray-200'}` }, hoveredBox.email),
         ]),
-        hoveredBox.deleted
-          ? h('div', { class: 'text-tiny text-gray-200' }, `Removed`)
-          : h('div', { class: 'text-tiny text-gray-200' }, `Has ${getUserRole(hoveredBox.email)} role in base`),
+        isServiceUser(hoveredBox)
+          ? h('div', { class: 'text-tiny text-gray-200' }, t('labels.systemUser'))
+          : isDeletedMember
+          ? h('div', { class: 'text-tiny text-gray-200' }, t('labels.noLongerWorkspaceMember'))
+          : isNonBaseMember
+          ? h('div', { class: 'text-tiny text-gray-200' }, t('labels.notBaseMember'))
+          : h('div', { class: 'text-tiny text-gray-200' }, t('labels.hasRoleInBase', { role: getUserRole(hoveredBox.email) })),
       ]),
       mousePosition,
     })
   },
 
   async handleClick({ row, column, mousePosition, getCellPosition, makeCellEditable, selected }) {
-    if (column.readonly || !column?.isCellEditable || isCreatedOrLastModifiedByCol(column.uidt) || !selected) return false
+    if (
+      column.readonly ||
+      column.isSyncedColumn ||
+      !column?.isCellEditable ||
+      isCreatedOrLastModifiedByCol(column.uidt) ||
+      !selected
+    )
+      return false
 
     const { x, y, width } = getCellPosition(column, row.rowMeta.rowIndex!)
     const padding = 10
@@ -339,7 +395,8 @@ export const UserFieldCellRenderer: CellRenderer = {
   },
 
   async handleKeyDown({ e, row, column, makeCellEditable }) {
-    if (column.readonly || !column?.isCellEditable || isCreatedOrLastModifiedByCol(column.uidt)) return false
+    if (column.readonly || column.isSyncedColumn || !column?.isCellEditable || isCreatedOrLastModifiedByCol(column.uidt))
+      return false
     if (e.key.length === 1) {
       makeCellEditable(row, column)
       return true

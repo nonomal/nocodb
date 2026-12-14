@@ -20,6 +20,7 @@ const onClick = () => {
         'opacity-0 w-0 pointer-events-none': !isMobileMode && isLeftSidebarOpen,
         'opacity-100 max-w-10': isMobileMode || !isLeftSidebarOpen,
       }"
+      :disabled="!!isMobileMode"
     >
       <template #title>
         {{ isLeftSidebarOpen ? `${$t('title.hideSidebar')}` : `${$t('title.showSidebar')}` }}
@@ -35,7 +36,7 @@ const onClick = () => {
           <GeneralIcon
             v-else
             icon="doubleRightArrow"
-            class="duration-150 transition-all !text-lg -mt-0.25 !text-nc-content-gray-subtle2 bg-opacity-50"
+            class="duration-150 transition-all !text-lg -mt-0.25 !text-nc-content-gray-subtle2 bg-opacity-50 rtl:transform rtl:rotate-180"
           />
         </div>
       </NcButton>

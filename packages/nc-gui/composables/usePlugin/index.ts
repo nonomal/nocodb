@@ -86,7 +86,7 @@ export const usePlugin = createSharedComposable(() => {
   const availableExtensions = ref<ExtensionManifest[]>([])
   const availableScripts = ref<ScriptManifest[]>([])
 
-  const { appInfo } = useGlobal()
+  const { appInfo, signedIn } = useGlobal()
 
   const pluginCollections = {
     [PluginType.extension]: {
@@ -108,7 +108,19 @@ export const usePlugin = createSharedComposable(() => {
   const availablePlugins = computed<PluginManifest[]>(() => [...availableExtensions.value, ...availableScripts.value])
 
   const availableExtensionIds = computed(() => availableExtensions.value.map((e) => e.id))
+  const availableExtensionMapById = computed(() => {
+    return availableExtensions.value.reduce((acc, ext) => {
+      acc[ext.id] = ext
+      return acc
+    }, {} as Record<string, ExtensionManifest>)
+  })
   const availableScriptIds = computed(() => availableScripts.value.map((s) => s.id))
+  const availableScriptMapById = computed(() => {
+    return availableScripts.value.reduce((acc, script) => {
+      acc[script.id] = script
+      return acc
+    }, {} as Record<string, ScriptManifest>)
+  })
 
   const pluginDescriptionContent = ref<Record<string, string>>({})
   const scriptContent = ref<Record<string, string>>({})
@@ -265,10 +277,20 @@ export const usePlugin = createSharedComposable(() => {
   }
 
   watch(
-    [() => isBetaPluginsEnabled.value, () => isPluginsEnabled.value, () => appInfo.value?.isOnPrem],
+    [() => isBetaPluginsEnabled.value, () => isPluginsEnabled.value, () => appInfo.value?.isOnPrem, () => signedIn.value],
     async () => {
+      // The signin shell has no UI that can use extensions/scripts, so loading
+      // the catalog there only delays first paint. Guard sits before the resets:
+      // `signedIn` is token validity, not "has logged in", and flips false on
+      // expiry — clearing here would wipe the catalog under a live session until
+      // the next 401 or navigation.
+      if (!signedIn.value) return
+
+      // processPluginManifest only adds/replaces, so a flag change that newly
+      // excludes a plugin needs a clean slate.
       availableExtensions.value = []
       availableScripts.value = []
+      pluginsLoaded.value = false
 
       await loadPlugins()
     },
@@ -305,7 +327,9 @@ export const usePlugin = createSharedComposable(() => {
     availableScripts,
     availablePlugins,
     availableExtensionIds,
+    availableExtensionMapById,
     availableScriptIds,
+    availableScriptMapById,
     isPluginsEnabled,
 
     // Content getters

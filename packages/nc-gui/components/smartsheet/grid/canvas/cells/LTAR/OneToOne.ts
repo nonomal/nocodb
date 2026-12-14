@@ -1,7 +1,8 @@
-import type { ColumnType, TableType } from 'nocodb-sdk'
+import type { ColumnType, LinkToAnotherRecordType, TableType } from 'nocodb-sdk'
 import { isBoxHovered } from '../../utils/canvas'
 import { PlainCellRenderer } from '../Plain'
 import { renderAsCellLookupOrLtarValue } from '../../utils/cell'
+import { resolveLinkedChipDisplay } from './linkedChip'
 
 export const OneToOneCellRenderer: CellRenderer = {
   render: (ctx, props) => {
@@ -21,15 +22,20 @@ export const OneToOneCellRenderer: CellRenderer = {
       setCursor,
       selected,
       cellRenderStore,
+      getColor,
+      isSimpleLinkRecordList,
     } = props
 
     const hasValue = !!row[column.title!]
 
-    const relatedTableDisplayValueProp =
-      (relatedTableMeta?.columns?.find((c) => c.pv) || relatedTableMeta?.columns?.[0])?.title || ''
+    const fkDisplayValueColumnId = (column?.colOptions as LinkToAnotherRecordType)?.fk_display_value_column_id
 
-    const relatedTableDisplayValuePropId =
-      (relatedTableMeta?.columns?.find((c) => c.pv) || relatedTableMeta?.columns?.[0])?.id || ''
+    const displayValueCol = fkDisplayValueColumnId
+      ? relatedTableMeta?.columns?.find((c) => c.id === fkDisplayValueColumnId)
+      : undefined
+
+    const relatedTableDisplayValueProp =
+      displayValueCol?.title || (relatedTableMeta?.columns?.find((c) => c.pv) || relatedTableMeta?.columns?.[0])?.title || ''
 
     const ooColumn = relatedTableMeta?.columns?.find((c: any) => c.title === relatedTableDisplayValueProp) as
       | ColumnType
@@ -37,37 +43,36 @@ export const OneToOneCellRenderer: CellRenderer = {
 
     if (!ooColumn) return
     let returnData
-    if (isValidValue(value)) {
-      const cellWidth = width - (isBoxHovered({ x, y, width, height }, mousePosition) ? 16 : 0)
+    const leaf = isValidValue(value)
+      ? resolveLinkedChipDisplay(props, value && !Array.isArray(value) && typeof value === 'object' ? value : undefined)
+      : undefined
 
-      const cellValue =
-        value && !Array.isArray(value) && typeof value === 'object'
-          ? value[relatedTableDisplayValueProp] ?? value[relatedTableDisplayValuePropId]
-          : value
+    if (leaf) {
+      const cellWidth = width - (isSimpleLinkRecordList ? 26 : !readonly && selected ? 34 : 0)
 
       const cellRenderer = (options: CellRendererOptions) => {
-        return renderAsCellLookupOrLtarValue.includes(ooColumn.uidt)
-          ? renderCell(ctx, ooColumn, options)
+        return renderAsCellLookupOrLtarValue.includes(leaf.column.uidt)
+          ? renderCell(ctx, leaf.column, options)
           : PlainCellRenderer.render(ctx, options)
       }
 
       returnData = cellRenderer({
         ...props,
-        value: cellValue,
-        column: ooColumn,
+        value: leaf.value,
+        column: leaf.column,
         width: cellWidth,
         relatedColObj: undefined,
         relatedTableMeta: undefined,
         readonly: true,
         height: rowHeightInPx['1']!,
         padding: 10,
-        textColor: themeV3Colors.brand['500'],
+        textColor: getColor(themeV4Colors.brand['500']),
         tag: {
           renderAsTag: true,
-          tagBgColor: themeV3Colors.brand['50'],
+          tagBgColor: getColor(themeV4Colors.brand['50'], 'var(--nc-bg-gray-light)'),
           tagHeight: 24,
         },
-        meta: relatedTableMeta,
+        meta: leaf.meta,
         x: x + 4,
         y: y + (rowHeightInPx['1'] === height ? 0 : 2),
       })
@@ -107,7 +112,12 @@ export const OneToOneCellRenderer: CellRenderer = {
           y: y + (rowHeightInPx['1'] === height ? 8 : 10),
           icon: 'ncXCircle',
           size: 14,
-          color: '#AFB3C2',
+          color: isBoxHovered(
+            { x: returnData.x + 2, y: y + (rowHeightInPx['1'] === height ? 8 : 10), height: 14, width: 14 },
+            mousePosition,
+          )
+            ? getColor(themeV4Colors.gray['500'])
+            : getColor(themeV4Colors.gray['500'], undefined, 0.5),
         })
 
         if (
@@ -121,14 +131,17 @@ export const OneToOneCellRenderer: CellRenderer = {
       }
     }
 
-    if (selected && !readonly) {
+    // Simple link picker: select-style chevron on hover/selection (edit-only —
+    // classic readonly oo shows no trailing icon either)
+    const isCellHovered = isBoxHovered({ x, y, width, height }, mousePosition)
+    if (!readonly && (selected || (isSimpleLinkRecordList && isCellHovered))) {
       const btnSize = 16
       spriteLoader.renderIcon(ctx, {
         x: x + width - 27,
         y: y + 7,
-        icon: hasValue ? 'maximize' : 'ncPlus',
+        icon: isSimpleLinkRecordList ? 'chevronDown' : hasValue ? 'maximize' : 'ncPlus',
         size: btnSize,
-        color: '#374151',
+        color: getColor(themeV4Colors.gray[isSimpleLinkRecordList ? '500' : '700']),
       })
 
       if (isBoxHovered({ x: x + width - 27, y: y + 7, height: btnSize, width: btnSize }, mousePosition)) {
@@ -210,15 +223,18 @@ export const OneToOneCellRenderer: CellRenderer = {
       const rowId = extractPkFromRow(value, (column.relatedTableMeta?.columns || []) as ColumnType[])
 
       if (rowId) {
-        openDetachedExpandedForm({
-          isOpen: true,
-          row: { row: value, rowMeta: {}, oldRow: { ...value } },
-          meta: column.relatedTableMeta || ({} as TableType),
-          rowId,
-          useMetaFields: true,
-          maintainDefaultViewOrder: true,
-          loadRow: !isPublic,
-        })
+        openDetachedExpandedForm(
+          {
+            isOpen: true,
+            row: { row: value, rowMeta: {}, oldRow: { ...value } },
+            meta: column.relatedTableMeta || ({} as TableType),
+            rowId,
+            useMetaFields: true,
+            maintainDefaultViewOrder: true,
+            loadRow: !isPublic,
+          },
+          column.columnObj,
+        )
       }
 
       /**

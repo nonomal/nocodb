@@ -10,9 +10,13 @@ const { modelValue, isSort, allowEmpty, disableSmartsheet, ...restProps } = defi
   allowEmpty?: boolean
   meta: TableType
   disableSmartsheet?: boolean
+  showAllColumns?: boolean
 }>()
 
 const emit = defineEmits(['update:modelValue'])
+
+// Side-panel hosts opt into a compact list: panel-density text, no field icons.
+const isCompact = inject(FieldListCompactInj, ref(false))
 
 const customColumns = toRef(restProps, 'columns')
 
@@ -36,6 +40,9 @@ const { showSystemFields, fieldsMap, isLocalMode } = disableSmartsheet
 const options = computed<SelectProps['options']>(() =>
   (
     customColumns.value?.filter((c: ColumnType) => {
+      if (restProps.showAllColumns) {
+        return true
+      }
       if (
         isLocalMode.value &&
         c?.id &&
@@ -82,7 +89,7 @@ const options = computed<SelectProps['options']>(() =>
         return false
       } else if (isSort) {
         /** ignore hasmany and manytomany relations if it's using within sort menu */
-        return !(isLinksOrLTAR(c) && (c.colOptions as LinkToAnotherRecordType).type !== RelationTypes.BELONGS_TO)
+        return !(isLinksOrLTAR(c) && (c.colOptions as LinkToAnotherRecordType)?.type !== RelationTypes.BELONGS_TO)
         /** ignore virtual fields which are system fields ( mm relation ) and qr code fields */
       } else {
         const isVirtualSystemField = c.colOptions && c.system
@@ -126,7 +133,7 @@ const options = computed<SelectProps['options']>(() =>
     })),
 )
 
-const filterOption = (input: string, option: any) => option.label.toLowerCase()?.includes(input.toLowerCase())
+const filterOption = (input: string, option: any) => option.label?.toLowerCase()?.includes(input.toLowerCase())
 
 // when a new filter is created, select a field by default
 if (!localValue.value && allowEmpty !== true) {
@@ -141,7 +148,7 @@ if (!localValue.value && allowEmpty !== true) {
     show-search
     :placeholder="$t('placeholder.selectField')"
     :filter-option="filterOption"
-    dropdown-class-name="nc-dropdown-toolbar-field-list"
+    :dropdown-class-name="`nc-dropdown-toolbar-field-list${isCompact ? ' nc-dropdown-toolbar-field-list-compact' : ''}`"
   >
     <a-select-option
       v-for="option in options"
@@ -150,14 +157,22 @@ if (!localValue.value && allowEmpty !== true) {
       :value="option.value"
       :disabled="option.ncItemDisabled"
     >
-      <NcTooltip :disabled="!option.ncItemDisabled" placement="right" class="w-full max-w-50">
+      <NcTooltip :disabled="!option.ncItemDisabled" placement="right" class="w-full h-full max-w-50">
         <template #title>
           {{ option.ncItemTooltip }}
         </template>
 
-        <div class="flex items-center w-full justify-between gap-2">
-          <div class="flex gap-1.5 flex-1 items-center truncate h-full">
-            <component :is="option.icon" class="!w-3.5 !h-3.5 !mx-0" color="text-nc-content-gray-muted" />
+        <div class="h-full flex items-center w-full justify-between gap-2">
+          <div
+            class="flex gap-1.5 flex-1 items-center truncate h-full"
+            :class="{ 'text-nc-content-gray-disabled': option.ncItemDisabled }"
+          >
+            <component
+              :is="option.icon"
+              class="!mx-0"
+              :class="isCompact ? 'nc-field-list-icon-compact' : '!w-3.5 !h-3.5'"
+              :color="option.ncItemDisabled ? 'text-nc-content-gray-disabled' : 'text-nc-content-gray-muted'"
+            />
             <NcTooltip
               :style="{ wordBreak: 'keep-all', whiteSpace: 'nowrap', display: 'inline' }"
               class="field-selection-tooltip-wrapper truncate select-none"
@@ -182,5 +197,15 @@ if (!localValue.value && allowEmpty !== true) {
 <style lang="scss">
 .ant-select-selection-search-input {
   box-shadow: none !important;
+}
+
+// Compact hosts (side-panel filter/sort editors): field-type icons shrink to
+// match the panel's toggle-list icons. SmartsheetHeaderIcon renders the svg as
+// its root, so the class sits on the svg itself.
+.nc-dropdown-toolbar-field-list-compact .nc-field-list-icon-compact,
+.nc-field-list-icon-compact {
+  width: 12px !important;
+  height: 12px !important;
+  opacity: 0.75;
 }
 </style>

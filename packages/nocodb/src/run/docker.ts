@@ -9,12 +9,12 @@ handleUncaughtErrors(process);
 dns.setDefaultResultOrder('ipv4first');
 
 const server = express();
-server.enable('trust proxy');
 server.disable('etag');
 server.disable('x-powered-by');
 server.use(
   cors({
-    exposedHeaders: 'xc-db-response',
+    exposedHeaders:
+      'xc-db-response, X-RateLimit-Limit, X-RateLimit-Remaining, X-RateLimit-Reset, X-RateLimit-Policy, Retry-After',
   }),
 );
 

@@ -1,13 +1,14 @@
-import { isSystemColumn } from 'nocodb-sdk';
+import { isCreatedOrLastModifiedTimeCol, isSystemColumn } from 'nocodb-sdk';
 import type { SwaggerColumn } from '../getSwaggerColumnMetasV3';
 
 export const getModelSchemas = (ctx: {
   tableName: string;
+  schemaName: string;
   orgs: string;
   baseName: string;
   columns: Array<SwaggerColumn>;
 }) => ({
-  [`${ctx.tableName}Response`]: {
+  [`${ctx.schemaName}Response`]: {
     title: `${ctx.tableName} Response`,
     type: 'object',
     description: '',
@@ -17,6 +18,23 @@ export const getModelSchemas = (ctx: {
         oneOf: [{ type: 'string' }, { type: 'number' }],
         description: 'Record identifier (primary key value)',
       },
+      id_fields: {
+        type: 'object',
+        description: 'Individual primary key field values as object',
+        properties: {
+          ...(ctx.columns?.reduce(
+            (colsObj, { title, virtual, column, ...fieldProps }) => ({
+              ...colsObj,
+              ...(column.pk
+                ? {
+                    [title]: fieldProps,
+                  }
+                : {}),
+            }),
+            {},
+          ) || {}),
+        },
+      },
       fields: {
         type: 'object',
         description: 'Record fields data (excluding primary key)',
@@ -24,7 +42,10 @@ export const getModelSchemas = (ctx: {
           ...(ctx.columns?.reduce(
             (colsObj, { title, virtual, column, ...fieldProps }) => ({
               ...colsObj,
-              ...(isSystemColumn(column) || column.pk
+              // The API returns the system created/modified time columns.
+              ...((isSystemColumn(column) &&
+                !(column.system && isCreatedOrLastModifiedTimeCol(column))) ||
+              column.pk
                 ? {}
                 : {
                     [title]: fieldProps,
@@ -37,7 +58,7 @@ export const getModelSchemas = (ctx: {
     },
     required: ['id'],
   },
-  [`${ctx.tableName}Request`]: {
+  [`${ctx.schemaName}Request`]: {
     title: `${ctx.tableName} Request`,
     type: 'object',
     description: '',
@@ -66,7 +87,7 @@ export const getModelSchemas = (ctx: {
     },
     required: ['fields'],
   },
-  [`${ctx.tableName}UpdateRequest`]: {
+  [`${ctx.schemaName}UpdateRequest`]: {
     title: `${ctx.tableName} Update Request`,
     type: 'object',
     description: '',
@@ -97,10 +118,11 @@ export const getModelSchemas = (ctx: {
           ) || {}),
         },
       },
+      expected: expectedProperty('Update'),
     },
     required: ['id', 'fields'],
   },
-  [`${ctx.tableName}IdRequest`]: {
+  [`${ctx.schemaName}IdRequest`]: {
     title: `${ctx.tableName} Id Request`,
     type: 'object',
     description: '',
@@ -111,72 +133,18 @@ export const getModelSchemas = (ctx: {
         description:
           'Record identifier (primary key value) for the record to be deleted',
       },
+      expected: expectedProperty('Delete'),
     },
     required: ['id'],
   },
 });
 
-export const getViewSchemas = (ctx: {
-  tableName: string;
-  viewName: string;
-  orgs: string;
-  baseName: string;
-  columns: Array<SwaggerColumn>;
-}) => ({
-  [`${ctx.tableName}${ctx.viewName}GridResponse`]: {
-    title: `${ctx.tableName} : ${ctx.viewName} Response`,
-    type: 'object',
-    description: '',
-    'x-internal': false,
-    properties: {
-      id: {
-        oneOf: [{ type: 'string' }, { type: 'number' }],
-        description: 'Record identifier (primary key value)',
-      },
-      fields: {
-        type: 'object',
-        description: 'Record fields data from view',
-        properties: {
-          ...(ctx.columns?.reduce(
-            (colsObj, { title, virtual, column, ...fieldProps }) => ({
-              ...colsObj,
-              ...(isSystemColumn(column) || column.pk
-                ? {}
-                : {
-                    [title]: fieldProps,
-                  }),
-            }),
-            {},
-          ) || {}),
-        },
-      },
-    },
-    required: ['id'],
-  },
-  [`${ctx.tableName}${ctx.viewName}GridRequest`]: {
-    title: `${ctx.tableName} : ${ctx.viewName} Request`,
-    type: 'object',
-    description: '',
-    'x-internal': false,
-    properties: {
-      fields: {
-        type: 'object',
-        description: 'Record fields data for view-based operations',
-        properties: {
-          ...(ctx.columns?.reduce(
-            (colsObj, { title, virtual, column, ...fieldProps }) => ({
-              ...colsObj,
-              ...(virtual
-                ? {}
-                : {
-                    [title]: fieldProps,
-                  }),
-            }),
-            {},
-          ) || {}),
-        },
-      },
-    },
-    required: ['fields'],
-  },
+const expectedProperty = (verb: 'Update' | 'Delete') => ({
+  type: 'object',
+  description: `${verb} only if the record still holds these values, checked by the server in the same transaction; otherwise nothing is written and the call answers 409. Keys are field names, values are compared for equality as a read returns them (\`null\` means empty; \`{ "blank": true }\` and \`{ "notblank": true }\` also work, and are the only forms a link field takes).${
+    verb === 'Update'
+      ? ' To link records only while no other record has them (has-many, one-to-one), update them from the other table with `{ "blank": true }` on their link field back.'
+      : ''
+  } \`UpdatedAt\` serves as the record's version, except on MySQL, SQL Server and Oracle, which store it to the second and refuse it. A link condition doesn't hold against a plain link write to a has-many or many-to-many field. In a bulk call every condition must hold, or no record is written.`,
+  additionalProperties: true,
 });

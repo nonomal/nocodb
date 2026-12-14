@@ -3,6 +3,11 @@ import { type HookType, PlanLimitTypes } from 'nocodb-sdk'
 import { LoadingOutlined } from '@ant-design/icons-vue'
 import dayjs from 'dayjs'
 
+// When rendered inside a modal (from the view 3-dot menu) we fill the modal body
+// instead of the full viewport. `inShell` = the Tools shell, where the title band
+// carries the New Webhook + Docs actions, so they're hidden in the body toolbar.
+defineProps<{ inModal?: boolean; inShell?: boolean }>()
+
 const { activeTable } = storeToRefs(useTablesStore())
 
 const { sorts, sortDirection, loadSorts, handleGetSortedData, saveOrUpdate: saveOrUpdateSort } = useUserSorts('Webhook')
@@ -11,13 +16,16 @@ const selectedHook = ref<undefined | HookType>()
 
 const webhooksStore = useWebhooksStore()
 
-const { hooks, isHooksLoading, hasV2Webhooks } = storeToRefs(webhooksStore)
+const { hooks, isHooksLoading, hasV2Webhooks, pendingDeepLinkHookId, pendingDeepLinkHookTab, pendingCreateHook } =
+  storeToRefs(webhooksStore)
 
 const { loadHooksList, deleteHook: _deleteHook, copyHook, saveHooks } = webhooksStore
 
 const { activeView } = storeToRefs(useViewsStore())
 
 const { t } = useI18n()
+
+const { appInfo } = useGlobal()
 
 const { updateStatLimit, showWebhookPlanLimitExceededModal } = useEeConfig()
 
@@ -133,19 +141,51 @@ const createWebhook = async () => {
   isWebhookModalOpen.value = true
 }
 
-const editHook = (hook: HookType) => {
+// Exposed so the Tools shell title band can drive the New Webhook action.
+defineExpose({ createWebhook })
+
+watch(
+  pendingCreateHook,
+  (pending) => {
+    if (!pending) return
+    pendingCreateHook.value = false
+    createWebhook()
+  },
+  { immediate: true },
+)
+
+const initialHookTab = ref<string | undefined>()
+
+const editHook = (hook: HookType, tab?: string) => {
   selectedHook.value = hook
+  initialHookTab.value = tab
   isWebhookModalOpen.value = true
 }
 
 const onModalClose = () => {
   isWebhookModalOpen.value = false
   selectedHook.value = undefined
+  initialHookTab.value = undefined
 }
 
 onMounted(async () => {
   loadSorts()
 })
+
+watch(
+  () => hooks.value,
+  (hooksList) => {
+    if (!pendingDeepLinkHookId.value || !hooksList.length) return
+
+    const hook = hooksList.find((h) => h.id === pendingDeepLinkHookId.value)
+    if (hook && !isWebhookModalOpen.value) {
+      editHook(hook, pendingDeepLinkHookTab.value || undefined)
+    }
+    pendingDeepLinkHookId.value = null
+    pendingDeepLinkHookTab.value = null
+  },
+  { immediate: true },
+)
 
 const orderBy = computed<Record<string, SordDirectionType>>({
   get: () => {
@@ -171,6 +211,24 @@ const eventList = ref<Record<string, any>[]>([
   { text: [t('general.record'), t('general.insert').toLowerCase()], value: ['after', 'insert'] },
   { text: [t('general.record'), t('general.update').toLowerCase()], value: ['after', 'update'] },
   { text: [t('general.record'), t('general.delete').toLowerCase()], value: ['after', 'delete'] },
+
+  ...((appInfo.value.ee && [
+    { text: [t('objects.view'), t('general.create').toLowerCase()], value: ['view', 'insert'] },
+    { text: [t('objects.view'), t('general.update').toLowerCase()], value: ['view', 'update'] },
+    { text: [t('objects.view'), t('general.delete').toLowerCase()], value: ['view', 'delete'] },
+    { text: [t('objects.field'), t('general.create').toLowerCase()], value: ['field', 'insert'] },
+    { text: [t('objects.field'), t('general.update').toLowerCase()], value: ['field', 'update'] },
+    { text: [t('objects.field'), t('general.delete').toLowerCase()], value: ['field', 'delete'] },
+    // Comment add/edit/delete reuse the insert/update/delete operation tokens
+    // (same as records/fields/views); resolve/reopen are comment-specific.
+    { text: [t('general.comment'), t('labels.commentAdded')], value: ['comment', 'insert'] },
+    { text: [t('general.comment'), t('labels.commentEdited')], value: ['comment', 'update'] },
+    { text: [t('general.comment'), t('labels.commentDeleted')], value: ['comment', 'delete'] },
+    { text: [t('general.comment'), t('labels.commentResolved')], value: ['comment', 'resolved'] },
+    { text: [t('general.comment'), t('labels.commentReopened')], value: ['comment', 'reopened'] },
+  ]) ||
+    []),
+
   {
     text: [t('general.manual'), t('general.trigger').toLowerCase()],
     value: ['manual', 'trigger'],
@@ -233,13 +291,31 @@ const getHookTypeText = (hook: HookType) => {
 
     const operations = operationsArray
       .map((op) => {
-        const eventData = eventList.value.find((e) => e.value[0] === hook.event)
-        const operationData = eventData?.operations?.[op] || eventData?.[op]
+        const operationData = eventList.value.find((e) => e.value[0] === hook.event && e.value[1] === op)
         return operationData?.text?.[1] || op
       })
       .filter(Boolean)
 
-    const prefix = hook.event === 'after' ? `${t('general.after')} ` : hook.event === 'manual' ? `${t('general.manual')} ` : ''
+    let prefix = ''
+    switch (hook.event) {
+      case 'after': {
+        prefix = `${t('general.record')} : `
+        break
+      }
+      case 'manual': {
+        prefix = `${t('general.manual')} `
+        break
+      }
+      case 'view': {
+        prefix = `${t('objects.view')} : `
+        break
+      }
+      case 'comment': {
+        // The comment operation labels already include the "comment" noun
+        // (e.g. "comment added"), so no separate prefix is needed here.
+        prefix = ''
+      }
+    }
 
     if (operations.length === 1) {
       return `${prefix}${operations[0]}`
@@ -249,29 +325,29 @@ const getHookTypeText = (hook: HookType) => {
       return `${prefix}${operations.join(` ${t('general.or').toLowerCase()} `)}`
     }
 
-    return t('labels.sendAllEvents')
+    return `${prefix}${t('labels.sendAllEvents').toLowerCase()}`
   }
 
   const result = v2EventList.value.find((e) => e.value.includes(hook.event) && e.value.includes(hook.operation))?.text
 
-  if (result && result.includes('Manual Trigger')) {
-    return 'Manual Trigger'
+  if (result && result.includes(t('labels.manualTrigger'))) {
+    return t('labels.manualTrigger')
   }
 
-  return result?.join(' ') || `Before ${hook.operation}`
+  return result?.join(' ') || t('labels.beforeOperation', { operation: hook.operation })
 }
 </script>
 
 <template>
-  <div class="nc-webhook-wrapper w-full p-4">
-    <div class="max-w-250 h-full w-full mx-auto">
-      <div v-if="activeView && !isHooksLoading">
+  <div class="nc-webhook-wrapper w-full p-4" :class="{ 'h-full flex flex-col': inModal, '!px-0 !py-5': inShell }">
+    <div class="h-full w-full" :class="{ 'flex-1 flex flex-col min-h-0': inModal, 'max-w-250 mx-auto': !inShell }">
+      <div v-if="activeView && !isHooksLoading" :class="{ 'flex-1 flex flex-col min-h-0': inModal }">
         <NcAlert
           v-if="hasV2Webhooks"
           type="warning"
           :message="$t('msg.webhookV2DeprecationAlertTitle')"
           :description="$t('msg.webhookV2DeprecationAlertDesc')"
-          class="bg-nc-bg-orange-light"
+          background
         >
           <template #action>
             <NcButton
@@ -286,7 +362,7 @@ const getHookTypeText = (hook: HookType) => {
           </template>
         </NcAlert>
 
-        <div class="w-full mb-4 mt-6 flex justify-between gap-3">
+        <div class="w-full mb-4 flex justify-between gap-3" :class="{ 'mt-6': !inShell || hasV2Webhooks }">
           <div class="flex-1 flex gap-2">
             <a-input
               v-model:value="webHookSearch"
@@ -296,10 +372,11 @@ const getHookTypeText = (hook: HookType) => {
               allow-clear
             >
               <template #prefix>
-                <GeneralIcon icon="search" class="mr-2 h-4 w-4 text-gray-500" />
+                <GeneralIcon icon="search" class="mr-2 h-4 w-4 text-nc-content-inverted-secondary-disabled" />
               </template>
             </a-input>
             <NcButton
+              v-if="!inShell"
               class="px-2"
               type="text"
               size="small"
@@ -316,10 +393,11 @@ const getHookTypeText = (hook: HookType) => {
           </div>
 
           <NcButton
+            v-if="!inShell"
             v-e="['c:actions:webhook']"
             type="secondary"
             size="small"
-            class="!text-brand-500 !hover:text-brand-600"
+            class="!text-nc-content-brand !hover:text-nc-content-brand-disabled"
             data-testid="nc-new-webhook"
             @click="createWebhook"
           >
@@ -331,17 +409,25 @@ const getHookTypeText = (hook: HookType) => {
         </div>
 
         <div
-          :style="{
-            height: `calc(100vh - var(--topbar-height) - var(--toolbar-height) - 104px - ${hasV2Webhooks ? '82px' : '0px'})`,
-          }"
+          :class="{ 'flex-1 min-h-0': inModal }"
+          :style="
+            inModal
+              ? undefined
+              : {
+                  height: `calc(100vh - var(--topbar-height) - var(--toolbar-height) - 104px - ${
+                    hasV2Webhooks ? '82px' : '0px'
+                  })`,
+                }
+          "
         >
           <div
             v-if="!hooks.length"
-            class="flex-col flex items-center gap-6 justify-center w-full h-full py-12 px-4 border-1 rounded-xl border-gray-200"
+            class="flex-col flex items-center gap-3 justify-center w-full h-full py-12 px-4 border-1 rounded-xl border-nc-border-gray-medium"
           >
-            <div class="text-gray-700 font-bold text-center text-2xl">{{ $t('msg.createWebhookMsg1') }}</div>
-            <div class="text-gray-700 text-center max-w-[24rem]">{{ $t('msg.createWebhookMsg2') }}</div>
-            <NcButton v-e="['c:actions:webhook']" class="flex max-w-40" type="primary" size="small" @click="createWebhook">
+            <GeneralIcon icon="ncWebhook" class="w-12 h-12 text-nc-content-gray-muted" />
+            <div class="text-base font-bold text-nc-content-gray-emphasis text-center">{{ $t('msg.createWebhookMsg1') }}</div>
+            <div class="text-sm text-nc-content-gray-muted text-center max-w-xs">{{ $t('msg.createWebhookMsg2') }}</div>
+            <NcButton v-e="['c:actions:webhook']" class="flex max-w-40 mt-1" type="primary" size="small" @click="createWebhook">
               <div class="flex items-center gap-2">
                 <GeneralIcon icon="plus" class="flex-none" />
                 <span>{{ $t('activity.newWebhook') }}</span>
@@ -355,6 +441,10 @@ const getHookTypeText = (hook: HookType) => {
             :columns="columns"
             :data="sortedHooks"
             :custom-row="customRow"
+            row-height="44px"
+            header-row-height="40px"
+            header-cell-class-name="!text-[13px]"
+            body-cell-class-name="!text-[13px]"
             class="h-full"
             body-row-class-name="nc-view-sidebar-webhook-item group"
           >
@@ -365,7 +455,7 @@ const getHookTypeText = (hook: HookType) => {
                 </template>
                 <div v-if="column.key === 'active'" v-e="['c:actions:webhook']" @click.stop>
                   <NcSwitch
-                    size="small"
+                    size="xsmall"
                     :disabled="hook.event === 'manual'"
                     :checked="!!hook.active"
                     @change="toggleHook(hook)"
@@ -374,7 +464,7 @@ const getHookTypeText = (hook: HookType) => {
               </NcTooltip>
 
               <template v-if="column.key === 'name'">
-                <NcTooltip class="truncate max-w-full flex-1 text-gray-800 font-semibold text-sm" show-on-truncate-only>
+                <NcTooltip class="truncate max-w-full flex-1 text-nc-content-gray font-medium" show-on-truncate-only>
                   {{ hook.title }}
 
                   <template #title>
@@ -385,7 +475,7 @@ const getHookTypeText = (hook: HookType) => {
                 <NcTooltip v-if="hook.version === 'v2'" class="-mr-2 flex">
                   <GeneralIcon icon="ncAlertTriangle" class="flex-none text-nc-content-orange-dark" />
 
-                  <template #title> Port this webhook from v2 to v3 </template>
+                  <template #title> {{ $t('tooltip.portWebhookV2ToV3') }} </template>
                 </NcTooltip>
               </template>
               <template v-if="column.key === 'type'">
@@ -407,7 +497,7 @@ const getHookTypeText = (hook: HookType) => {
                       data-testid="nc-webhook-item-action"
                       @click.stop
                     >
-                      <component :is="iconMap.threeDotVertical" class="text-gray-700" />
+                      <component :is="iconMap.threeDotVertical" class="text-nc-content-gray-subtle" />
                     </NcButton>
                   </template>
                   <template #overlay>
@@ -446,8 +536,11 @@ const getHookTypeText = (hook: HookType) => {
         </div>
         <GeneralDeleteModal v-model:visible="showDeleteModal" :entity-name="$t('objects.webhook')" :on-delete="deleteHook">
           <template #entity-preview>
-            <div v-if="toBeDeleteHook" class="flex flex-row items-center py-2 px-3 bg-gray-50 rounded-lg text-gray-700 mb-4">
-              <component :is="iconMap.hook" class="text-gray-600" />
+            <div
+              v-if="toBeDeleteHook"
+              class="flex flex-row items-center py-2 px-3 bg-nc-bg-gray-extralight rounded-lg text-nc-content-gray-subtle mb-4"
+            >
+              <component :is="iconMap.hook" class="text-nc-content-gray-subtle2" />
               <div
                 class="capitalize text-ellipsis overflow-hidden select-none w-full pl-2.5"
                 :style="{ wordBreak: 'keep-all', whiteSpace: 'nowrap', display: 'inline' }"
@@ -455,7 +548,10 @@ const getHookTypeText = (hook: HookType) => {
                 {{ toBeDeleteHook.title }}
               </div>
             </div>
-            <span v-if="toBeDeleteHook?.event === 'manual'" class="text-small leading-[18px] mb-2 text-gray-500">
+            <span
+              v-if="toBeDeleteHook?.event === 'manual'"
+              class="text-small leading-[18px] mb-2 text-nc-content-inverted-secondary-disabled"
+            >
               {{ $t('msg.warning.webhookDelete') }}
             </span>
           </template>
@@ -466,6 +562,7 @@ const getHookTypeText = (hook: HookType) => {
           v-model:value="isWebhookModalOpen"
           :hook="selectedHook"
           :event-list="eventList"
+          :initial-tab="initialHookTab"
           @close="onModalClose"
         />
         <WebhookV2
@@ -479,7 +576,7 @@ const getHookTypeText = (hook: HookType) => {
       <div
         v-else
         class="h-full w-full flex flex-col justify-center items-center"
-        style="height: calc(100vh - (var(--topbar-height) * 2))"
+        :style="inModal ? undefined : 'height: calc(100vh - (var(--topbar-height) * 2))'"
       >
         <a-spin size="large" :indicator="indicator" />
       </div>
@@ -489,7 +586,7 @@ const getHookTypeText = (hook: HookType) => {
 
 <style lang="scss" scoped>
 :deep(.ant-input::placeholder) {
-  @apply text-gray-500;
+  @apply text-nc-content-inverted-secondary-disabled;
 }
 .btn-goto-docs:hover {
   background: var(--nc-bg-coloured-orange-dark, #fee6d6) !important;

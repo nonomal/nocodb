@@ -15,6 +15,8 @@ const { showNull } = useGlobal()
 
 const column = inject(ColumnInj)!
 
+const cellAriaLabel = useCellAriaLabel()
+
 const editEnabled = inject(EditModeInj, ref(false))
 
 const isEditColumn = inject(EditColumnInj, ref(false))
@@ -27,7 +29,7 @@ const readOnly = inject(ReadonlyInj, ref(false))
 
 const isExpandedFormOpen = inject(IsExpandedFormOpenInj, ref(false))!
 
-const isForm = inject(IsFormInj)!
+const isForm = inject(IsFormInj, ref(false))
 
 const trim = (val: string) => val?.trim?.()
 
@@ -86,6 +88,7 @@ watch(
       v-if="!readOnly && editEnabled"
       :ref="focus"
       v-model="vModel"
+      :aria-label="cellAriaLabel"
       class="nc-cell-field outline-none w-full py-1 bg-transparent h-full"
       @blur="editEnabled = false"
       @keydown.down.stop
@@ -105,7 +108,7 @@ watch(
       no-prefetch
       no-rel
       class="py-1 z-3 underline nc-cell-field-link max-w-full"
-      :to="url"
+      :to="getExternalLinkHref(url)"
       :target="cellUrlOptions?.behavior === 'replace' ? undefined : '_blank'"
       :tabindex="readOnly ? -1 : 0"
       @click.prevent="confirmPageLeavingRedirect(url, cellUrlOptions?.behavior === 'replace' ? undefined : '_blank')"
@@ -118,7 +121,7 @@ watch(
       no-prefetch
       no-rel
       class="py-1 z-3 w-full h-full text-center !no-underline nc-cell-field-link max-w-full"
-      :to="url"
+      :to="getExternalLinkHref(url)"
       :target="cellUrlOptions?.behavior === 'replace' ? undefined : '_blank'"
       :tabindex="readOnly ? -1 : 0"
       @click.prevent="confirmPageLeavingRedirect(url, cellUrlOptions?.behavior === 'replace' ? undefined : '_blank')"

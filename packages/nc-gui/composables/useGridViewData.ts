@@ -1,17 +1,28 @@
-import {
-  type ColumnType,
-  type TableType,
-  type ViewType,
-  isCreatedOrLastModifiedByCol,
-  isCreatedOrLastModifiedTimeCol,
-  isVirtualCol,
-} from 'nocodb-sdk'
+import { type ColumnType, type TableType, type ViewType, isVirtualCol } from 'nocodb-sdk'
 import type { ComputedRef, Ref } from 'vue'
 import type { EventHook } from '@vueuse/core'
+import axios from 'axios'
 import { findGroupByPath } from '../components/smartsheet/grid/canvas/utils/groupby'
 import type { CanvasGroup } from '../lib/types'
+import { isGridCacheInUse } from '../components/smartsheet/grid/canvas/utils/groupRefresh'
 import { useInfiniteGroups } from './useInfiniteGroups'
 import { type CellRange, type Row } from '#imports'
+
+/** `refreshed: false` — the rows on screen are stale, the refresh couldn't replace them. */
+export interface RefreshInPlaceResult {
+  refreshed: boolean
+}
+
+export interface RefreshInPlaceOptions {
+  /** The caller reports a failure from the result, so the refresh doesn't toast it. */
+  callerReports?: boolean
+}
+
+interface RefreshRun {
+  promise: Promise<RefreshInPlaceResult>
+  resolve: (result: RefreshInPlaceResult) => void
+  callerReports: boolean
+}
 
 export function useGridViewData(
   _meta: Ref<TableType | undefined> | ComputedRef<TableType | undefined>,
@@ -31,17 +42,19 @@ export function useGridViewData(
 
   const isPublic = inject(IsPublicInj, ref(false))
 
-  const { getMeta } = useMetas()
+  // Interface pages route bulk row ops through the page-scoped adapter — the
+  // synthetic view id is unknown to the plain data ops.
+  const interfaceDataApi = inject(InterfacePageDataInj, undefined)
+
+  // Ad-hoc toolbar filters (not folded into `where`/xWhere) — the interface
+  // delete-all forwards them so its scope matches the select-all count.
+  const smartsheetStore = useSmartsheetStore()
 
   const reloadAggregate = inject(ReloadAggregateHookInj)
 
-  const { addUndo, clone, defineViewScope } = useUndoRedo()
-
   const { base } = storeToRefs(useBase())
 
-  const { $api } = useNuxtApp()
-
-  const { appInfo } = useGlobal()
+  const { $api, $ncSocket } = useNuxtApp()
 
   const isBulkOperationInProgress = ref(false)
 
@@ -54,8 +67,14 @@ export function useGridViewData(
     buildNestedFilterArr,
     clearGroupCache,
     syncCount: groupSyncCount,
+    chunkStates: groupChunkStates,
     fetchMissingGroupChunks,
+    refreshLoadedGroups,
+    syncSearchedRowCount,
+    invalidateGroupAggregations,
     updateGroupAggregations,
+    fetchMissingGroupAggregations,
+    toggleExpandSubgroups,
     toggleExpandAll,
   } = useInfiniteGroups(viewMeta, meta, where, {
     syncVisibleData,
@@ -76,7 +95,6 @@ export function useGridViewData(
     removeRowIfNew,
     syncCount,
     fetchChunk,
-    recoverLTARRefs,
     getChunkIndex,
     selectedRows,
     chunkStates,
@@ -89,12 +107,17 @@ export function useGridViewData(
     getExpandedRowIndex,
     loadData,
     updateRecordOrder,
+    updateRowFields,
     selectedAllRecords,
+    selectedAllRecordsSkipPks,
     loadAggCommentsCount,
     navigateToSiblingRow,
     getRows,
     getDataCache,
     groupDataCache,
+    refreshLoadedRows,
+    replayOfflineEdits,
+    getRowPosition,
   } = useInfiniteData({
     meta,
     viewMeta,
@@ -107,10 +130,20 @@ export function useGridViewData(
       findGroupByPath: (path?: Array<number>) => {
         return findGroupByPath(cachedGroups.value, path)
       },
+      refreshInPlace: () => refreshInPlace(),
+      refreshGroupAggregations: (changedFields?: string[]) => {
+        // The non-canvas group-by grid keeps its rows outside these caches: let it reload.
+        if (!isGridCacheInUse(groupChunkStates.value)) {
+          refreshInPlace()
+          return
+        }
+        if (invalidateGroupAggregations(changedFields)) syncVisibleData()
+      },
     },
     groupByColumns,
     where,
     isPublic,
+    retryOfflineEdits: true,
   })
 
   function triggerAggregateReload(params: {
@@ -121,7 +154,7 @@ export function useGridViewData(
 
     reloadAggregate?.trigger(params)
 
-    if (!isGroupBy.value || !appInfo.value?.ee) {
+    if (!isGroupBy.value) {
       return
     }
 
@@ -153,7 +186,7 @@ export function useGridViewData(
     }
   }
 
-  reloadAggregate?.on((v: Record<string, any> = {}) => {
+  const reloadAggregateListener = (v: Record<string, any> = {}) => {
     const { path, fields } = v
     if (!path?.length && isGroupBy.value) {
       const allGroups: CanvasGroup[] = []
@@ -175,6 +208,32 @@ export function useGridViewData(
         updateGroupAggregations(allGroups, fields)
       }
     }
+  }
+
+  reloadAggregate?.on(reloadAggregateListener)
+
+  // While the socket is disconnected (e.g. tab left idle for hours) every realtime
+  // data event is missed — peers moving records between groups, deletes, updates —
+  // so group counts and cached rows go stale and moved-out records linger as loading
+  // placeholders. A page reload fixes it; so does resyncing the view on reconnect.
+  // Not on the first handshake (data is already fresh then); also after a socket rebuilt on
+  // token refresh, which drops events too.
+  const offSocketReady = $ncSocket.onReconnect(async () => {
+    // Save edits queued while offline first, so the resync shows them instead of the old values
+    try {
+      await replayOfflineEdits()
+    } finally {
+      refreshInPlace()
+    }
+    // Footer/column aggregations aren't re-fetched by the data reload above (group
+    // aggregations reload with their chunks, but the view-level footer only reloads
+    // on view switch), so refresh them too or they'd stay stale after reconnect.
+    reloadAggregate?.trigger(undefined)
+  })
+
+  onBeforeUnmount(() => {
+    reloadAggregate?.off(reloadAggregateListener)
+    offSocketReady?.()
   })
 
   function getCount(path?: Array<number>) {
@@ -254,7 +313,160 @@ export function useGridViewData(
     reloadVisibleDataHook?.trigger()
   }
 
-  async function deleteSelectedRows(path: Array<number> = []): Promise<void> {
+  let isRefreshingInPlace = false
+  // Calls made during a run: one more run once it ends, whose result they all share.
+  let queuedRefresh: RefreshRun | null = null
+  // Calls in the same tick share one run.
+  let pendingRefresh: RefreshRun | null = null
+
+  const newRefreshRun = (callerReports: boolean): RefreshRun => {
+    let resolveRun!: (result: RefreshInPlaceResult) => void
+    const promise = new Promise<RefreshInPlaceResult>((resolve) => (resolveRun = resolve))
+    return { promise, resolve: resolveRun, callerReports }
+  }
+
+  /**
+   * Resync after peers' changes without the loader or clearing the grid: refetch the loaded
+   * groups and rows over what's on screen. Groups whose value or index changed drop their rows,
+   * which the next render refetches. Calls in the same tick share one run (a linked record
+   * created in a cell fires both the row and the view hook); calls during a run coalesce into
+   * one more run.
+   *
+   * A failure toasts, unless a caller passed `callerReports` to report it from the result.
+   */
+  function refreshInPlace({ callerReports = false }: RefreshInPlaceOptions = {}) {
+    if (pendingRefresh) {
+      pendingRefresh.callerReports ||= callerReports
+      return pendingRefresh.promise
+    }
+
+    const run = newRefreshRun(callerReports)
+    pendingRefresh = run
+    Promise.resolve().then(async () => {
+      pendingRefresh = null
+      run.resolve(await runRefreshInPlace(run))
+    })
+    return run.promise
+  }
+
+  function queueRefresh(callerReports: boolean) {
+    if (queuedRefresh) queuedRefresh.callerReports ||= callerReports
+    else queuedRefresh = newRefreshRun(callerReports)
+    return queuedRefresh.promise
+  }
+
+  async function runRefreshInPlace(run: Pick<RefreshRun, 'callerReports'>): Promise<RefreshInPlaceResult> {
+    // Before the cache check: a run in flight has its chunks marked `loading`.
+    if (isRefreshingInPlace) return queueRefresh(run.callerReports)
+
+    // Nothing in these caches: the paginated table or the non-canvas group-by renders this view.
+    if (!isGridCacheInUse(isGroupBy.value ? groupChunkStates.value : chunkStates.value)) {
+      reloadViewDataHook?.trigger({ shouldShowLoading: false })
+      return { refreshed: true }
+    }
+
+    return withRefreshLock(async () => {
+      if (isGroupBy.value) await refreshGroupsInPlace()
+      else await refreshLoadedRows()
+    }, run)
+  }
+
+  /**
+   * Runs a partial refresh (group refetch, rows over given paths) under the in-place lock; while a
+   * full refresh runs, queues another instead.
+   */
+  function refreshPartInPlace(
+    refresh: (refreshRows: (paths: number[][]) => Promise<void>) => Promise<void>,
+  ): Promise<RefreshInPlaceResult> {
+    if (isRefreshingInPlace) return queueRefresh(false)
+    return withRefreshLock(
+      () =>
+        refresh(async (paths) => {
+          await Promise.all(paths.map((path) => refreshLoadedRows(path)))
+        }),
+      { callerReports: false },
+    )
+  }
+
+  async function withRefreshLock(
+    refresh: () => Promise<void>,
+    run: Pick<RefreshRun, 'callerReports'>,
+  ): Promise<RefreshInPlaceResult> {
+    isRefreshingInPlace = true
+    let error: unknown
+
+    try {
+      await refresh()
+    } catch (e) {
+      // Not rethrown: most refreshes are background resyncs nobody awaits.
+      error = e ?? new Error('Failed to refresh grid in place')
+      console.error('Failed to refresh grid in place', e)
+    } finally {
+      isRefreshingInPlace = false
+      syncVisibleData()
+    }
+
+    // Not awaited: the lock is already released, so a call landing meanwhile would start a run
+    // alongside the queued one. A cancel was superseded by a newer load and isn't a failure.
+    const isCancelled = axios.isCancel(error)
+    if (error && !run.callerReports && !isCancelled) {
+      extractSdkResponseErrorMsg(error as any).then((msg) => message.error(msg))
+    }
+
+    const queued = queuedRefresh
+    if (queued) {
+      queuedRefresh = null
+      queued.resolve(await runRefreshInPlace(queued))
+    }
+
+    return { refreshed: !error || isCancelled }
+  }
+
+  async function refreshGroupsInPlace() {
+    // Search reloads arrive here, not through syncCount: SearchData triggers the
+    // reload with `inPlace`, which onReloadViewData short-circuits. The badge's
+    // counts are independent of the group refresh, so don't hold it up.
+    const searchCounts = syncSearchedRowCount().catch((e) => console.error('Failed to sync searched row count', e))
+
+    const { stalePaths, keptLeafGroups, countUpdates, aborted } = await refreshLoadedGroups()
+    // A reload replaced the groups meanwhile: their row caches belong to the new grid.
+    if (aborted) return await searchCounts
+
+    // Dropped rather than cleared, so a chunk request in flight for the old group is discarded.
+    const staleKeys = stalePaths.map((path) => path.join('-'))
+    for (const key of [...groupDataCache.value.keys()]) {
+      if (staleKeys.some((staleKey) => key === staleKey || key.startsWith(`${staleKey}-`))) {
+        groupDataCache.value.delete(key)
+      }
+    }
+
+    // A kept group's new count lands with its rows, not before: otherwise a moved row stays
+    // listed under the new count, and the group's last row drops off, until the rows arrive.
+    const nextCount = new Map(countUpdates.map(({ group, count }) => [group, count]))
+    const applyCount = (group: CanvasGroup) => {
+      if (!nextCount.has(group)) return
+      group.count = nextCount.get(group)!
+      nextCount.delete(group)
+    }
+
+    try {
+      await Promise.all(
+        keptLeafGroups
+          .filter((group) => group.path?.length)
+          .map((group) =>
+            refreshLoadedRows(group.path!, { total: nextCount.get(group) ?? group.count, applyTotal: () => applyCount(group) }),
+          ),
+      )
+    } finally {
+      // Groups with no rows on screen (collapsed, or parents) take theirs once the rows are in.
+      for (const [group, count] of nextCount) group.count = count
+    }
+
+    await searchCounts
+  }
+
+  /** Resolves the number of saved records deleted (0 when nothing was deleted or the delete failed). */
+  async function deleteSelectedRows(path: Array<number> = []): Promise<number> {
     let removedRowsData: Record<string, any>[] = []
     let compositePrimaryKey = ''
     isBulkOperationInProgress.value = true
@@ -276,203 +488,78 @@ export function useGridViewData(
         removedRowsData.push({
           [compositePrimaryKey]: compositePkValue as string,
           pkData,
-          row: clone(rowData),
+          row: deepClone(rowData),
           rowMeta,
         })
       }
     }
 
-    if (!removedRowsData.length) return
+    if (!removedRowsData.length) return 0
 
     try {
-      const { list } = await $api.dbTableRow.list(NOCO, base?.value.id as string, meta.value?.id as string, {
-        pks: removedRowsData.map((row) => row[compositePrimaryKey]).join(','),
-        getHiddenColumns: true,
-        limit: removedRowsData.length,
-      })
-
-      removedRowsData = removedRowsData.map((row) => {
-        const rowObj = row.row
-        const rowPk = rowPkData(rowObj, meta.value?.columns as ColumnType[])
-
-        const fullRecord = list.find((r: Record<string, any>) => {
-          return Object.keys(rowPk).every((key) => r[key] === rowPk[key])
+      // Full-record enrichment uses the PLAIN data ops — interface pages skip
+      // it (cached rows already hold every field the page may serve).
+      if (!interfaceDataApi) {
+        const { list = [] } = await $api.internal.getOperation((meta.value as any).fk_workspace_id!, meta.value!.base_id!, {
+          operation: 'dataList',
+          tableId: meta.value?.id as string,
+          pks: removedRowsData.map((row) => row[compositePrimaryKey]).join(','),
+          getHiddenColumns: true,
+          limit: removedRowsData.length,
         })
 
-        if (!fullRecord) return { ...row }
-        return {
-          ...row,
-          row: { ...fullRecord },
-        }
-      })
+        removedRowsData = removedRowsData.map((row) => {
+          const rowObj = row.row
+          const rowPk = rowPkData(rowObj, meta.value?.columns as ColumnType[])
 
-      await bulkDeleteRows(removedRowsData.map((row) => row.pkData))
+          const fullRecord = list.find((r: Record<string, any>) => {
+            return Object.keys(rowPk).every((key) => r[key] === rowPk[key])
+          })
+
+          if (!fullRecord) return { ...row }
+          return {
+            ...row,
+            row: { ...fullRecord },
+          }
+        })
+      }
+
+      // Quiet, so a failure reaches the catch below instead of being swallowed as success.
+      await bulkDeleteRows(
+        removedRowsData.map((row) => row.pkData),
+        { notify: false },
+      )
     } catch (e: any) {
       const errorMessage = await extractSdkResponseErrorMsg(e)
       isBulkOperationInProgress.value = false
-      return message.error(`${t('msg.error.deleteRowFailed')}: ${errorMessage}`)
+      message.error(`${t('msg.error.deleteRowFailed')}: ${errorMessage}`)
+      return 0
     }
 
     await updateCacheAfterDelete(removedRowsData, false, path)
 
-    addUndo({
-      undo: {
-        fn: async (removedRowsData: Record<string, any>[], path: Array<number>) => {
-          const rowsToInsert = removedRowsData.reverse()
-
-          const insertedRowIds = await bulkInsertRows(rowsToInsert as Row[], undefined, true, path)
-
-          if (Array.isArray(insertedRowIds)) {
-            await Promise.all(rowsToInsert.map((row, _index) => recoverLTARRefs(row.row)))
-          }
-        },
-        args: [removedRowsData, clone(path)],
-      },
-      redo: {
-        fn: async (toBeRemovedData: Record<string, any>[], path: Array<number>) => {
-          try {
-            isBulkOperationInProgress.value = true
-
-            await bulkDeleteRows(toBeRemovedData.map((row) => row.pkData))
-
-            await updateCacheAfterDelete(toBeRemovedData, false, path)
-
-            await syncCount(path)
-          } finally {
-            isBulkOperationInProgress.value = false
-          }
-        },
-        args: [removedRowsData, clone(path)],
-      },
-      scope: defineViewScope({ view: viewMeta.value }),
-    })
     isBulkOperationInProgress.value = false
 
     await syncCount(path)
-  }
 
-  async function bulkInsertRows(
-    rows: Row[],
-    {
-      metaValue = meta.value,
-      viewMetaValue = viewMeta.value,
-    }: {
-      metaValue?: TableType
-      viewMetaValue?: ViewType
-    } = {},
-    undo = false,
-    path: Array<number> = [],
-  ): Promise<string[]> {
-    if (!metaValue || !viewMetaValue) {
-      throw new Error('Meta value or view meta value is undefined')
-    }
-
-    const dataCache = getDataCache(path)
-
-    isBulkOperationInProgress.value = true
-
-    const autoGeneratedKeys = new Set(
-      metaValue.columns
-        ?.filter((c) => !c.pk && (isCreatedOrLastModifiedTimeCol(c) || isCreatedOrLastModifiedByCol(c)))
-        .map((c) => c.title!),
-    )
-
-    try {
-      const rowsToInsert = await Promise.all(
-        rows.map(async (currentRow) => {
-          const { missingRequiredColumns, insertObj } = await populateInsertObject({
-            meta: metaValue,
-            ltarState: {},
-            getMeta,
-            row: currentRow.row,
-            undo,
-          })
-
-          if (missingRequiredColumns.size === 0) {
-            const newInsertObj = { ...insertObj }
-            for (const key of autoGeneratedKeys) {
-              delete newInsertObj[key]
-            }
-            return {
-              insertObj: newInsertObj,
-              rowIndex: currentRow.rowMeta.rowIndex,
-            }
-          }
-          return null
-        }),
-      )
-
-      const validRowsToInsert = rowsToInsert.filter(Boolean) as { insertObj: Record<string, any>; rowIndex: number }[]
-
-      const bulkInsertedIds = await $api.dbDataTableRow.create(
-        metaValue.id!,
-        validRowsToInsert.map((row) => row!.insertObj),
-        {
-          viewId: viewMetaValue.id,
-          undo,
-        },
-      )
-
-      validRowsToInsert.sort((a, b) => (a!.rowIndex ?? 0) - (b!.rowIndex ?? 0))
-
-      const newCachedRows = new Map<number, Row>()
-
-      for (const [index, row] of dataCache.cachedRows.value) {
-        newCachedRows.set(index, { ...row, rowMeta: { ...row.rowMeta, rowIndex: index } })
-      }
-
-      for (const { insertObj, rowIndex } of validRowsToInsert) {
-        // If there's already a row at this index, shift it and all subsequent rows
-        if (newCachedRows.has(rowIndex!)) {
-          const rowsToShift = Array.from(newCachedRows.entries())
-            .filter(([index]) => index >= rowIndex!)
-            .sort((a, b) => b[0] - a[0]) // Sort in descending order
-
-          for (const [index, row] of rowsToShift) {
-            const newIndex = index + 1
-            newCachedRows.set(newIndex, { ...row, rowMeta: { ...row.rowMeta, rowIndex: newIndex } })
-          }
-        }
-
-        const newRow = {
-          row: { ...insertObj, id: bulkInsertedIds[validRowsToInsert.indexOf({ insertObj, rowIndex })] },
-          oldRow: {},
-          rowMeta: { rowIndex: rowIndex!, new: false, path },
-        }
-        newCachedRows.set(rowIndex!, newRow)
-      }
-
-      const indices = new Set<number>()
-      for (const [_, row] of newCachedRows) {
-        if (indices.has(row.rowMeta.rowIndex)) {
-          console.error(`Op: bulkInsertRows ${undo}:  Duplicate index detected:`, row.rowMeta.rowIndex)
-          break
-        }
-        indices.add(row.rowMeta.rowIndex)
-      }
-
-      dataCache.cachedRows.value = newCachedRows
-
-      dataCache.totalRows.value += validRowsToInsert.length
-
-      await syncCount(path)
-      syncVisibleData()
-
-      return bulkInsertedIds
-    } catch (error: any) {
-      const errorMessage = await extractSdkResponseErrorMsg(error)
-      message.error(`Failed to bulk insert rows: ${errorMessage}`)
-      throw error
-    } finally {
-      isBulkOperationInProgress.value = false
-    }
+    return removedRowsData.length
   }
 
   async function bulkUpdateRows(
     rows: Row[],
     props: string[],
-    { metaValue = meta.value }: { metaValue?: TableType; viewMetaValue?: ViewType } = {},
-    undo = false,
+    {
+      metaValue = meta.value,
+      onError,
+      skipRefresh,
+      allowFormerMembers,
+    }: {
+      metaValue?: TableType
+      viewMetaValue?: ViewType
+      onError?: (e: any) => void
+      skipRefresh?: boolean
+      allowFormerMembers?: boolean
+    } = {},
     path: Array<number> = [],
   ): Promise<void> {
     isBulkOperationInProgress.value = true
@@ -501,12 +588,34 @@ export function useGridViewData(
     })
 
     try {
-      const newRows = (await $api.dbTableRow.bulkUpdate(
-        NOCO,
-        metaValue?.base_id as string,
-        metaValue?.id as string,
-        updateArray,
-      )) as Record<string, any>
+      let newRows: Record<string, any>
+
+      if (interfaceDataApi?.bulkUpdateRows) {
+        // Interface pages — the page-scoped bulk update (grant-authorized;
+        // the raw bulk endpoint 403s for interface collaborators). It
+        // returns no rows; local optimistic values stand and the page-scoped
+        // realtime updates reconcile.
+        const pkTitles = ((metaValue?.columns ?? []) as ColumnType[]).filter((c) => c.pk).map((c) => c.title!)
+        await interfaceDataApi.bulkUpdateRows(
+          rows.map((row) => ({
+            rowId: extractPkFromRow(row.row, metaValue?.columns as ColumnType[]) as string,
+            data: props.reduce(
+              (acc, prop) => (pkTitles.includes(prop) ? acc : { ...acc, [prop]: row.row[prop] }),
+              {} as Record<string, any>,
+            ),
+          })),
+          { allowFormerMembers },
+        )
+        newRows = []
+      } else {
+        newRows = (await $api.dbTableRow.bulkUpdate(
+          NOCO,
+          metaValue?.base_id as string,
+          metaValue?.id as string,
+          updateArray,
+          dataSaveQuery({ allowFormerMembers }),
+        )) as Record<string, any>
+      }
 
       triggerAggregateReload({ fields: props.map((p) => ({ title: p })), path })
 
@@ -522,12 +631,17 @@ export function useGridViewData(
               ...row.row,
               ...newRow,
             }
+            // Mark row as hidden if it moved out of user's RLS scope after update
+            if (newRow.__nc_rls_hidden) {
+              row.rowMeta.isRlsHidden = true
+            }
             dataCache.cachedRows.value.set(rowIndex, row)
           }
         }
       })
     } catch (e) {
       console.error(e)
+      onError?.(e)
       message.error(await extractSdkResponseErrorMsg(e as any))
       isBulkOperationInProgress.value = false
       return
@@ -536,37 +650,9 @@ export function useGridViewData(
         if (row.rowMeta) row.rowMeta.saving = false
       })
     }
-    if (!undo) {
-      addUndo({
-        undo: {
-          fn: async (undoRows: Row[], props: string[], path: Array<number>) => {
-            await bulkUpdateRows(
-              undoRows.map((r) => ({
-                ...r,
-                row: r.oldRow,
-                oldRow: r.row,
-              })),
-              props,
-              undefined,
-              true,
-              path,
-            )
-          },
-          args: [clone(rows), props, clone(path)],
-        },
-        redo: {
-          fn: async (redoRows: Row[], props: string[], path: Array<number>) => {
-            await bulkUpdateRows(redoRows, props, undefined, true, path)
-          },
-          args: [clone(rows), props, clone(path)],
-        },
-        scope: defineViewScope({ view: viewMeta.value }),
-      })
-    }
-
     applySorting(rows)
     syncVisibleData()
-    reloadViewDataHook?.trigger()
+    if (!skipRefresh) refreshInPlace()
     isBulkOperationInProgress.value = false
   }
 
@@ -576,21 +662,20 @@ export function useGridViewData(
     props: string[],
     {
       metaValue = meta.value,
-      viewMetaValue = viewMeta.value,
+      skipRefresh,
+      allowFormerMembers,
     }: {
       metaValue?: TableType
-      viewMetaValue?: ViewType
+      skipRefresh?: boolean
+      allowFormerMembers?: boolean
     } = {},
     columns: Partial<ColumnType>[],
-    undo = false,
     path: Array<number> = [],
   ) {
     const dataCache = getDataCache(path)
 
     try {
       isBulkOperationInProgress.value = true
-      const newCols = (meta.value.columns ?? []).filter((col: ColumnType) => columns.some((c) => c.title === col.title))
-
       const rowsToFetch = updateRows.filter((row) => !dataCache.cachedRows.value.has(row.rowMeta.rowIndex!))
       const chunksToFetch = new Set(rowsToFetch.map((row) => Math.floor(row.rowMeta.rowIndex! / CHUNK_SIZE)))
 
@@ -598,20 +683,13 @@ export function useGridViewData(
 
       const getPk = (row: Row) => extractPkFromRow(row.row, metaValue?.columns as ColumnType[])
 
-      const ogUpdateRows = updateRows.map((_row) => {
-        const row = _row ?? dataCache.cachedRows.value.get((_row as Row).rowMeta.rowIndex!)
-
-        newCols.forEach((col: ColumnType) => {
-          row.oldRow[col.title!] = undefined
-        })
-
-        return clone(row)
-      })
-
       const cleanRow = (row: any) => {
         const cleanedRow = { ...row }
         metaValue?.columns?.forEach((col) => {
-          if (col.system || isVirtualCol(col)) delete cleanedRow[col.title!]
+          // Strip system, virtual and readonly (e.g. AutoNumber) columns — the backend
+          // rejects readonly columns in insert/update payloads. Keep pk so upsert can
+          // still match existing rows for updates.
+          if (col.system || isVirtualCol(col) || (col.readonly && !col.pk)) delete cleanedRow[col.title!]
         })
         return cleanedRow
       }
@@ -628,13 +706,39 @@ export function useGridViewData(
         return row
       })
 
-      const bulkUpsertedRows = await $api.dbTableRow.bulkUpsert(
-        NOCO,
-        metaValue?.base_id ?? (base.value?.id as string),
-        metaValue?.id as string,
-        [...insertRows.map((row) => cleanRow(row.row)), ...updateRows.map((row) => cleanRow(row.row))],
-        {},
-      )
+      let bulkUpsertedRows: Record<string, any>[]
+
+      if (interfaceDataApi?.bulkUpsertRows) {
+        // Interface pages — one page-scoped request, so the paste is one
+        // write and one undo step, the rows get edit grace and the field
+        // allow-list applies (the raw upsert 403s for interface collaborators).
+        const pkTitles = ((metaValue?.columns ?? []) as ColumnType[]).filter((c) => c.pk).map((c) => c.title!)
+        const updateData = updateRows.map((row) => ({
+          rowId: getPk(row) as string,
+          data: props.reduce(
+            (acc, prop) => (pkTitles.includes(prop) ? acc : { ...acc, [prop]: row.row[prop] }),
+            {} as Record<string, any>,
+          ),
+        }))
+        const insertData = insertRows.map((row) => cleanRow(row.row))
+        const insertedPks = await interfaceDataApi.bulkUpsertRows(
+          { insertRows: insertData, updateRows: updateData },
+          { allowFormerMembers },
+        )
+
+        bulkUpsertedRows = [
+          ...insertedPks.map((pk, i) => ({ ...insertData[i], ...pk })),
+          ...updateRows.map((row) => cleanRow(row.row)),
+        ]
+      } else {
+        bulkUpsertedRows = await $api.dbTableRow.bulkUpsert(
+          NOCO,
+          metaValue?.base_id ?? (base.value?.id as string),
+          metaValue?.id as string,
+          [...insertRows.map((row) => cleanRow(row.row)), ...updateRows.map((row) => cleanRow(row.row))],
+          dataSaveQuery({ allowFormerMembers }),
+        )
+      }
 
       const existingPks = new Set(Array.from(dataCache.cachedRows.value.values()).map((row) => getPk(row)))
       const [insertedRows, updatedRows] = bulkUpsertedRows.reduce(
@@ -664,88 +768,10 @@ export function useGridViewData(
 
       dataCache.totalRows.value += insertedRows.length
 
-      if (!undo) {
-        addUndo({
-          undo: {
-            fn: async (insertedRows: Row[], ogUpdateRows: Row[], path: Array<number>) => {
-              try {
-                isBulkOperationInProgress.value = true
-
-                await bulkDeleteRows(
-                  insertedRows.map((row) => rowPkData(row.row, metaValue?.columns as ColumnType[]) as Record<string, any>),
-                )
-                await bulkUpdateRows(
-                  ogUpdateRows.map((r) => ({
-                    ...r,
-                    row: r.oldRow,
-                    oldRow: r.row,
-                  })),
-                  props,
-                  { metaValue },
-                  true,
-                  path,
-                )
-                isBulkOperationInProgress.value = true
-
-                const columnsHash = (await $api.dbTableColumn.hash(meta.value?.id)).hash
-
-                await $api.dbTableColumn.bulk(meta.value?.id, {
-                  hash: columnsHash,
-                  ops: newCols.map((col: ColumnType) => ({
-                    op: 'delete',
-                    column: col,
-                  })),
-                })
-
-                insertedRows.forEach((row) => {
-                  dataCache.cachedRows.value.delete(row.rowMeta.rowIndex!)
-                })
-
-                dataCache.totalRows.value = dataCache.totalRows.value - insertedRows.length
-
-                syncVisibleData()
-
-                await getMeta(meta.value?.id as string, true)
-              } catch (e) {
-              } finally {
-                isBulkOperationInProgress.value = false
-              }
-            },
-            args: [clone(insertedRows), clone(ogUpdateRows), clone(path)],
-          },
-          redo: {
-            fn: async (insertRows: Row[], updateRows: Row[], path: Array<number>) => {
-              try {
-                isBulkOperationInProgress.value = true
-                const columnsHash = (await $api.dbTableColumn.hash(meta.value?.id)).hash
-
-                await $api.dbTableColumn.bulk(meta.value?.id, {
-                  hash: columnsHash,
-                  ops: newCols.map((col: ColumnType) => ({
-                    op: 'add',
-                    column: col,
-                  })),
-                })
-
-                await bulkUpsertRows(insertRows, updateRows, props, { metaValue, viewMetaValue }, columns, true, path)
-                isBulkOperationInProgress.value = true
-
-                await getMeta(meta.value?.id as string, true)
-
-                syncVisibleData()
-              } finally {
-                isBulkOperationInProgress.value = false
-              }
-            },
-            args: [clone(insertedRows), clone(updatedRows), clone(path)],
-          },
-
-          scope: defineViewScope({ view: viewMeta.value }),
-        })
-      }
-      reloadViewDataHook?.trigger()
       syncVisibleData()
-      await syncCount(path)
+      if (!skipRefresh) await refreshInPlace()
+
+      return bulkUpsertedRows
     } catch (error: any) {
       message.error(await extractSdkResponseErrorMsg(error))
     } finally {
@@ -814,8 +840,9 @@ export function useGridViewData(
     syncVisibleData()
   }
 
-  async function deleteRangeOfRows(cellRange: CellRange, path: Array<number> = []): Promise<void> {
-    if (!cellRange._start || !cellRange._end) return
+  /** Resolves the number of saved records deleted (0 when there were none). */
+  async function deleteRangeOfRows(cellRange: CellRange, path: Array<number> = [], { notify = true } = {}): Promise<number> {
+    if (!cellRange._start || !cellRange._end) return 0
     isBulkOperationInProgress.value = true
     const dataCache = getDataCache(path)
 
@@ -854,63 +881,56 @@ export function useGridViewData(
       }
     }
 
-    if (!rowsToDelete.length) return
-
-    const { list } = await $api.dbTableRow.list(NOCO, base?.value.id as string, meta.value?.id as string, {
-      pks: rowsToDelete.map((row) => row[compositePrimaryKey]).join(','),
-      getHiddenColumns: 'true',
-      limit: rowsToDelete.length,
-    })
+    if (!rowsToDelete.length) {
+      isBulkOperationInProgress.value = false
+      return 0
+    }
 
     try {
-      rowsToDelete = rowsToDelete.map((row) => {
-        const rowObj = row.row
-        const rowPk = rowPkData(rowObj, meta.value?.columns as ColumnType[])
-
-        const fullRecord = list.find((r: Record<string, any>) => {
-          return Object.keys(rowPk).every((key) => r[key] === rowPk[key])
+      // Same interface skip as `deleteSelectedRows` — plain-op enrichment only.
+      if (!interfaceDataApi) {
+        const { list = [] } = await $api.internal.getOperation((meta.value as any).fk_workspace_id!, meta.value!.base_id!, {
+          operation: 'dataList',
+          tableId: meta.value?.id as string,
+          pks: rowsToDelete.map((row) => row[compositePrimaryKey]).join(','),
+          getHiddenColumns: 'true',
+          limit: rowsToDelete.length,
         })
 
-        if (!fullRecord) {
-          console.warn(`Full record not found for row with index ${row.rowMeta.rowIndex}`)
-          return row
-        }
-        row.row = fullRecord
-        return row
-      })
+        rowsToDelete = rowsToDelete.map((row) => {
+          const rowObj = row.row
+          const rowPk = rowPkData(rowObj, meta.value?.columns as ColumnType[])
 
-      await bulkDeleteRows(rowsToDelete.map((row) => row.pkData))
+          const fullRecord = list.find((r: Record<string, any>) => {
+            return Object.keys(rowPk).every((key) => r[key] === rowPk[key])
+          })
+
+          if (!fullRecord) {
+            console.warn(`Full record not found for row with index ${row.rowMeta.rowIndex}`)
+            return row
+          }
+          row.row = fullRecord
+          return row
+        })
+      }
+
+      // Quiet, so a failure reaches the catch below instead of being swallowed as success.
+      await bulkDeleteRows(
+        rowsToDelete.map((row) => row.pkData),
+        { notify: false },
+      )
     } catch (e: any) {
       const errorMessage = await extractSdkResponseErrorMsg(e)
-      message.error(`${t('msg.error.deleteRowFailed')}: ${errorMessage}`)
       isBulkOperationInProgress.value = false
+      if (!notify) throw new Error(`${t('msg.error.deleteRowFailed')}: ${errorMessage}`)
+      message.error(`${t('msg.error.deleteRowFailed')}: ${errorMessage}`)
       throw e
     }
 
-    addUndo({
-      undo: {
-        fn: async (deletedRows: Record<string, any>[], path: Array<number>) => {
-          const rowsToInsert = deletedRows.reverse()
-
-          const insertedRowIds = await bulkInsertRows(rowsToInsert, undefined, true, path)
-
-          if (Array.isArray(insertedRowIds)) {
-            await Promise.all(rowsToInsert.map((row, _index) => recoverLTARRefs(row.row)))
-          }
-        },
-        args: [rowsToDelete, clone(path)],
-      },
-      redo: {
-        fn: async (rowsToDelete: Record<string, any>[], path: Array<number>) => {
-          await bulkDeleteRows(rowsToDelete.map((row) => row.pkData))
-          await updateCacheAfterDelete(rowsToDelete, false, path)
-        },
-        args: [rowsToDelete, clone(path)],
-      },
-      scope: defineViewScope({ view: viewMeta.value }),
-    })
     await updateCacheAfterDelete(rowsToDelete, false, path)
     isBulkOperationInProgress.value = false
+
+    return rowsToDelete.length
   }
 
   async function bulkDeleteRows(
@@ -918,45 +938,110 @@ export function useGridViewData(
     {
       metaValue = meta.value,
       viewMetaValue = viewMeta.value,
+      notify = true,
     }: {
       metaValue?: TableType
       viewMetaValue?: ViewType
+      notify?: boolean
     } = {},
   ): Promise<any> {
+    // Let adapter failures propagate — the callers toast and leave the row
+    // cache intact (the shared catch below swallows, which would evict rows
+    // that were never deleted).
+    if (interfaceDataApi) {
+      await interfaceDataApi.bulkDeleteRows(rows.map((pkData) => Object.values(pkData).join('___')))
+
+      triggerAggregateReload({ path: [] })
+
+      return rows
+    }
+
     try {
-      const bulkDeletedRowsData = await $api.dbDataTableRow.delete(metaValue?.id as string, rows.length === 1 ? rows[0] : rows, {
-        viewId: viewMetaValue?.id as string,
-      })
+      const bulkDeletedRowsData = await $api.internal.postOperation(
+        (metaValue as any).fk_workspace_id!,
+        metaValue!.base_id!,
+        {
+          operation: 'dataDelete',
+          tableId: metaValue?.id as string,
+          viewId: viewMetaValue?.id as string,
+        },
+        rows.length === 1 ? rows[0] : rows,
+      )
 
       triggerAggregateReload({ path: [] })
 
       return rows.length === 1 && bulkDeletedRowsData ? [bulkDeletedRowsData] : bulkDeletedRowsData
     } catch (error: any) {
+      // Quiet callers handle the failure themselves (and must not evict rows that weren't deleted).
+      if (!notify) throw error
       const errorMessage = await extractSdkResponseErrorMsg(error)
       message.error(`Bulk delete failed: ${errorMessage}`)
     }
   }
 
+  /** Resolves false when the delete failed, so the caller can keep the selection. */
   async function bulkDeleteAll(path: Array<number> = []) {
+    let succeeded = false
+
     try {
       isBulkOperationInProgress.value = true
 
-      await $api.dbTableRow.bulkDeleteAll('noco', base.value.id!, meta.value.id!, {
-        where: where?.value,
-        viewId: viewMeta.value?.id,
-      })
-    } catch (error) {
+      const skipPks = Object.values(selectedAllRecordsSkipPks.value).join(',')
+
+      if (interfaceDataApi) {
+        // The interface has no persisted view for the server to re-apply filters
+        // from, so forward the live search (`where`) + ad-hoc toolbar filters —
+        // the same narrowing select-all counted; the viz scope bounds it server-side.
+        if (!interfaceDataApi.bulkDeleteAll) {
+          throw new Error('Delete all records is not available on this surface')
+        }
+
+        await interfaceDataApi.bulkDeleteAll({
+          where: where?.value,
+          filtersArr: smartsheetStore?.nestedFilters?.value ?? [],
+          skipPks,
+        })
+      } else {
+        await $api.internal.postOperation(
+          (meta.value as any).fk_workspace_id!,
+          meta.value!.base_id!,
+          {
+            operation: 'bulkDataDeleteAll',
+            tableId: meta.value.id!,
+            where: where?.value,
+            viewId: viewMeta.value?.id,
+            skipPks,
+          },
+          {},
+        )
+      }
+
+      succeeded = true
+    } catch (error: any) {
+      message.error(`Bulk delete failed: ${await extractSdkResponseErrorMsg(error)}`)
     } finally {
-      clearCache(Number.NEGATIVE_INFINITY, Number.POSITIVE_INFINITY, path)
-      await syncCount(path)
-      syncVisibleData?.()
+      // From the grouped grid's root, every group lost rows
+      if (isGroupBy.value && !path.length) {
+        isBulkOperationInProgress.value = false
+        await refreshInPlace()
+      } else {
+        clearCache(Number.NEGATIVE_INFINITY, Number.POSITIVE_INFINITY, path)
+        await syncCount(path)
+        syncVisibleData?.()
+      }
+      triggerAggregateReload({ path })
       isBulkOperationInProgress.value = false
     }
+
+    return succeeded
   }
 
   return {
     cachedRows,
     loadData,
+    getRowPosition,
+    refreshInPlace,
+    refreshPartInPlace,
     insertRow,
     updateRowProperty,
     addEmptyRow,
@@ -988,7 +1073,9 @@ export function useGridViewData(
     isRowSortRequiredRows,
     isBulkOperationInProgress,
     updateRecordOrder,
+    updateRowFields,
     selectedAllRecords,
+    selectedAllRecordsSkipPks,
     getRows,
     getDataCache,
     groupDataCache,
@@ -1000,7 +1087,9 @@ export function useGridViewData(
     isGroupBy,
     groupSyncCount,
     fetchMissingGroupChunks,
+    fetchMissingGroupAggregations,
     clearGroupCache,
+    toggleExpandSubgroups,
     toggleExpandAll,
   }
 }

@@ -3,9 +3,9 @@ import StarterKit from '@tiptap/starter-kit'
 import { EditorContent, useEditor } from '@tiptap/vue-3'
 import Underline from '@tiptap/extension-underline'
 import Placeholder from '@tiptap/extension-placeholder'
-import { NcMarkdownParser } from '~/helpers/tiptap'
+import { NcMarkdownParser, suggestionHandledKeyEvents } from '~/helpers/tiptap'
 import { Markdown } from '~/helpers/tiptap-markdown'
-import { HardBreak, Italic, Link, Strike } from '~/helpers/tiptap-markdown/extensions'
+import { EmojiSuggestion, HardBreak, Italic, Link, Strike } from '~/helpers/tiptap-markdown/extensions'
 
 const props = withDefaults(
   defineProps<{
@@ -17,13 +17,22 @@ const props = withDefaults(
     autofocusToEnd?: boolean
     placeholder?: string
     renderAsText?: boolean
+    // Keep the send button enabled even when the editor is empty (e.g. a
+    // comment that only carries attachments).
+    extraSaveEnabled?: boolean
+    /** Count the send button as a record-comment save; off where the host emits its own event. */
+    trackSave?: boolean
   }>(),
   {
     hideOptions: true,
+    extraSaveEnabled: false,
+    trackSave: true,
   },
 )
 
 const emits = defineEmits(['update:value', 'focus', 'blur', 'save'])
+
+const { $e } = useNuxtApp()
 
 const isGrid = inject(IsGridInj, ref(false))
 
@@ -59,9 +68,11 @@ const tiptapExtensions = [
   Italic,
 
   HardBreak,
+  EmojiSuggestion.configure({ onInsert: (source) => $e('c:comment:emoji:insert', { source }) }),
   Placeholder.configure({
     emptyEditorClass: 'is-editor-empty',
-    placeholder: props.placeholder,
+    // A function, so a changed prop shows on the next redraw
+    placeholder: () => props.placeholder ?? '',
   }),
   Markdown.configure({ breaks: true, transformPastedText: false }),
 ]
@@ -75,6 +86,8 @@ function isOnlyBrTagsAndSpaces(str?: string) {
   const regex = /^\s*(<br\s*\/?>\s*)*$/i
   return regex.test(str)
 }
+
+const { t } = useI18n()
 
 const editor = useEditor({
   content: vModel.value,
@@ -118,18 +131,35 @@ const editor = useEditor({
     }
   },
   editorProps: {
+    attributes: { 'role': 'textbox', 'aria-label': t('general.comment') },
     handleKeyDown(this, view, event) {
-      if (event.key === 'Enter' && !event.ctrlKey && !event.shiftKey && !event.metaKey) {
+      if (event.key === 'Enter' && !event.ctrlKey && !event.shiftKey && !event.metaKey && !event.altKey) {
         const { state } = view
         const { selection } = state
 
         if (!selection.empty) {
           return true
         }
+
+        // Enter sends, so don't split the paragraph first (lists, quotes and open mention/emoji pickers keep Enter).
+        const isSuggestionOpen = state.plugins.some(
+          (plugin) => (plugin.getState(state) as { active?: boolean } | undefined)?.active,
+        )
+        const isInBlock = ['bulletList', 'orderedList', 'blockquote', 'codeBlock'].some((name) => editor.value?.isActive(name))
+        if (!props.readOnly && !isSuggestionOpen && !isInBlock) return true
       }
     },
   },
 })
+
+// The placeholder decoration only redraws on a transaction
+watch(
+  () => props.placeholder,
+  () => {
+    const view = editor.value?.view
+    if (view && !editor.value?.isDestroyed) view.dispatch(view.state.tr)
+  },
+)
 
 const setEditorContent = (contentMd: any, focusEndOfDoc?: boolean) => {
   if (!editor.value) return
@@ -146,11 +176,11 @@ function onFocusWrapper() {
   }
 }
 
-function focusEditor() {
+function focusEditor(position?: 'end') {
   if (!editor.value) return
 
   nextTick(() => {
-    editor.value?.chain().focus().run()
+    editor.value?.chain().focus(position).run()
   })
 }
 
@@ -261,6 +291,9 @@ const handleKeyPress = (event: KeyboardEvent) => {
   } else if (event.key === 'Enter') {
     handleEnterDown(event)
   } else if (event.key === 'Escape') {
+    // The emoji list closed on this Escape — stay in the comment box.
+    if (suggestionHandledKeyEvents.has(event)) return
+
     isFocused.value = false
     emits('blur')
 
@@ -272,6 +305,11 @@ const saveComment = (e) => {
   e.preventDefault()
   e.stopPropagation()
   emits('save')
+}
+
+const onSaveClick = (e) => {
+  if (props.trackSave) $e('a:row-expand:comment:save')
+  saveComment(e)
 }
 
 defineExpose({
@@ -286,7 +324,7 @@ defineExpose({
       'readonly': readOnly,
       'nc-rich-text-grid': isGrid,
     }"
-    :tabindex="1"
+    :tabindex="0"
     class="nc-rich-text-comment flex flex-col w-full h-full"
     @focus="onFocusWrapper"
   >
@@ -294,7 +332,7 @@ defineExpose({
       <span v-if="editor"> {{ editor?.getText() ?? '' }}</span>
     </div>
     <template v-else>
-      <CellRichTextLinkOptions
+      <CellRichTextLinkOrImageOptions
         v-if="editor"
         ref="richTextLinkOptionRef"
         :editor="editor"
@@ -309,19 +347,30 @@ defineExpose({
         :class="{
           'p-1': !props.readOnly,
           'px-[0.25rem]': props.readOnly,
+          'min-h-[2.5rem]': !hideOptions,
         }"
         class="nc-rich-text-content flex flex-col nc-comment-rich-editor w-full scrollbar-thin scrollbar-thumb-gray-200 nc-rich-truncate scrollbar-track-transparent"
         @keydown.stop="handleKeyPress"
       />
 
-      <div v-if="!hideOptions" class="flex justify-between pt-1 rich-text-bottom-bar items-center">
-        <LazySmartsheetExpandedFormRichTextOptions :editor="editor" class="!bg-transparent" />
+      <div
+        v-if="$slots.attachments"
+        class="nc-comment-attachments-wrap flex-none max-h-[124px] overflow-y-auto nc-scrollbar-thin"
+      >
+        <slot name="attachments" />
+      </div>
+
+      <div v-if="!hideOptions" class="flex flex-none justify-between pt-1 rich-text-bottom-bar items-center">
+        <div class="flex items-center gap-1">
+          <LazySmartsheetExpandedFormRichTextOptions :editor="editor" class="!bg-transparent" />
+          <slot name="bottom-bar-start" />
+        </div>
         <NcButton
-          v-e="['a:row-expand:comment:save']"
-          :disabled="!vModel?.length"
+          :aria-label="$t('general.send')"
+          :disabled="!vModel?.length && !extraSaveEnabled"
           class="!disabled:bg-nc-bg-gray-light nc-comment-save-btn !h-7 !w-7 !shadow-none"
           size="xsmall"
-          @click="saveComment"
+          @click="onSaveClick"
         >
           <GeneralIcon icon="ncSendAlt" />
         </NcButton>
@@ -377,7 +426,7 @@ defineExpose({
 
     .ProseMirror {
       @apply flex-grow !border-0 rounded-lg;
-      caret-color: #3366ff;
+      caret-color: var(--nc-brand-accent);
     }
 
     p {

@@ -5,10 +5,12 @@ import isEmpty from 'lodash/isEmpty';
 import mapKeys from 'lodash/mapKeys';
 import find from 'lodash/find';
 import { customAlphabet } from 'nanoid';
+import { UITypes } from 'nocodb-sdk';
 import KnexClient from '../KnexClient';
 import Debug from '../../../util/Debug';
 import Result from '../../../util/Result';
 import queries from './sqlite.queries';
+import { sanitiseDataTypePrecision } from '~/helpers/sqlSanitize';
 
 const nanoid = customAlphabet('1234567890abcdefghijklmnopqrstuvwxyz_', 6);
 
@@ -24,6 +26,16 @@ class SqliteClient extends KnexClient {
     this.queries = queries;
     this._version = {};
   }
+
+  async schemaCreateWithCredentials(_args): Promise<any> {}
+
+  async sequenceList(_args: any = {}): Promise<any> {}
+
+  async sequenceCreate(_args: any = {}): Promise<any> {}
+
+  async sequenceUpdate(_args: any = {}): Promise<any> {}
+
+  async sequenceDelete(_args: any = {}): Promise<any> {}
 
   getKnexDataTypes() {
     const result = new Result();
@@ -57,6 +69,30 @@ class SqliteClient extends KnexClient {
     return result;
   }
 
+  // knex always adds OPEN_CREATE, so a test through it would create the file.
+  private openWithoutCreate(): Promise<void> {
+    const { driver, connectionSettings } = this.sqlClient.client;
+    const flags = (connectionSettings.flags ?? [])
+      .filter((flag: string) => flag !== 'OPEN_CREATE')
+      .reduce(
+        (acc: number, flag: string) => acc | driver[flag],
+        driver.OPEN_READWRITE,
+      );
+
+    return new Promise((resolve, reject) => {
+      const db = new driver.Database(
+        connectionSettings.filename,
+        flags,
+        (openErr) => {
+          if (openErr) return reject(openErr);
+          db.get('SELECT 1+1 as data', (queryErr) =>
+            db.close(() => (queryErr ? reject(queryErr) : resolve())),
+          );
+        },
+      );
+    });
+  }
+
   /**
    *
    *
@@ -72,11 +108,12 @@ class SqliteClient extends KnexClient {
     log.api(`${_func}:args:`, args);
 
     try {
-      await this.raw('SELECT 1+1 as data');
+      await this.openWithoutCreate();
     } catch (e) {
       log.ppe(e);
       result.code = -1;
-      result.message = e.message;
+      // The driver message reveals whether the path exists on the server.
+      result.message = 'Unable to open the SQLite database';
     } finally {
       log.api(`${_func} :result: ${result}`);
     }
@@ -1410,6 +1447,19 @@ class SqliteClient extends KnexClient {
       const upQuery = this.querySeparator() + this.createTable(args.tn, args);
       await this.sqlClient.raw(upQuery);
 
+      // `raw` runs one statement, so each index goes on its own.
+      const softDeleteColumnName = this.softDeleteColumnName(args.columns);
+      for (const column of args.columns) {
+        if (!column.unique || column.pk) continue;
+        for (const statement of this.uniqueIndexStatements(
+          args.tn,
+          column,
+          softDeleteColumnName,
+        )) {
+          await this.sqlClient.raw(statement);
+        }
+      }
+
       //const downStatement = this.sqlClient.schema.dropTable(args.table).toSQL();
       const downStatement = [{ sql: ';' }];
 
@@ -1547,6 +1597,12 @@ class SqliteClient extends KnexClient {
       let upQuery = '';
       let downQuery = '';
 
+      // Columns that will be dropped via `ALTER TABLE ... DROP COLUMN` below —
+      // both the remove path and the change-column path emit a DROP COLUMN.
+      // SQLite refuses to drop a column while a user-created index references it,
+      // so we collect these and drop the dependent indexes first (see below).
+      const droppedColumnNames = new Set<string>();
+
       for (let i = 0; i < args.columns.length; ++i) {
         const oldColumn = find(originalColumns, {
           cn: args.columns[i].cno,
@@ -1566,8 +1622,10 @@ class SqliteClient extends KnexClient {
             args.columns[i],
             downQuery,
           );
+          droppedColumnNames.add(oldColumn?.cn ?? args.columns[i].cn);
         } else if (args.columns[i].altered & 2 || args.columns[i].altered & 8) {
-          // col edit
+          // col edit — alterTableChangeColumn renames the old column and drops it
+          if (oldColumn?.cn) droppedColumnNames.add(oldColumn.cn);
           upQuery += this.alterTableChangeColumn(
             args.table,
             args.columns[i],
@@ -1601,11 +1659,69 @@ class SqliteClient extends KnexClient {
         }
       }
 
+      // A rebuilt column loses its index along with the old column.
+      const softDeleteColumnName = this.softDeleteColumnName(args.columns);
+      for (const column of args.columns) {
+        if (column.pk || column.altered & 4) continue;
+        const oldColumn = find(originalColumns, { cn: column.cno });
+        const rebuilt = column.altered & 2 || column.altered & 8;
+        const added = column.altered & 1 && !rebuilt;
+        if (
+          (column.unique && (rebuilt || added)) ||
+          (!column.unique && oldColumn?.unique && rebuilt)
+        ) {
+          // Tables from before these indexes may already hold duplicates;
+          // those keep going without the index rather than failing the edit.
+          const skipCreate =
+            column.unique &&
+            rebuilt &&
+            oldColumn?.unique &&
+            (await this.hasDuplicateValues(
+              args.table,
+              oldColumn.cn,
+              softDeleteColumnName,
+            ));
+          upQuery += this.uniqueIndexStatements(
+            args.table,
+            column,
+            softDeleteColumnName,
+          )
+            .slice(0, skipCreate ? 1 : undefined)
+            .join(';');
+          upQuery += ';';
+        }
+      }
+
       const pkQuery = this.alterTablePK(
         args.columns,
         args.originalColumns,
         upQuery,
       );
+
+      // SQLite refuses `ALTER TABLE ... DROP COLUMN` (SQLITE_ERROR) while a
+      // user-created index references the column, so drop those indexes first
+      // (mirrors what the Postgres/MySQL clients already do). `origin = 'c'`
+      // keeps implicit UNIQUE/PK autoindexes untouched.
+      if (droppedColumnNames.size) {
+        const dropped = [...droppedColumnNames];
+        const dependentIndexes = await this.sqlClient.raw(
+          `SELECT DISTINCT il.name AS name
+             FROM pragma_index_list(?) il
+             JOIN pragma_index_info(il.name) ii
+            WHERE il.origin = 'c'
+              AND ii.name IN (${dropped.map(() => '?').join(', ')})`,
+          [args.table, ...dropped],
+        );
+        let dropIndexQuery = '';
+        for (const index of dependentIndexes) {
+          dropIndexQuery += this.genQuery(
+            `DROP INDEX IF EXISTS ??;`,
+            [index.name],
+            true,
+          );
+        }
+        upQuery = dropIndexQuery + upQuery;
+      }
 
       const fkCheckEnabled = (
         await this.sqlClient.raw('PRAGMA foreign_keys;')
@@ -2089,6 +2205,79 @@ class SqliteClient extends KnexClient {
     return this.alterTableColumn(t, n, o, existingQuery, 2);
   }
 
+  private async hasDuplicateValues(
+    t: string,
+    cn: string,
+    softDeleteColumnName?: string,
+  ): Promise<boolean> {
+    const qb = this.sqlClient(t)
+      .select(cn)
+      .whereNotNull(cn)
+      .groupBy(cn)
+      .havingRaw('count(*) > 1')
+      .limit(1);
+    if (softDeleteColumnName) {
+      qb.where((w) =>
+        w.whereNull(softDeleteColumnName).orWhere(softDeleteColumnName, 0),
+      );
+    }
+    return (await qb).length > 0;
+  }
+
+  private softDeleteColumnName(columns: any[]): string | undefined {
+    const deletedCol = columns?.find((c) => c.uidt === UITypes.Deleted);
+    return deletedCol?.cn || deletedCol?.column_name;
+  }
+
+  /**
+   * SQLite can't add a constraint to an existing table, so a unique field is a
+   * unique index: partial on a table with a trash column, so trashed rows don't
+   * hold values. A column that is no longer unique only gets the DROP.
+   */
+  private uniqueIndexStatements(
+    t: string,
+    n: any,
+    softDeleteColumnName?: string,
+  ): string[] {
+    let internalMeta = n.internal_meta;
+    if (typeof internalMeta === 'string') {
+      try {
+        internalMeta = JSON.parse(internalMeta);
+      } catch {
+        internalMeta = {};
+      }
+    }
+    const name =
+      internalMeta?.unique_constraint_name ||
+      (n.base_id && n.fk_model_id && n.id
+        ? `uk_${n.base_id}_${n.fk_model_id}_${n.id}`
+        : `uk_${t}_${n.cn}`.replace(/[^a-zA-Z0-9_]/g, '_'));
+    if (n.unique) {
+      n.internal_meta = {
+        ...(internalMeta || {}),
+        unique_constraint_name: name,
+      };
+    }
+
+    const statements = [this.genQuery(`DROP INDEX IF EXISTS ??`, [name], true)];
+    if (!n.unique) return statements;
+
+    statements.push(
+      softDeleteColumnName
+        ? this.genQuery(
+            `CREATE UNIQUE INDEX ?? ON ?? (??) WHERE (?? IS NULL OR ?? = 0)`,
+            [name, t, n.cn, softDeleteColumnName, softDeleteColumnName],
+            true,
+          )
+        : this.genQuery(
+            `CREATE UNIQUE INDEX ?? ON ?? (??)`,
+            [name, t, n.cn],
+            true,
+          ),
+    );
+    return statements;
+  }
+
   createTable(table, args) {
     let query = '';
 
@@ -2122,7 +2311,9 @@ class SqliteClient extends KnexClient {
         shouldSanitize,
       );
       addNewColumnQuery +=
-        n.dtxp && n.dt !== 'text' ? `(${this.genRaw(n.dtxp)})` : '';
+        n.dtxp && n.dt !== 'text'
+          ? `(${this.genRaw(sanitiseDataTypePrecision(n.dtxp))})`
+          : '';
       addNewColumnQuery += n.cdf
         ? ` DEFAULT ${this.genValue(n.cdf)}`
         : !n.rqd
@@ -2156,7 +2347,10 @@ class SqliteClient extends KnexClient {
         [n.cn],
         shouldSanitize,
       );
-      query += n.dtxp && n.dt !== 'text' ? `(${this.genRaw(n.dtxp)})` : '';
+      query +=
+        n.dtxp && n.dt !== 'text'
+          ? `(${this.genRaw(sanitiseDataTypePrecision(n.dtxp))})`
+          : '';
       query += n.cdf ? ` DEFAULT ${this.genValue(n.cdf)}` : ' ';
       query += n.rqd ? ` NOT NULL` : ' ';
       // todo: unique constraint should be added using index
@@ -2168,7 +2362,10 @@ class SqliteClient extends KnexClient {
         [n.cn],
         shouldSanitize,
       );
-      query += n.dtxp && n.dt !== 'text' ? `(${this.genRaw(n.dtxp)})` : '';
+      query +=
+        n.dtxp && n.dt !== 'text'
+          ? `(${this.genRaw(sanitiseDataTypePrecision(n.dtxp))})`
+          : '';
       query += n.cdf
         ? ` DEFAULT ${this.genValue(n.cdf)}`
         : !n.rqd

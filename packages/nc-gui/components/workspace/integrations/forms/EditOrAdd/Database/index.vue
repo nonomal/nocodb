@@ -2,7 +2,15 @@
 import { Form } from 'ant-design-vue'
 import type { SelectHandler } from 'ant-design-vue/es/vc-select/Select'
 import { diff } from 'deep-object-diff'
-import { IntegrationsType, validateAndExtractSSLProp } from 'nocodb-sdk'
+import {
+  IntegrationsType,
+  buildSqlAuthSsl,
+  isSecretRef,
+  isVaultReferenceablePath,
+  sslModeFromConfig,
+  validateAndExtractSSLProp,
+} from 'nocodb-sdk'
+import { defineAsyncComponent } from 'vue'
 import {
   type CertTypes,
   ClientType,
@@ -23,6 +31,9 @@ const props = defineProps<{
 }>()
 
 const emit = defineEmits(['update:open'])
+
+// Define Monaco Editor as an async component
+const MonacoEditor = defineAsyncComponent(() => import('~/components/monaco/Editor.vue'))
 
 const vOpen = useVModel(props, 'open', emit)
 
@@ -50,9 +61,19 @@ const form = ref<typeof Form>()
 
 const { api } = useApi()
 
+const { activeWorkspaceId } = storeToRefs(useWorkspace())
+
 const { $e } = useNuxtApp()
 
 const { t } = useI18n()
+
+const { appInfo } = useGlobal()
+
+const { isUIAllowed } = useRoles()
+
+// Workspace scope needs `integrationManage`, base scope `baseIntegrationCreate`.
+// Base-scope edits are also creator-only; the entry points (canEditIntegration) enforce that.
+const canManageIntegration = computed(() => isUIAllowed(props.baseId ? 'baseIntegrationCreate' : 'integrationManage'))
 
 const creatingSource = ref(false)
 
@@ -84,6 +105,8 @@ const activeIntegrationformState = ref<ProjectCreateForm>(defaultFormState())
 
 const isEnabledSaveChangesBtn = ref(false)
 
+const { blockMssql, showUpgradeToUseMssql, blockOracle, showUpgradeToUseOracle, showEEFeatures } = useEeConfig()
+
 const easterEgg = ref(false)
 
 const easterEggCount = ref(0)
@@ -100,12 +123,35 @@ const maskedPasswordHelp = computed(() => {
   return maskedPassword.value ? 'Re-enter your password to test or update connection' : undefined
 })
 
+const maskedToken = ref<boolean>(false)
+
+const maskedTokenHelp = computed(() => {
+  return maskedToken.value ? 'Re-enter your token to test or update connection' : undefined
+})
+
 const isDisabledSubmitBtn = computed(() => {
   if (isEditMode.value) {
     return !testSuccess.value && !isEnabledSaveChangesBtn.value
   }
   return !testSuccess.value
 })
+
+// A vault-backed credential replaces its plain input.
+const isVaultModeUser = ref(false)
+
+const isVaultModePassword = ref(false)
+
+const isVaultBackedUser = computed(
+  () => isVaultModeUser.value || isSecretRef((formState.value.dataSource.connection as DefaultConnection).user),
+)
+
+const isVaultBackedPassword = computed(
+  () => isVaultModePassword.value || isSecretRef((formState.value.dataSource.connection as DefaultConnection).password),
+)
+
+function setCredential(field: 'user' | 'password', value: string | null) {
+  ;(formState.value.dataSource.connection as DefaultConnection)[field] = value ?? ''
+}
 
 const onEasterEgg = () => {
   easterEggCount.value += 1
@@ -116,6 +162,10 @@ const onEasterEgg = () => {
 
 const clientTypes = computed(() => {
   return _clientTypes.filter((type) => {
+    // MSSQL/Oracle are EE-only — hidden in CE and in community mode; in a normal EE
+    // build they're gated by their paid add-on.
+    if (!showEEFeatures.value && [ClientType.MSSQL, ClientType.ORACLE].includes(type.value)) return false
+
     return (
       ([ClientType.SNOWFLAKE, ClientType.DATABRICKS].includes(type.value) && easterEgg.value) ||
       ![ClientType.SNOWFLAKE, ClientType.DATABRICKS].includes(type.value)
@@ -155,7 +205,9 @@ const validators = computed(() => {
       }
       break
     case ClientType.PG:
-      clientValidations['dataSource.searchPath.0'] = [fieldRequiredValidator()]
+      // Schema is optional for PG — an empty value is treated as undefined on
+      // submit and the connection uses the DB default (public).
+      clientValidations['dataSource.searchPath.0'] = []
       break
   }
 
@@ -165,7 +217,7 @@ const validators = computed(() => {
         required: true,
         message: 'Connection name is required',
       },
-      baseTitleValidator('connection'),
+      baseTitleValidator('general.connection'),
     ],
     'extraParameters': [extraParameterValidator],
     'dataSource.client': [fieldRequiredValidator()],
@@ -176,42 +228,62 @@ const validators = computed(() => {
 const { validate, validateInfos } = useForm(formState, validators)
 
 const onClientChange = () => {
+  // MSSQL is sold as a paid add-on (FEATURE_MSSQL). The backend enforces it on
+  // source create; surface the upgrade prompt here so a blocked user isn't left
+  // to hit a 402 after filling the form. Edit mode is exempt — never nag an
+  // already-connected MSSQL source.
+  if (!isEditMode.value && formState.value.dataSource.client === ClientType.MSSQL && blockMssql.value) {
+    showUpgradeToUseMssql({ triggerSource: 'integrations-mssql' })
+  }
+  // Oracle is sold as a paid add-on (FEATURE_ORACLE), same as MSSQL — surface the
+  // upgrade prompt on selection so a blocked user isn't left to hit a 402.
+  if (!isEditMode.value && formState.value.dataSource.client === ClientType.ORACLE && blockOracle.value) {
+    showUpgradeToUseOracle({ triggerSource: 'integrations-oracle' })
+  }
   formState.value.dataSource = { ..._getDefaultConnectionConfig(formState.value.dataSource.client) }
 }
+
+// Only the modes that resolve to a distinct connection. `Allowed` is the same
+// connection as `Preferred` (pg has no fallback-to-plaintext), and
+// `Required-Identity` cannot be told apart from `Required` in a stored config
+// — verify-ca and verify-full differ only by `checkServerIdentity`, a function.
+const sslModes = [SSLUsage.No, SSLUsage.Preferred, SSLUsage.Required, SSLUsage.RequiredWithCa]
 
 const onSSLModeChange = ((mode: SSLUsage) => {
   if (formState.value.dataSource.client !== ClientType.SQLITE) {
     const connection = formState.value.dataSource.connection as DefaultConnection
-    switch (mode) {
-      case SSLUsage.No:
-        connection.ssl = undefined
-        break
-      case SSLUsage.Allowed:
-        connection.ssl = 'true'
-        break
-      default:
-        connection.ssl = {
-          ca: '',
-          cert: '',
-          key: '',
-        }
-        break
+    const previous: Record<string, any> = (typeof connection.ssl === 'object' && connection.ssl) || {}
+    const base = buildSqlAuthSsl({ sslMode: mode })
+
+    if (!base) {
+      connection.ssl = undefined
+      return
     }
+
+    // Carry the existing material over verbatim rather than through
+    // `buildSqlAuthSsl`'s PEM arguments: `ca`/`cert`/`key` may hold a vault
+    // reference, and `*FilePath` is resolved server-side at connect time.
+    // Neither survives a round trip through plain strings.
+    const next: Record<string, any> = { ...previous, ...base }
+
+    // Picking a non-verifying mode is an explicit request not to verify, so a
+    // CA left over from a stricter mode must not force verification back on.
+    if (mode === SSLUsage.Preferred || mode === SSLUsage.Allowed) {
+      delete next.ca
+      delete next.caFilePath
+    }
+
+    connection.ssl = next
   }
 }) as SelectHandler
 
 const updateSSLUse = (updateActiveIntegrationFormState = false) => {
   if (formState.value.dataSource.client !== ClientType.SQLITE) {
     const connection = formState.value.dataSource.connection as DefaultConnection
-    if (connection.ssl) {
-      if (typeof connection.ssl === 'string') {
-        formState.value.sslUse = SSLUsage.Allowed
-      } else {
-        formState.value.sslUse = SSLUsage.Preferred
-      }
-    } else {
-      formState.value.sslUse = SSLUsage.No
-    }
+    // Derived from the stored config rather than persisted: every mode maps to
+    // a distinct `connection.ssl` shape, so the dropdown always shows what the
+    // connection actually does.
+    formState.value.sslUse = sslModeFromConfig(connection.ssl)
 
     if (updateActiveIntegrationFormState) {
       activeIntegrationformState.value.sslUse = toRaw(formState.value.sslUse)
@@ -245,9 +317,13 @@ const onFileSelect = (key: CertTypes, el?: HTMLInputElement) => {
   })
 }
 
-const sslFilesRequired = computed(
-  () => !!formState.value.sslUse && formState.value.sslUse !== SSLUsage.No && formState.value.sslUse !== SSLUsage.Allowed,
-)
+// Client certificates authenticate US to the server (mutual TLS), so they
+// apply whenever TLS is on — including against an unverified self-signed
+// server, a common mTLS setup.
+const sslFilesRequired = computed(() => !!formState.value.sslUse && formState.value.sslUse !== SSLUsage.No)
+
+// A server CA only means something once the server is actually being verified.
+const sslCaAllowed = computed(() => [SSLUsage.Required, SSLUsage.RequiredWithCa].includes(formState.value.sslUse as SSLUsage))
 
 function getConnectionConfig() {
   const extraParameters = Object.fromEntries(
@@ -267,6 +343,18 @@ const focusInvalidInput = () => {
   form.value?.$el.querySelector('.ant-form-item-explain-error')?.parentNode?.parentNode?.querySelector('input')?.focus()
 }
 
+// PG/MSSQL schema is optional: an empty searchPath (`['']`, `[]`, …) means "use
+// the DB default". Strip it to `undefined` so NEITHER save nor test-connection
+// posts a meaningless value — this form bypasses the integration-merge path, and
+// knex renders `['']` as `set search_path to ""` and `[]` as `set search_path to`,
+// both of which Postgres rejects. Shared so the two call sites can't drift.
+const stripEmptySearchPath = <T extends { searchPath?: any }>(config: T): T => {
+  if (config && !config.searchPath?.filter?.(Boolean).length) {
+    config.searchPath = undefined
+  }
+  return config
+}
+
 const createOrUpdateIntegration = async () => {
   // if it is edit mode and activeIntegration id is not present then return
   if (isEditMode.value && !activeIntegration.value?.id) return
@@ -283,7 +371,7 @@ const createOrUpdateIntegration = async () => {
 
     const connection = getConnectionConfig()
 
-    const config = { ...formState.value.dataSource, connection }
+    const config = stripEmptySearchPath({ ...formState.value.dataSource, connection })
 
     if (!isEditMode.value) {
       await saveIntegration(
@@ -299,14 +387,17 @@ const createOrUpdateIntegration = async () => {
         props.baseId,
       )
     } else {
-      await updateIntegration({
-        id: activeIntegration.value.id,
-        title: formState.value.title,
-        type: IntegrationsType.Database,
-        sub_type: formState.value.dataSource.client,
-        config,
-        is_private: formState.value.is_private,
-      })
+      await updateIntegration(
+        {
+          id: activeIntegration.value.id,
+          title: formState.value.title,
+          type: IntegrationsType.Database,
+          sub_type: formState.value.dataSource.client,
+          config,
+          is_private: formState.value.is_private,
+        },
+        props.baseId,
+      )
     }
   } catch (e: any) {
     message.error(await extractSdkResponseErrorMsg(e))
@@ -327,6 +418,11 @@ function applyConfigFix(fix: any) {
       ...fix.connection,
     },
   }
+
+  // The self-signed fallback rewrites `connection.ssl` to stop verifying the
+  // server. Re-derive the mode so a downgraded connection can't be saved while
+  // the dropdown still claims verification.
+  updateSSLUse()
 }
 
 const testConnectionError = ref()
@@ -354,10 +450,14 @@ const testConnection = async (retry = 0, initialConfig = null, initialError = nu
 
       connection.database = getTestDatabaseName(formState.value.dataSource)!
 
-      const testConnectionConfig = {
+      const testConnectionConfig = stripEmptySearchPath({
         ...formState.value.dataSource,
         connection,
-      }
+        // Vault references are resolved for this workspace.
+        fk_workspace_id: activeWorkspaceId.value,
+        // Lets the server restore a vault secret id masked below owner.
+        ...(isEditMode.value && activeIntegration.value?.id ? { fk_edited_integration_id: activeIntegration.value.id } : {}),
+      })
 
       const result = await api.utils.testConnection(testConnectionConfig)
 
@@ -500,6 +600,14 @@ const onFocusPassword = () => {
   }
 }
 
+const onFocusToken = () => {
+  if (maskedToken.value) {
+    const connection = formState.value.dataSource.connection as DatabricksConnection
+    connection.token = ''
+    maskedToken.value = false
+  }
+}
+
 // reset test status on config change
 watch(
   formState,
@@ -525,7 +633,7 @@ onMounted(async () => {
   } else {
     if (!activeIntegration.value) return
 
-    const definedParameters = ['host', 'port', 'user', 'password', 'database']
+    const definedParameters = ['host', 'port', 'user', 'password', 'token', 'database', 'ssl']
 
     const tempParameters = Object.entries(activeIntegration.value.config.connection)
       .filter(([key]) => !definedParameters.includes(key))
@@ -539,9 +647,23 @@ onMounted(async () => {
       is_private: activeIntegration.value?.is_private,
     }
 
+    // Ensure a schema-aware connection always exposes an (editable) schema field
+    // when editing — a stored config with no searchPath would otherwise hide it,
+    // leaving no way to set/change the schema on an existing connection.
+    if ([ClientType.PG, ClientType.MSSQL].includes(formState.value.dataSource.client) && !formState.value.dataSource.searchPath) {
+      formState.value.dataSource.searchPath = ['']
+    }
+
     if (formState.value.dataSource?.connection?.password === null) {
       maskedPassword.value = true
       formState.value.dataSource.connection.password = '*'.repeat(8)
+    }
+
+    // The server masks the token as null; the placeholder is restored on save.
+    const databricksConnection = formState.value.dataSource?.connection as DatabricksConnection | undefined
+    if (databricksConnection?.token === null) {
+      maskedToken.value = true
+      databricksConnection.token = '*'.repeat(8)
     }
 
     activeIntegrationformState.value = JSON.parse(JSON.stringify(formState.value))
@@ -572,7 +694,7 @@ watch(
 
 <template>
   <div v-if="activeIntegration" class="h-full">
-    <div class="p-4 w-full flex items-center justify-between gap-3 border-b-1 border-gray-200">
+    <div class="p-4 w-full flex items-center justify-between gap-3 border-b-1 border-nc-border-gray-medium">
       <div class="flex-1 flex items-center gap-3">
         <NcButton
           v-if="!isEditMode && !isFromIntegrationPage"
@@ -584,7 +706,7 @@ watch(
         </NcButton>
         <div
           v-if="activeIntegrationIcon"
-          class="h-8 w-8 flex items-center justify-center children:flex-none bg-gray-200 rounded-lg"
+          class="h-8 w-8 flex items-center justify-center children:flex-none bg-nc-bg-gray-medium rounded-lg"
         >
           <component :is="activeIntegrationIcon" class="!stroke-transparent w-4 h-4" />
         </div>
@@ -593,7 +715,7 @@ watch(
       </div>
       <div class="flex items-center gap-3">
         <div class="w-[15px] h-[15px] cursor-pointer" @dblclick="onEasterEgg"></div>
-        <NcTooltip :disabled="!testConnectionError">
+        <NcTooltip v-if="canManageIntegration" :disabled="!testConnectionError">
           <template #title>
             {{ testConnectionError }}
           </template>
@@ -604,7 +726,7 @@ watch(
             class="nc-extdb-btn-test-connection"
             :class="{ 'pointer-events-none': testSuccess }"
             :loading="testingConnection"
-            :disabled="isLoading || maskedPassword"
+            :disabled="isLoading || maskedPassword || maskedToken"
             icon-position="right"
             @click="testConnection()"
           >
@@ -620,6 +742,7 @@ watch(
         </NcTooltip>
 
         <NcButton
+          v-if="canManageIntegration"
           size="small"
           type="primary"
           :disabled="isDisabledSubmitBtn || isLoading"
@@ -630,7 +753,7 @@ watch(
           {{ pageMode === IntegrationsPageMode.ADD ? 'Create connection' : 'Update connection' }}
         </NcButton>
         <NcButton size="small" type="text" @click="vOpen = false">
-          <GeneralIcon icon="close" class="text-gray-600" />
+          <GeneralIcon icon="close" class="text-nc-content-gray-subtle2" />
         </NcButton>
       </div>
     </div>
@@ -638,7 +761,7 @@ watch(
     <div class="h-[calc(100%_-_66px)] flex">
       <div class="nc-edit-or-add-integration-left-panel nc-scrollbar-thin relative">
         <div class="w-full gap-8 max-w-[768px]">
-          <div class="nc-edit-or-add-connection bg-white relative flex flex-col justify-center gap-2 w-full">
+          <div class="nc-edit-or-add-connection bg-nc-bg-default relative flex flex-col justify-center gap-2 w-full">
             <a-form
               ref="form"
               :model="formState"
@@ -646,13 +769,14 @@ watch(
               name="external-base-create-form"
               layout="vertical"
               class="flex flex-col gap-8"
+              :class="{ 'nc-form-read-only': !canManageIntegration }"
             >
               <div class="nc-form-section">
-                <div class="nc-form-section-title">General</div>
+                <div class="nc-form-section-title">{{ $t('general.general') }}</div>
                 <div class="nc-form-section-body">
                   <a-row :gutter="24">
                     <a-col :span="12">
-                      <a-form-item label="Connection name" v-bind="validateInfos.title">
+                      <a-form-item :label="$t('labels.connectionName')" v-bind="validateInfos.title">
                         <a-input v-model:value="formState.title" />
                       </a-form-item>
                     </a-col>
@@ -662,18 +786,21 @@ watch(
 
               <div class="nc-form-section">
                 <div class="flex items-center justify-between">
-                  <div class="nc-form-section-title">Connection details</div>
+                  <div class="nc-form-section-title">{{ $t('labels.connectionDetailsSection') }}</div>
 
                   <!-- Use Connection URL -->
                   <NcDropdown
-                    v-if="![ClientType.SQLITE, ClientType.SNOWFLAKE, ClientType.DATABRICKS].includes(formState.dataSource.client)"
+                    v-if="
+                      canManageIntegration &&
+                      ![ClientType.SQLITE, ClientType.SNOWFLAKE, ClientType.DATABRICKS].includes(formState.dataSource.client)
+                    "
                     v-model:visible="importURLDlg"
                     placement="bottomRight"
                   >
                     <NcButton
                       type="text"
                       size="small"
-                      class="nc-extdb-btn-import-url !rounded-md !px-2 flex-none -my-1.5"
+                      class="nc-extdb-btn-import-url !rounded-md !px-2 flex-none -my-1.5 -mr-2"
                       @click.stop="importURLDlg = true"
                     >
                       <div class="flex items-center gap-2">
@@ -683,8 +810,8 @@ watch(
                     </NcButton>
                     <template #overlay>
                       <div class="p-4 w-[448px] flex flex-col gap-3">
-                        <div class="text-sm text-gray-700">
-                          Auto populate connection configuration using database connection URL
+                        <div class="text-sm text-nc-content-gray-subtle">
+                          {{ $t('msg.info.autoPopulateConnectionFromUrl') }}
                         </div>
 
                         <a-textarea
@@ -710,7 +837,7 @@ watch(
                           >
                             {{ $t('general.cancel') }}</NcButton
                           >
-                          <NcButton size="small" @click="handleImportURL"> Import</NcButton>
+                          <NcButton size="small" @click="handleImportURL"> {{ $t('general.import') }}</NcButton>
                         </div>
                       </div>
                     </template>
@@ -743,7 +870,7 @@ watch(
                         >
                           <a-input
                             v-model:value="(formState.dataSource.connection as SQLiteConnection).connection.filename"
-                            placeholder="Enter absolute file path"
+                            :placeholder="$t('placeholder.enterAbsoluteFilePath')"
                           />
                         </a-form-item>
                       </a-col>
@@ -792,7 +919,7 @@ watch(
                     <a-row :gutter="24">
                       <a-col :span="12">
                         <!-- Warehouse -->
-                        <a-form-item label="Warehouse" v-bind="validateInfos['dataSource.connection.warehouse']">
+                        <a-form-item :label="$t('labels.warehouse')" v-bind="validateInfos['dataSource.connection.warehouse']">
                           <a-input
                             v-model:value="(formState.dataSource.connection as SnowflakeConnection).warehouse"
                             class="nc-extdb-host-database"
@@ -813,7 +940,7 @@ watch(
                     <a-row :gutter="24">
                       <a-col :span="12">
                         <!-- Schema -->
-                        <a-form-item label="Schema" v-bind="validateInfos['dataSource.connection.schema']">
+                        <a-form-item :label="$t('labels.schema')" v-bind="validateInfos['dataSource.connection.schema']">
                           <a-input
                             v-model:value="(formState.dataSource.connection as SnowflakeConnection).schema"
                             class="nc-extdb-host-database"
@@ -826,15 +953,19 @@ watch(
                   <template v-else-if="formState.dataSource.client === ClientType.DATABRICKS">
                     <a-row :gutter="24">
                       <a-col :span="12">
-                        <a-form-item label="Token" v-bind="validateInfos['dataSource.connection.token']">
+                        <a-form-item :label="$t('labels.token')" v-bind="validateInfos['dataSource.connection.token']">
+                          <template #help>
+                            <div class="text-xs text-warning mt-1">{{ maskedTokenHelp }}</div>
+                          </template>
                           <a-input
                             v-model:value="(formState.dataSource.connection as DatabricksConnection).token"
                             class="nc-extdb-host-token"
+                            @focus="onFocusToken"
                           />
                         </a-form-item>
                       </a-col>
                       <a-col :span="12">
-                        <a-form-item label="Host" v-bind="validateInfos['dataSource.connection.host']">
+                        <a-form-item :label="$t('labels.host')" v-bind="validateInfos['dataSource.connection.host']">
                           <a-input
                             v-model:value="(formState.dataSource.connection as DatabricksConnection).host"
                             class="nc-extdb-host-address"
@@ -844,7 +975,7 @@ watch(
                     </a-row>
                     <a-row :gutter="24">
                       <a-col :span="12">
-                        <a-form-item label="Path" v-bind="validateInfos['dataSource.connection.path']">
+                        <a-form-item :label="$t('labels.path')" v-bind="validateInfos['dataSource.connection.path']">
                           <a-input
                             v-model:value="(formState.dataSource.connection as DatabricksConnection).path"
                             class="nc-extdb-host-path"
@@ -852,7 +983,7 @@ watch(
                         </a-form-item>
                       </a-col>
                       <a-col :span="12">
-                        <a-form-item label="Database" v-bind="validateInfos['dataSource.connection.database']">
+                        <a-form-item :label="$t('labels.database')" v-bind="validateInfos['dataSource.connection.database']">
                           <a-input
                             v-model:value="(formState.dataSource.connection as DatabricksConnection).database"
                             :placeholder="`${$t('labels.database')} ${$t('general.name').toLowerCase()}`"
@@ -863,7 +994,7 @@ watch(
                     </a-row>
                     <a-row :gutter="24">
                       <a-col :span="12">
-                        <a-form-item label="Schema" v-bind="validateInfos['dataSource.connection.schema']">
+                        <a-form-item :label="$t('labels.schema')" v-bind="validateInfos['dataSource.connection.schema']">
                           <a-input
                             v-model:value="(formState.dataSource.connection as DatabricksConnection).schema"
                             class="nc-extdb-host-schema"
@@ -902,8 +1033,17 @@ watch(
                         <!-- Username -->
                         <a-form-item :label="$t('labels.username')" v-bind="validateInfos['dataSource.connection.user']">
                           <a-input
+                            v-if="!isVaultBackedUser"
                             v-model:value="(formState.dataSource.connection as DefaultConnection).user"
                             class="nc-extdb-host-user"
+                          />
+                          <WorkspaceIntegrationsVaultSecretField
+                            v-if="isEeUI && isVaultReferenceablePath(['connection', 'user'])"
+                            :value="(formState.dataSource.connection as DefaultConnection).user"
+                            field-key="user"
+                            :label="$t('labels.username')"
+                            @update:value="(value) => setCredential('user', value)"
+                            @update:vault-mode="(mode) => (isVaultModeUser = mode)"
                           />
                         </a-form-item>
                       </a-col>
@@ -914,9 +1054,18 @@ watch(
                             <div class="text-xs text-warning mt-1">{{ maskedPasswordHelp }}</div>
                           </template>
                           <a-input-password
+                            v-if="!isVaultBackedPassword"
                             v-model:value="(formState.dataSource.connection as DefaultConnection).password"
                             class="nc-extdb-host-password"
                             @focus="onFocusPassword"
+                          />
+                          <WorkspaceIntegrationsVaultSecretField
+                            v-if="isEeUI && isVaultReferenceablePath(['connection', 'password'])"
+                            :value="(formState.dataSource.connection as DefaultConnection).password"
+                            field-key="password"
+                            :label="$t('labels.password')"
+                            @update:value="(value) => setCredential('password', value)"
+                            @update:vault-mode="(mode) => (isVaultModePassword = mode)"
                           />
                         </a-form-item>
                       </a-col>
@@ -936,11 +1085,14 @@ watch(
                       <a-col :span="12">
                         <!-- Schema name -->
                         <a-form-item
-                          v-if="[ClientType.PG].includes(formState.dataSource.client) && formState.dataSource.searchPath"
+                          v-if="
+                            [ClientType.PG, ClientType.MSSQL].includes(formState.dataSource.client) &&
+                            formState.dataSource.searchPath
+                          "
                           :label="$t('labels.schemaName')"
                           v-bind="validateInfos['dataSource.searchPath.0']"
                         >
-                          <a-input v-model:value="formState.dataSource.searchPath[0]" />
+                          <a-input v-model:value="formState.dataSource.searchPath[0]" data-testid="nc-extdb-schema-name" />
                         </a-form-item>
                       </a-col>
                     </a-row>
@@ -955,16 +1107,18 @@ watch(
                         <!-- Extra connection parameters -->
                         <a-form-item
                           class="nc-form-extra-connectin-parameters mb-2"
-                          label="Connection parameters"
+                          :label="$t('labels.connectionParameters')"
                           v-bind="validateInfos.extraParameters"
                         >
                           <div class="flex flex-col gap-3">
                             <div v-for="(item, index) of formState.extraParameters" :key="index">
                               <a-row :gutter="24">
-                                <a-col :span="12"><a-input v-model:value="item.key" placeholder="Key" /> </a-col>
+                                <a-col :span="12"
+                                  ><a-input v-model:value="item.key" :placeholder="$t('placeholder.key')" />
+                                </a-col>
                                 <a-col :span="12">
                                   <div class="flex gap-2">
-                                    <a-input v-model:value="item.value" placeholder="Value" />
+                                    <a-input v-model:value="item.value" :placeholder="$t('placeholder.value')" />
 
                                     <NcButton type="text" size="small" @click="removeParam(index)">
                                       <GeneralIcon icon="delete" class="flex-none text-gray-500" />
@@ -978,7 +1132,7 @@ watch(
                               <NcButton size="small" type="secondary" class="" @click="addNewParam">
                                 <div class="flex items-center">
                                   <GeneralIcon icon="plus" />
-                                  Add
+                                  {{ $t('general.add') }}
                                 </div>
                               </NcButton>
                             </div>
@@ -1006,22 +1160,22 @@ watch(
                           class="nc-form-section-title cursor-pointer"
                           @click="handleUpdateUseSslExpannsionPanel(!useSslExpansionPanel.length)"
                         >
-                          Use SSL
+                          {{ $t('labels.useSsl') }}
                         </div>
                       </div>
                     </template>
 
-                    <div class="border-1 border-gray-200 rounded-lg p-3">
+                    <div class="border-1 border-nc-border-gray-medium rounded-lg p-3">
                       <a-row :gutter="24">
                         <a-col :span="12">
-                          <a-form-item label="SSL mode">
+                          <a-form-item :label="$t('labels.sslMode')">
                             <NcSelect
                               v-model:value="formState.sslUse"
                               class="nc-select-shadow"
                               dropdown-class-name="nc-dropdown-ssl-mode"
                               @select="onSSLModeChange"
                             >
-                              <a-select-option v-for="opt in Object.values(SSLUsage)" :key="opt" :value="opt">
+                              <a-select-option v-for="opt in sslModes" :key="opt" :value="opt">
                                 <div class="w-full flex gap-2 items-center">
                                   <div class="flex-1">
                                     {{ opt }}
@@ -1042,11 +1196,7 @@ watch(
 
                       <a-row :gutter="24">
                         <a-col :span="24">
-                          <a-form-item
-                            v-if="formState.sslUse && ![SSLUsage.No, SSLUsage.Allowed].includes(formState.sslUse)"
-                            label="SSL keys"
-                            class="!mt-3"
-                          >
+                          <a-form-item v-if="sslFilesRequired" :label="$t('labels.sslKeys')" class="!mt-3">
                             <div class="flex gap-2 w-full">
                               <NcTooltip placement="top">
                                 <!-- Select .cert file -->
@@ -1090,7 +1240,7 @@ watch(
                                 <NcButton
                                   size="small"
                                   type="secondary"
-                                  :disabled="!sslFilesRequired"
+                                  :disabled="!sslCaAllowed"
                                   class="shadow !w-[90px]"
                                   @click="caFileInput?.click()"
                                 >
@@ -1172,7 +1322,7 @@ watch(
                       class="!-ml-1.5"
                       @click="handleUpdateAdvancedOptionsExpansionPanel(!advancedOptionsExpansionPanel.length)"
                     >
-                      <div class="nc-form-section-title">Advanced options</div>
+                      <div class="nc-form-section-title">{{ $t('labels.advancedOptions') }}</div>
 
                       <GeneralIcon
                         icon="chevronDown"
@@ -1187,9 +1337,16 @@ watch(
                     </template>
 
                     <div class="flex flex-col gap-2">
-                      <div>Edit Connection JSON</div>
-                      <div class="border-1 border-gray-200 !rounded-lg shadow-sm overflow-hidden">
-                        <MonacoEditor v-model="customJsonFormState" class="nc-connection-json-editor h-[400px] w-full" />
+                      <div>{{ $t('activity.editConnJson') }}</div>
+                      <div class="border-1 border-nc-border-gray-medium !rounded-lg shadow-sm overflow-hidden">
+                        <Suspense>
+                          <template #default>
+                            <MonacoEditor v-model="customJsonFormState" class="nc-connection-json-editor h-[400px] w-full" />
+                          </template>
+                          <template #fallback>
+                            <MonacoLoading class="h-[400px] w-full" />
+                          </template>
+                        </Suspense>
                       </div>
                     </div>
                   </a-collapse-panel>
@@ -1201,13 +1358,13 @@ watch(
           </div>
         </div>
         <general-overlay :model-value="isLoading" inline transition class="!bg-opacity-15">
-          <div class="flex items-center justify-center h-full w-full !bg-white !bg-opacity-85 z-1000">
+          <div class="flex items-center justify-center h-full w-full !bg-nc-bg-default !bg-opacity-85 z-1000">
             <a-spin size="large" />
           </div>
         </general-overlay>
       </div>
       <div class="nc-edit-or-add-integration-right-panel">
-        <template v-if="isEeUI">
+        <template v-if="appInfo.isCloud && !appInfo.isOnPrem">
           <DashboardSettingsDataSourcesInfo varient="new" />
           <NcDivider />
         </template>
@@ -1219,6 +1376,18 @@ watch(
 </template>
 
 <style lang="scss" scoped>
+// ant-design-vue 3 has no form-level `disabled`, so neutralise the controls here.
+.nc-form-read-only {
+  :deep(.ant-input),
+  :deep(.ant-input-affix-wrapper),
+  :deep(.ant-input-number),
+  :deep(.ant-select),
+  :deep(.ant-switch),
+  :deep(.nc-connection-json-editor) {
+    @apply pointer-events-none opacity-70;
+  }
+}
+
 :deep(.ant-collapse-header) {
   @apply !-mt-4 !p-0 flex items-center !cursor-default children:first:flex;
 }
@@ -1263,16 +1432,6 @@ watch(
     }
   }
 
-  .nc-form-section {
-    @apply flex flex-col gap-3;
-  }
-  .nc-form-section-title {
-    @apply text-sm font-bold text-gray-800;
-  }
-  .nc-form-section-body {
-    @apply flex flex-col gap-3;
-  }
-
   .nc-connection-json-editor {
     @apply min-h-[300px] max-h-[600px];
     resize: vertical;
@@ -1280,16 +1439,16 @@ watch(
   }
 
   :deep(.ant-form-item-label > label.ant-form-item-required:after) {
-    @apply content-['*'] inline-block text-inherit text-red-500 ml-1;
+    @apply content-['*'] inline-block text-inherit text-nc-content-red-medium ml-1;
   }
 
   .nc-form-extra-connectin-parameters {
     :deep(.ant-input) {
       &:not(:hover):not(:focus):not(:disabled) {
-        @apply !shadow-default !border-gray-200;
+        @apply !shadow-default !border-nc-border-gray-medium;
       }
       &:hover:not(:focus):not(:disabled) {
-        @apply !border-gray-200 !shadow-hover;
+        @apply !border-nc-border-gray-medium !shadow-hover;
       }
       &:focus {
         @apply !shadow-selected !ring-0;
@@ -1327,10 +1486,10 @@ watch(
     &:not(.ant-form-item-has-error) {
       &:not(:has(.ant-input-password)) .ant-input {
         &:not(:hover):not(:focus):not(:disabled) {
-          @apply shadow-default border-gray-200;
+          @apply shadow-default border-nc-border-gray-medium;
         }
         &:hover:not(:focus):not(:disabled) {
-          @apply border-gray-200 shadow-hover;
+          @apply border-nc-border-gray-medium shadow-hover;
         }
         &:focus {
           @apply shadow-selected ring-0;
@@ -1339,10 +1498,10 @@ watch(
       .ant-input-number,
       .ant-input-affix-wrapper.ant-input-password {
         &:not(:hover):not(:focus-within):not(:disabled) {
-          @apply shadow-default border-gray-200;
+          @apply shadow-default border-nc-border-gray-medium;
         }
         &:hover:not(:focus-within):not(:disabled) {
-          @apply border-gray-200 shadow-hover;
+          @apply border-nc-border-gray-medium shadow-hover;
         }
         &:focus-within {
           @apply shadow-selected ring-0;

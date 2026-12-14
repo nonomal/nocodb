@@ -1,4 +1,4 @@
-import { nanoid } from 'nanoid';
+import { customAlphabet } from 'nanoid';
 import type { ApiTokenType } from 'nocodb-sdk';
 import {
   CacheDelDirection,
@@ -11,6 +11,11 @@ import Noco from '~/Noco';
 import NocoCache from '~/cache/NocoCache';
 import { NcError } from '~/helpers/catchError';
 
+const generateToken = customAlphabet(
+  'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789',
+  40,
+);
+
 export default class ApiToken implements ApiTokenType {
   id?: string;
   fk_workspace_id?: string;
@@ -22,16 +27,22 @@ export default class ApiToken implements ApiTokenType {
   token?: string;
   expiry?: string;
   enabled?: boolean;
+  // JSON-encoded array of IPv4/IPv6 addresses and CIDR ranges. Null/empty =
+  // unrestricted. Enforced in the EE authtoken strategy.
+  ip_allowlist?: string | null;
 
   constructor(audit: Partial<ApiToken | ApiTokenType>) {
     Object.assign(this, audit);
   }
 
+  // Legacy token path: persists the token as-issued (plaintext) and is kept for
+  // backward-compatible lookup of pre-existing tokens. Newer tokens are no
+  // longer stored in plaintext, so this is intentional — not an oversight.
   public static async insert(
     apiToken: Partial<ApiToken>,
     ncMeta = Noco.ncMeta,
   ) {
-    const token = nanoid(40);
+    const token = generateToken();
     await ncMeta.metaInsert2(
       RootScopes.ROOT,
       RootScopes.ROOT,
@@ -41,11 +52,16 @@ export default class ApiToken implements ApiTokenType {
         token,
         fk_user_id: apiToken.fk_user_id,
         fk_sso_client_id: apiToken.fk_sso_client_id ?? null,
+        // Persist the base scope when the token is minted through a
+        // base-scoped endpoint. `null` means account-wide (the account-level
+        // /api/v1/tokens endpoint), which keeps existing tokens working.
+        base_id: apiToken.base_id ?? null,
       },
       true,
     );
     return this.getByToken(token).then(async (apiToken) => {
       await NocoCache.appendToList(
+        'root',
         CacheScope.API_TOKEN,
         [],
         `${CacheScope.API_TOKEN}:${token}`,
@@ -54,19 +70,33 @@ export default class ApiToken implements ApiTokenType {
     });
   }
 
+  // Columns returned by list endpoints — intentionally excludes the raw
+  // `token` secret. The full token is only ever returned at creation time.
+  private static readonly LIST_FIELDS = [
+    'id',
+    'description',
+    'fk_user_id',
+    'fk_sso_client_id',
+    'base_id',
+    'token_prefix',
+    'expiry',
+    'enabled',
+    'ip_allowlist',
+    'last_used_at',
+    'created_at',
+    'updated_at',
+  ];
+
   static async list(userId: string, ncMeta = Noco.ncMeta) {
-    // let tokens = await NocoCache.getList(CacheScope.API_TOKEN, []);
-    // if (!tokens.length) {
     const tokens = await ncMeta.metaList2(
       RootScopes.ROOT,
       RootScopes.ROOT,
       MetaTable.API_TOKENS,
       {
         condition: { fk_user_id: userId },
+        fields: this.LIST_FIELDS,
       },
     );
-    // await NocoCache.setList(CacheScope.API_TOKEN, [], tokens);
-    // }
     return tokens?.map((t) => this.castType(t));
   }
 
@@ -80,6 +110,7 @@ export default class ApiToken implements ApiTokenType {
           fk_user_id: userId,
           fk_sso_client_id: null,
         },
+        fields: this.LIST_FIELDS,
       },
     );
     return tokens?.map((t) => this.castType(t));
@@ -88,9 +119,11 @@ export default class ApiToken implements ApiTokenType {
   static async delete(tokenId: string, ncMeta = Noco.ncMeta) {
     const tokenData = await this.get(tokenId, ncMeta);
     await NocoCache.deepDel(
+      'root',
       `${CacheScope.API_TOKEN}:${tokenData.id}`,
       CacheDelDirection.CHILD_TO_PARENT,
     );
+    await NocoCache.del('root', `${CacheScope.API_TOKEN}:${tokenData.token}`);
     return await ncMeta.metaDelete(
       RootScopes.ROOT,
       RootScopes.ROOT,
@@ -99,10 +132,34 @@ export default class ApiToken implements ApiTokenType {
     );
   }
 
+  static async deleteByUser(userId: string, ncMeta = Noco.ncMeta) {
+    const tokens = await this.list(userId, ncMeta);
+    for (const token of tokens) {
+      await this.delete(token.id, ncMeta);
+    }
+  }
+
+  // Remove tokens confined to a base (base_id set at creation) so a hard-deleted
+  // base leaves no token pointing at it.
+  static async deleteByBaseId(baseId: string, ncMeta = Noco.ncMeta) {
+    const tokens = await ncMeta.metaList2(
+      RootScopes.ROOT,
+      RootScopes.ROOT,
+      MetaTable.API_TOKENS,
+      {
+        condition: { base_id: baseId },
+      },
+    );
+    for (const token of tokens) {
+      await this.delete(token.id, ncMeta);
+    }
+  }
+
   static async getByToken(token, ncMeta = Noco.ncMeta) {
     let data =
       token &&
       (await NocoCache.get(
+        'root',
         `${CacheScope.API_TOKEN}:${token}`,
         CacheGetType.TYPE_OBJECT,
       ));
@@ -113,7 +170,7 @@ export default class ApiToken implements ApiTokenType {
         MetaTable.API_TOKENS,
         { token },
       );
-      await NocoCache.set(`${CacheScope.API_TOKEN}:${token}`, data);
+      await NocoCache.set('root', `${CacheScope.API_TOKEN}:${token}`, data);
     }
     return data && this.castType(data);
   }
@@ -156,12 +213,14 @@ export default class ApiToken implements ApiTokenType {
       fk_user_id,
       includeUnmappedToken = false,
       ssoClientId,
+      tokenIds,
     }: {
       limit: number;
       offset: number;
       fk_user_id?: string;
       includeUnmappedToken: boolean;
       ssoClientId?: string;
+      tokenIds?: string[];
     },
     ncMeta = Noco.ncMeta,
   ) {
@@ -171,13 +230,17 @@ export default class ApiToken implements ApiTokenType {
       .limit(limit)
       .select(
         `${MetaTable.API_TOKENS}.id`,
-        `${MetaTable.API_TOKENS}.token`,
         `${MetaTable.API_TOKENS}.description`,
         `${MetaTable.API_TOKENS}.fk_user_id`,
         `${MetaTable.API_TOKENS}.fk_sso_client_id`,
         `${MetaTable.API_TOKENS}.base_id`,
         `${MetaTable.API_TOKENS}.created_at`,
         `${MetaTable.API_TOKENS}.updated_at`,
+        `${MetaTable.API_TOKENS}.token_prefix`,
+        `${MetaTable.API_TOKENS}.expiry`,
+        `${MetaTable.API_TOKENS}.enabled`,
+        `${MetaTable.API_TOKENS}.ip_allowlist`,
+        `${MetaTable.API_TOKENS}.last_used_at`,
       )
       .select(
         ncMeta
@@ -188,6 +251,10 @@ export default class ApiToken implements ApiTokenType {
           )
           .as('created_by'),
       );
+
+    if (tokenIds) {
+      queryBuilder.whereIn(`${MetaTable.API_TOKENS}.id`, tokenIds);
+    }
 
     if (fk_user_id) {
       queryBuilder.where(`${MetaTable.API_TOKENS}.fk_user_id`, fk_user_id);
@@ -202,6 +269,8 @@ export default class ApiToken implements ApiTokenType {
     if (includeUnmappedToken) {
       queryBuilder.orWhereNull(`${MetaTable.API_TOKENS}.fk_user_id`);
     }
+
+    queryBuilder.orderBy(`${MetaTable.API_TOKENS}.created_at`, 'desc');
 
     return queryBuilder;
   }
@@ -244,10 +313,11 @@ export default class ApiToken implements ApiTokenType {
 
       // Clear cache
       await NocoCache.deepDel(
+        'root',
         `${CacheScope.API_TOKEN}:${token.id}`,
         CacheDelDirection.CHILD_TO_PARENT,
       );
-      await NocoCache.del(`${CacheScope.API_TOKEN}:${token.token}`);
+      await NocoCache.del('root', `${CacheScope.API_TOKEN}:${token.token}`);
     }
 
     return tokens?.length || 0;

@@ -16,12 +16,12 @@ const showSidebarBtn = computed(() => !(isMobileMode.value && !activeViewTitleOr
 
 <template>
   <div
-    class="flex items-center nc-sidebar-header w-full border-b-1 border-gray-200 group md:(px-2 py-1.2) xs:(px-1 py-1)"
+    class="flex items-center nc-sidebar-header w-full border-b-1 border-nc-border-gray-medium group md:(px-2 py-1.2) xs:(px-1 py-1)"
     :data-workspace-title="activeWorkspace?.title"
     style="height: var(--topbar-height)"
   >
     <div v-if="!isWorkspacesLoading" class="flex flex-row items-center w-full">
-      <div>Bases</div>
+      <div>{{ $t('objects.projects') }}</div>
 
       <div class="flex flex-grow min-w-1"></div>
 
@@ -49,9 +49,9 @@ const showSidebarBtn = computed(() => !(isMobileMode.value && !activeViewTitleOr
             <GeneralIcon
               v-else
               icon="doubleLeftArrow"
-              class="duration-150 transition-all !text-lg -mt-0.5 !text-nc-content-gray-muted bg-opacity-50"
+              class="duration-150 transition-all !text-lg -mt-0.5 !text-nc-content-gray-muted bg-opacity-50 transform rtl:rotate-180"
               :class="{
-                'transform rotate-180': !isLeftSidebarOpen,
+                'rotate-180 rtl:rotate-0': !isLeftSidebarOpen,
               }"
             />
           </div>

@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import type { KanbanType } from 'nocodb-sdk'
-import { UITypes } from 'nocodb-sdk'
+import { isKanbanStackableColumn } from 'nocodb-sdk'
 import type { SelectProps } from 'ant-design-vue'
 
 provide(IsKanbanInj, ref(true))
@@ -20,9 +20,11 @@ const isToolbarIconMode = inject(
 
 const { fields, loadViewColumns, metaColumnById } = useViewColumnsOrThrow(activeView, meta)
 
+const { isPg } = useBase()
+
 const { kanbanMetaData, updateKanbanMeta, groupingField } = useKanbanViewStoreOrThrow()
 
-const { addUndo, defineViewScope } = useUndoRedo()
+const { newStackFieldOptions, isCreatingStackField, createStackField, showStackFieldInView } = useKanbanStackField()
 
 const open = ref(false)
 
@@ -47,19 +49,14 @@ const updateGroupingField = async (v: string) => {
 const groupingFieldColumnId = computed({
   get: () => kanbanMetaData.value.fk_grp_col_id,
   set: async (val) => {
-    if (val) {
-      addUndo({
-        undo: {
-          fn: await updateGroupingField,
-          args: [kanbanMetaData.value.fk_grp_col_id],
-        },
-        redo: {
-          fn: await updateGroupingField,
-          args: [val],
-        },
-        scope: defineViewScope({ view: activeView.value }),
-      })
-
+    if (isKanbanNewStackFieldValue(val)) {
+      const column = await createStackField(meta.value, val)
+      if (!column?.id) return
+      await updateGroupingField(column.id)
+      // New fields start hidden in existing views; show it so the cards match their stacks
+      await showStackFieldInView(meta.value, activeView.value?.id, column.id)
+      await loadViewColumns()
+    } else if (val) {
       await updateGroupingField(val)
     }
   },
@@ -69,6 +66,7 @@ const updateHideEmptyStack = async (v: boolean) => {
   const payload = {
     ...parseProp(kanbanMetaData.value?.meta),
     hide_empty_stack: v,
+    ...(v ? { auto_collapse_empty_stack: false } : {}),
   }
   await updateKanbanMeta({
     meta: payload,
@@ -76,26 +74,26 @@ const updateHideEmptyStack = async (v: boolean) => {
   ;(activeView.value?.view as KanbanType).meta = payload
 }
 
-const isLoading = ref<'hideEmptyStack' | null>(null)
+const updateAutoCollapseEmptyStack = async (v: boolean) => {
+  const payload = {
+    ...parseProp(kanbanMetaData.value?.meta),
+    auto_collapse_empty_stack: v,
+    ...(v ? { hide_empty_stack: false } : {}),
+  }
+  await updateKanbanMeta({
+    meta: payload,
+  })
+  ;(activeView.value?.view as KanbanType).meta = payload
+}
+
+const isLoading = ref<'hideEmptyStack' | 'autoCollapseEmptyStack' | null>(null)
+
+const readMetaFlag = (key: 'hide_empty_stack' | 'auto_collapse_empty_stack') => !!parseProp(kanbanMetaData.value?.meta)[key]
 
 const hideEmptyStack = computed({
-  get: () => {
-    return parseProp(kanbanMetaData.value?.meta).hide_empty_stack || false
-  },
+  get: () => readMetaFlag('hide_empty_stack'),
   set: async (val: boolean) => {
     isLoading.value = 'hideEmptyStack'
-
-    addUndo({
-      undo: {
-        fn: updateHideEmptyStack,
-        args: [hideEmptyStack.value],
-      },
-      redo: {
-        fn: updateHideEmptyStack,
-        args: [val],
-      },
-      scope: defineViewScope({ view: activeView.value }),
-    })
 
     await updateHideEmptyStack(val)
 
@@ -103,9 +101,23 @@ const hideEmptyStack = computed({
   },
 })
 
-const singleSelectFieldOptions = computed<SelectProps['options']>(() => {
+const autoCollapseEmptyStack = computed({
+  get: () => readMetaFlag('auto_collapse_empty_stack'),
+  set: async (val: boolean) => {
+    isLoading.value = 'autoCollapseEmptyStack'
+
+    await updateAutoCollapseEmptyStack(val)
+
+    isLoading.value = null
+  },
+})
+
+const stackFieldOptions = computed<SelectProps['options']>(() => {
+  // Links kept in a junction table stack only on Postgres
+  const junctionLinks = isPg(meta.value?.source_id)
+
   return fields.value
-    ?.filter((el) => el.fk_column_id && metaColumnById.value[el.fk_column_id].uidt === UITypes.SingleSelect)
+    ?.filter((el) => el.fk_column_id && isKanbanStackableColumn(metaColumnById.value[el.fk_column_id], { junctionLinks }))
     .map((field) => {
       return {
         value: field.fk_column_id,
@@ -113,6 +125,14 @@ const singleSelectFieldOptions = computed<SelectProps['options']>(() => {
       }
     })
 })
+
+// Many-to-one links are listed, disabled with the reason, where they can't stack (not on Postgres)
+const unsupportedLinkFieldOptions = computed(() =>
+  getKanbanUnsupportedLinkColumns(
+    fields.value?.flatMap((field) => (field.fk_column_id && metaColumnById.value[field.fk_column_id]) || []),
+    { junctionLinks: isPg(meta.value?.source_id) },
+  ).map((column) => ({ value: column.id!, label: column.title!, column })),
+)
 
 const handleChange = () => {
   open.value = false
@@ -125,7 +145,6 @@ const handleChange = () => {
     v-model:visible="open"
     :trigger="['click']"
     overlay-class-name="nc-dropdown-kanban-stacked-by-menu overflow-hidden"
-    class="!xs:hidden"
   >
     <NcTooltip :disabled="!isToolbarIconMode" class="nc-kanban-btn">
       <template #title>
@@ -146,9 +165,9 @@ const handleChange = () => {
               {{ $t('activity.kanban.stackedBy') }}
             </span>
             <div
-              class="flex items-center rounded-md transition-colors duration-0.3s bg-gray-100 px-1 min-h-5 max-w-[108px]"
+              class="flex items-center rounded-md transition-colors duration-0.3s bg-nc-bg-gray-light px-1 min-h-5 max-w-[108px]"
               :class="{
-                'group-hover:bg-gray-200': !isLocked,
+                'group-hover:bg-nc-bg-gray-medium': !isLocked,
               }"
             >
               <span class="!text-[13px] font-medium truncate !leading-5">{{ groupingField }}</span>
@@ -159,7 +178,7 @@ const handleChange = () => {
     </NcTooltip>
 
     <template #overlay>
-      <div v-if="open" class="p-4 w-90 bg-white nc-table-toolbar-menu rounded-lg flex flex-col gap-5" @click.stop>
+      <div v-if="open" class="p-4 w-90 bg-nc-bg-default nc-table-toolbar-menu rounded-lg flex flex-col gap-5" @click.stop>
         <div class="flex flex-col gap-2">
           <div>
             {{ $t('general.groupingField') }}
@@ -170,14 +189,15 @@ const handleChange = () => {
                 v-model:value="groupingFieldColumnId"
                 class="nc-select-shadow w-full nc-kanban-grouping-field-select !rounded-lg"
                 dropdown-class-name="!rounded-lg"
-                placeholder="Select a Grouping Field"
-                :disabled="isLocked"
+                :placeholder="$t('placeholder.selectGroupField')"
+                :disabled="isLocked || isCreatingStackField"
+                :loading="isCreatingStackField"
                 @change="handleChange"
                 @click.stop
               >
-                <template #suffixIcon><GeneralIcon icon="arrowDown" class="text-gray-700" /></template>
-                <a-select-option v-for="option of singleSelectFieldOptions" :key="option.value" :value="option.value">
-                  <div class="w-full flex gap-2 items-center justify-between" :title="option.label">
+                <template #suffixIcon><GeneralIcon icon="arrowDown" class="text-nc-content-gray-subtle" /></template>
+                <a-select-option v-for="option of stackFieldOptions" :key="option.value" :value="option.value">
+                  <div class="w-full h-full flex gap-2 items-center justify-between" :title="option.label">
                     <div class="flex items-center gap-1 max-w-[calc(100%_-_20px)]">
                       <SmartsheetHeaderIcon
                         v-if="option.value && metaColumnById[option.value]"
@@ -200,24 +220,69 @@ const handleChange = () => {
                       class="flex-none text-primary w-4 h-4"
                     />
                   </div> </a-select-option
-              ></a-select>
+                ><a-select-option
+                  v-for="option of unsupportedLinkFieldOptions"
+                  :key="option.value"
+                  :value="option.value"
+                  disabled
+                  class="nc-kanban-unsupported-stack-field"
+                >
+                  <NcTooltip :title="$t('activity.kanban.linkTypeNotStackable')" placement="right">
+                    <div class="w-full h-full flex gap-1 items-center text-nc-content-gray-disabled">
+                      <SmartsheetHeaderIcon
+                        :column="option.column"
+                        class="!w-3.5 !h-3.5 !ml-0 grayscale opacity-50"
+                        color="text-current"
+                      />
+                      <span class="truncate">{{ option.label }}</span>
+                    </div>
+                  </NcTooltip> </a-select-option
+                ><a-select-option
+                  v-for="option of newStackFieldOptions"
+                  :key="option.value"
+                  :value="option.value"
+                  :class="`nc-kanban-create-stack-field-${option.uidt}`"
+                >
+                  <div class="w-full h-full flex gap-2 items-center text-nc-content-brand">
+                    <GeneralIcon icon="plus" class="flex-none w-3.5 h-3.5" />
+                    <span class="truncate">{{ option.label }}</span>
+                  </div>
+                </a-select-option></a-select
+              >
             </div>
           </div>
         </div>
-        <div class="flex items-center gap-1">
-          <NcSwitch
-            v-model:checked="hideEmptyStack"
-            size="small"
-            class="nc-switch"
-            :loading="isLoading === 'hideEmptyStack'"
-            :disabled="isLocked"
-          >
-            <div class="text-sm text-gray-800">
-              {{ $t('general.hide') }}
-              {{ $t('general.empty').toLowerCase() }}
-              {{ $t('general.stack').toLowerCase() }}
-            </div>
-          </NcSwitch>
+        <div class="flex flex-col gap-3">
+          <div class="flex items-center gap-1">
+            <NcSwitch
+              v-model:checked="hideEmptyStack"
+              v-e="['c:kanban:toggle-hide-empty-stack', { enabled: hideEmptyStack }]"
+              size="small"
+              class="nc-switch nc-kanban-hide-empty-stack-toggle"
+              :loading="isLoading === 'hideEmptyStack'"
+              :disabled="isLocked"
+            >
+              <div class="text-sm text-nc-content-gray">
+                {{ $t('general.hide') }}
+                {{ $t('general.empty').toLowerCase() }}
+                {{ $t('general.stack').toLowerCase() }}
+              </div>
+            </NcSwitch>
+          </div>
+          <div class="flex items-center gap-1">
+            <NcSwitch
+              v-model:checked="autoCollapseEmptyStack"
+              v-e="['c:kanban:toggle-auto-collapse-empty-stack', { enabled: autoCollapseEmptyStack }]"
+              size="small"
+              class="nc-switch nc-kanban-auto-collapse-empty-stack-toggle"
+              :loading="isLoading === 'autoCollapseEmptyStack'"
+              :disabled="isLocked"
+            >
+              <div class="text-sm text-nc-content-gray">
+                {{ $t('activity.kanban.autoCollapseEmptyStack') }}
+              </div>
+            </NcSwitch>
+          </div>
         </div>
         <GeneralLockedViewFooter v-if="isLocked" class="-mb-4 -mx-4" @on-open="open = false" />
       </div>

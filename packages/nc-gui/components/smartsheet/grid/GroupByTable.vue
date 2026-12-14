@@ -48,6 +48,8 @@ const { showUpgradeToSeeMoreRecordsModal } = useEeConfig()
 
 const { user } = useGlobal()
 
+const { metas } = useMetas()
+
 const { withLoading } = useLoadingTrigger()
 
 const route = router.currentRoute
@@ -58,6 +60,10 @@ const expandedFormRef = ref()
 const expandedFormDlg = ref(false)
 const expandedFormRow = ref<Row>()
 const expandedFormRowState = ref<Record<string, any>>()
+
+const tableRef = ref<typeof Table>()
+
+const selectedCellCount = computed(() => tableRef.value?.selectedCellCount ?? 0)
 
 const groupByKeyId = computed(() => routeQuery.value.group)
 
@@ -138,7 +144,7 @@ function addEmptyRow(group: Group, addAfter?: number, metaValue = meta.value) {
   group.rows.splice(addAfter, 0, {
     row: {
       ...rowFilters,
-      ...rowDefaultData(metaValue?.columns),
+      ...rowDefaultData(metaValue?.columns, user.value ?? undefined),
       ...setGroup,
     },
     oldRow: {},
@@ -252,7 +258,7 @@ const navigateToSiblingRow = async (dir: NavigateDir) => {
 const validateExternalSourceRecordVisibility = (page: number, callback?: () => void) => {
   if (
     (vGroup.value.paginationData?.pageSize ?? 10) * page > 100 &&
-    showUpgradeToSeeMoreRecordsModal({ isExternalSource: isExternalSource.value })
+    showUpgradeToSeeMoreRecordsModal({ isExternalSource: isExternalSource.value, triggerSource: 'grid-records' })
   ) {
     return true
   }
@@ -315,17 +321,26 @@ async function deleteSelectedRowsWrapper() {
 
 const reloadViewDataHook = inject(ReloadViewDataHookInj, createEventHook())
 
+const smartsheetEvents = (event: string, payload?: { tableId?: string }) => {
+  if (!isTableEventForMeta(payload, meta.value, metas.value)) return
+
+  if (event === SmartsheetStoreEvents.GROUP_BY_RELOAD || event === SmartsheetStoreEvents.DATA_RELOAD) {
+    reloadViewDataHook?.trigger()
+  }
+}
+
+eventBus.on(smartsheetEvents)
+
 onBeforeUnmount(async () => {
   // reset hooks
+  eventBus.off(smartsheetEvents)
   reloadViewDataHook?.off(reloadTableData)
 })
 
 reloadViewDataHook?.on(reloadTableData)
 
-eventBus.on((event) => {
-  if (event === SmartsheetStoreEvents.GROUP_BY_RELOAD || event === SmartsheetStoreEvents.DATA_RELOAD) {
-    reloadViewDataHook?.trigger()
-  }
+defineExpose({
+  selectedCellCount,
 })
 </script>
 
@@ -333,6 +348,7 @@ eventBus.on((event) => {
   <!-- eslint-disable vue/no-restricted-v-bind -->
   <Table
     v-if="vGroup.rows"
+    ref="tableRef"
     v-model:selected-all-records="selectedAllRecords"
     class="nc-group-table"
     :data="vGroup.rows"

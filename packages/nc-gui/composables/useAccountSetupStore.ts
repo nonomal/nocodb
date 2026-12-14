@@ -12,6 +12,8 @@ const [useProvideAccountSetupStore, useAccountSetupStore] = createInjectionState
 
   const { t } = useI18n()
 
+  const { appInfo } = useGlobal()
+
   const activePlugin = ref<PluginType | null>(null)
   const activePluginFormData = ref({})
   const isLoading = ref(false)
@@ -24,7 +26,6 @@ const [useProvideAccountSetupStore, useAccountSetupStore] = createInjectionState
   const emailConfigured = computed(() => emailApps.value.find((app) => app.active))
   const storageConfigured = computed(() => storageApps.value.find((app) => app.active))
 
-  const listModalDlg = ref(false)
   const configModalDlg = ref(false)
 
   const categorizeApps = computed(() => {
@@ -64,8 +65,8 @@ const [useProvideAccountSetupStore, useAccountSetupStore] = createInjectionState
       // Plugin settings saved successfully
       message.success(activePlugin.value?.formDetails.msgOnInstall || t('msg.success.pluginSettingsSaved'))
       // load all apps again to update the pending status
-      loadSetupApps().catch(console.error)
-      navigateTo('/account/setup')
+      await loadSetupApps()
+      navigateTo(appInfo.value.isCloud ? '/account/setup' : '/admin?tab=setup')
     } catch (e: any) {
       message.error(await extractSdkResponseErrorMsg(e))
     } finally {
@@ -156,7 +157,6 @@ const [useProvideAccountSetupStore, useAccountSetupStore] = createInjectionState
     loadingAction,
     emailConfigured,
     storageConfigured,
-    listModalDlg,
     configModalDlg,
     showPluginUninstallModal,
     resetPlugin,

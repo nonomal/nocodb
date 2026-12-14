@@ -1,18 +1,24 @@
 import { Injectable } from '@nestjs/common';
 import {
   AppEvents,
+  dataSourceClientOf,
   EventType,
   IntegrationsType,
+  isDataSourceIntegration,
   validateAndExtractSSLProp,
 } from 'nocodb-sdk';
 import type { BaseReqType, IntegrationType } from 'nocodb-sdk';
 import type { NcContext, NcRequest } from '~/interface/config';
 import { AppHooksService } from '~/services/app-hooks/app-hooks.service';
 import { populateMeta, validatePayload } from '~/helpers';
-import { populateRollupColumnAndHideLTAR } from '~/helpers/populateMeta';
 import { syncBaseMigration } from '~/helpers/syncMigration';
 import { Base, Integration, Source } from '~/models';
 import { NcError } from '~/helpers/catchError';
+import { getIntegrationForSource } from '~/helpers/integrationAccess';
+import { validateAndNormalizeSqliteConfig } from '~/helpers/validateSqliteFilename';
+import { assertSqliteConnectionAllowed } from '~/helpers/sqliteConnectionTestAccess';
+import { validateChangedDbConnectionTargets } from '~/helpers/validateDbConnectionHost';
+import { parseConfigPayload } from '~/helpers/configPayload';
 import Noco from '~/Noco';
 import NocoSocket from '~/socket/NocoSocket';
 
@@ -24,7 +30,7 @@ export class SourcesService {
     const source = await Source.get(context, param.sourceId);
 
     if (!source) {
-      NcError.sourceNotFound(param.sourceId);
+      NcError.get(context).sourceNotFound(param.sourceId);
     }
 
     source.config = await source.getSourceConfig();
@@ -46,10 +52,58 @@ export class SourcesService {
     const oldSource = await Source.get(context, param.sourceId);
 
     if (!oldSource) {
-      NcError.sourceNotFound(param.sourceId);
+      NcError.get(context).sourceNotFound(param.sourceId);
     }
 
     const baseBody = param.source;
+    baseBody.config = parseConfigPayload(context, baseBody.config);
+
+    // Same server-determined flags as in baseCreate — `Source.update` also
+    // extracts them, so without this an existing source could be flipped onto the
+    // metadata connection after the fact.
+    delete (baseBody as any).is_meta;
+    delete (baseBody as any).is_local;
+
+    // Soft delete belongs to the delete endpoints, which guard a base's own
+    // source; `deleted` is in the model's update allow-list for them, and
+    // accepting it here would route around that guard.
+    delete (baseBody as any).deleted;
+
+    validateAndNormalizeSqliteConfig(
+      baseBody?.config,
+      baseBody?.type ?? oldSource?.type,
+    );
+    assertSqliteConnectionAllowed(
+      context,
+      baseBody?.config,
+      baseBody?.config?.client ?? baseBody?.type,
+      { config: oldSource.getSourceConfig(), subType: oldSource.type },
+    );
+    if (baseBody?.config) {
+      await validateChangedDbConnectionTargets(
+        baseBody.config,
+        oldSource.getSourceConfig(),
+      );
+    }
+
+    if (
+      (baseBody as any).fk_integration_id &&
+      (baseBody as any).fk_integration_id !== oldSource.fk_integration_id
+    ) {
+      const integration = await getIntegrationForSource(
+        context,
+        (baseBody as any).fk_integration_id,
+        param.req.user?.id,
+        oldSource.base_id,
+      );
+      this.assertDatabaseIntegration(integration);
+      assertSqliteConnectionAllowed(
+        context,
+        integration.getConfig(),
+        integration.sub_type,
+      );
+    }
+
     const source = await Source.update(context, param.sourceId, {
       ...baseBody,
       type: baseBody.config?.client,
@@ -57,6 +111,8 @@ export class SourcesService {
     });
 
     source.config = undefined;
+    source.integration_config = undefined;
+    source.integration_meta = undefined;
 
     const integration = await Integration.get(
       context,
@@ -86,6 +142,12 @@ export class SourcesService {
     return source;
   }
 
+  protected assertDatabaseIntegration(integration: IntegrationType) {
+    if (!isDataSourceIntegration(integration) || !integration.sub_type) {
+      NcError.badRequest('Integration type should be Database');
+    }
+  }
+
   async baseList(context: NcContext, param: { baseId: string }) {
     const sources = await Source.list(context, { baseId: param.baseId });
 
@@ -97,13 +159,15 @@ export class SourcesService {
     param: { sourceId: string; req: any },
     ncMeta = Noco.ncMeta,
   ) {
+    const source = await Source.get(context, param.sourceId, true, ncMeta);
+    if (!source) NcError.get(context).sourceNotFound(param.sourceId);
+
     try {
-      const source = await Source.get(context, param.sourceId, true, ncMeta);
       const integration = await Integration.get(
         context,
         source.fk_integration_id,
       );
-      await source.delete(context, ncMeta);
+      await source.delete(ncMeta);
       this.appHooksService.emit(AppEvents.SOURCE_DELETE, {
         source: {
           ...source,
@@ -117,7 +181,7 @@ export class SourcesService {
         context,
       });
     } catch (e) {
-      NcError.badRequest(e);
+      NcError.get(context).badRequest(e);
     }
     return true;
   }
@@ -127,9 +191,15 @@ export class SourcesService {
     param: { sourceId: string },
     ncMeta = Noco.ncMeta,
   ) {
+    const source = await Source.get(context, param.sourceId, false, ncMeta);
+    if (!source) NcError.get(context).sourceNotFound(param.sourceId);
+
     try {
-      const source = await Source.get(context, param.sourceId, false, ncMeta);
-      await source.softDelete(context, ncMeta);
+      await source.softDelete(ncMeta);
+
+      source.config = undefined;
+      source.integration_config = undefined;
+      source.integration_meta = undefined;
 
       NocoSocket.broadcastEvent(
         context,
@@ -143,7 +213,7 @@ export class SourcesService {
         context.socket_id,
       );
     } catch (e) {
-      NcError.badRequest(e);
+      NcError.get(context).badRequest(e);
     }
     return true;
   }
@@ -161,9 +231,26 @@ export class SourcesService {
     error?: any;
   }> {
     validatePayload('swagger.json#/components/schemas/BaseReq', param.source);
+    param.source.config = parseConfigPayload(context, param.source.config);
+
+    // Unlike baseUpdate, this path never validated the filename — a source could
+    // point at NocoDB's own metadata database (noco.db / nc_data.db).
+    validateAndNormalizeSqliteConfig(
+      param.source.config,
+      (param.source.config as any)?.client ?? param.source.type,
+    );
 
     // type | base | baseId
     const baseBody = param.source;
+    baseBody.alias = baseBody.alias?.trim();
+
+    // `is_meta`/`is_local` make Source resolve the connection from NocoDB's own
+    // internal config instead of `config` (Source.ts:336), so accepting them from
+    // the request body handed a Base Creator a source pointed at the metadata
+    // database. Both are server-determined: the only legitimate `is_meta` source
+    // is the one Base.insert builds at base creation.
+    delete (baseBody as any).is_meta;
+    delete (baseBody as any).is_local;
     const base = await Base.getWithInfo(context, param.baseId);
 
     let error;
@@ -174,6 +261,8 @@ export class SourcesService {
     // if missing integration id, create a new private integration
     // and map the id to the source
     if (!(baseBody as any).fk_integration_id) {
+      // Creates the Integration directly, bypassing integrationCreate's guards.
+      assertSqliteConnectionAllowed(context, baseBody.config, baseBody.type);
       integration = await Integration.createIntegration({
         title: baseBody.alias,
         type: IntegrationsType.Database,
@@ -190,25 +279,24 @@ export class SourcesService {
       };
       baseBody.type = baseBody.config?.client as unknown as BaseReqType['type'];
     } else {
-      integration = await Integration.get(
+      const existing = await getIntegrationForSource(
         context,
         (baseBody as any).fk_integration_id,
+        param.req.user?.id,
+        base.id,
+      );
+      integration = existing;
+
+      this.assertDatabaseIntegration(integration);
+      assertSqliteConnectionAllowed(
+        context,
+        existing.getConfig(),
+        existing.sub_type,
       );
 
-      // Check if integration exists
-      if (!integration) {
-        NcError.integrationNotFound((baseBody as any).fk_integration_id);
-      }
-
-      // check if integration is of type Database
-      if (
-        integration.type !== IntegrationsType.Database ||
-        !integration.sub_type
-      ) {
-        NcError.badRequest('Integration type should be Database');
-      }
-
-      baseBody.type = integration.sub_type as unknown as BaseReqType['type'];
+      baseBody.type = dataSourceClientOf(
+        integration,
+      ) as unknown as BaseReqType['type'];
     }
 
     // update invalid ssl config value if found
@@ -237,8 +325,6 @@ export class SourcesService {
         user: param.req.user,
       });
 
-      await populateRollupColumnAndHideLTAR(context, source, base);
-
       this.appHooksService.emit(AppEvents.APIS_CREATED, {
         info,
         req: param.req,
@@ -246,6 +332,8 @@ export class SourcesService {
       });
 
       source.config = undefined;
+      source.integration_config = undefined;
+      source.integration_meta = undefined;
 
       this.appHooksService.emit(AppEvents.SOURCE_CREATE, {
         source,

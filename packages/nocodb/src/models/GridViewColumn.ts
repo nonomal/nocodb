@@ -8,6 +8,7 @@ import type Upgrader from '~/Upgrader';
 import View from '~/models/View';
 import Noco from '~/Noco';
 import { extractProps } from '~/helpers/extractProps';
+import { replayedViewColumnId } from '~/helpers/viewColumnReplay';
 import NocoCache from '~/cache/NocoCache';
 import { CacheGetType, CacheScope, MetaTable } from '~/utils/globals';
 
@@ -26,6 +27,7 @@ export default class GridViewColumn implements GridColumnType {
   group_by?: BoolType;
   group_by_order?: number;
   group_by_sort?: string;
+  group_by_enabled?: BoolType;
 
   aggregation?: string;
 
@@ -38,9 +40,11 @@ export default class GridViewColumn implements GridColumnType {
     viewId: string,
     ncMeta = Noco.ncMeta,
   ): Promise<GridViewColumn[]> {
-    const cachedList = await NocoCache.getList(CacheScope.GRID_VIEW_COLUMN, [
-      viewId,
-    ]);
+    const cachedList = await NocoCache.getList(
+      context,
+      CacheScope.GRID_VIEW_COLUMN,
+      [viewId],
+    );
     let { list: views } = cachedList;
     const { isNoneList } = cachedList;
     if (!isNoneList && !views.length) {
@@ -57,7 +61,12 @@ export default class GridViewColumn implements GridColumnType {
           },
         },
       );
-      await NocoCache.setList(CacheScope.GRID_VIEW_COLUMN, [viewId], views);
+      await NocoCache.setList(
+        context,
+        CacheScope.GRID_VIEW_COLUMN,
+        [viewId],
+        views,
+      );
     }
     views.sort(
       (a, b) =>
@@ -75,6 +84,7 @@ export default class GridViewColumn implements GridColumnType {
     let viewColumn =
       gridViewColumnId &&
       (await NocoCache.get(
+        context,
         `${CacheScope.GRID_VIEW_COLUMN}:${gridViewColumnId}`,
         CacheGetType.TYPE_OBJECT,
       ));
@@ -87,6 +97,7 @@ export default class GridViewColumn implements GridColumnType {
       );
       if (viewColumn) {
         await NocoCache.set(
+          context,
           `${CacheScope.GRID_VIEW_COLUMN}:${gridViewColumnId}`,
           viewColumn,
         );
@@ -111,7 +122,13 @@ export default class GridViewColumn implements GridColumnType {
       'group_by',
       'group_by_order',
       'group_by_sort',
+      'group_by_enabled',
     ]);
+    const replayId = replayedViewColumnId(
+      insertObj.fk_view_id,
+      insertObj.fk_column_id,
+    );
+    if (replayId) insertObj.id = replayId;
 
     insertObj.order =
       column?.order ??
@@ -120,7 +137,12 @@ export default class GridViewColumn implements GridColumnType {
       }));
 
     if (!insertObj.source_id) {
-      const viewRef = await View.get(context, insertObj.fk_view_id, ncMeta);
+      const viewRef = await View.get(
+        context,
+        insertObj.fk_view_id,
+        false,
+        ncMeta,
+      );
       insertObj.source_id = viewRef.source_id;
     }
 
@@ -140,17 +162,20 @@ export default class GridViewColumn implements GridColumnType {
 
     // on new view column, delete any optimised single query cache
     {
-      const view = await View.get(context, column.fk_view_id, ncMeta);
-      await View.clearSingleQueryCache(
-        context,
-        view.fk_model_id,
-        [view],
-        ncMeta,
-      );
+      const view = await View.get(context, column.fk_view_id, false, ncMeta);
+      if (view) {
+        await View.clearSingleQueryCache(
+          context,
+          view.fk_model_id,
+          [view],
+          ncMeta,
+        );
+      }
     }
 
     return this.get(context, id, ncMeta).then(async (viewColumn) => {
       await NocoCache.appendToList(
+        context,
         CacheScope.GRID_VIEW_COLUMN,
         [column.fk_view_id],
         `${CacheScope.GRID_VIEW_COLUMN}:${id}`,
@@ -172,6 +197,7 @@ export default class GridViewColumn implements GridColumnType {
       'group_by',
       'group_by_order',
       'group_by_sort',
+      'group_by_enabled',
       'aggregation',
     ]);
 
@@ -185,6 +211,7 @@ export default class GridViewColumn implements GridColumnType {
     );
 
     await NocoCache.update(
+      context,
       `${CacheScope.GRID_VIEW_COLUMN}:${columnId}`,
       updateObj,
     );
@@ -192,13 +219,17 @@ export default class GridViewColumn implements GridColumnType {
     // on view column update, delete any optimised single query cache
     {
       const gridCol = await this.get(context, columnId, ncMeta);
-      const view = await View.get(context, gridCol.fk_view_id, ncMeta);
-      await View.clearSingleQueryCache(
-        context,
-        view.fk_model_id,
-        [view],
-        ncMeta,
-      );
+      if (gridCol?.fk_view_id) {
+        const view = await View.get(context, gridCol.fk_view_id, false, ncMeta);
+        if (view) {
+          await View.clearSingleQueryCache(
+            context,
+            view.fk_model_id,
+            [view],
+            ncMeta,
+          );
+        }
+      }
     }
 
     return res;

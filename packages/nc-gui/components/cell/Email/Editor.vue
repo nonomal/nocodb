@@ -13,9 +13,11 @@ const { t } = useI18n()
 const editEnabled = inject(EditModeInj, ref(false))
 const readOnly = inject(ReadonlyInj, ref(false))
 const column = inject(ColumnInj)!
+
+const cellAriaLabel = useCellAriaLabel()
 const isEditColumn = inject(EditColumnInj, ref(false))
 const isExpandedFormOpen = inject(IsExpandedFormOpenInj, ref(false))!
-const isForm = inject(IsFormInj)!
+const isForm = inject(IsFormInj, ref(false))
 const isCanvasInjected = inject(IsCanvasInjectionInj, false)
 const isUnderLookup = inject(IsUnderLookupInj, ref(false))
 
@@ -28,7 +30,8 @@ const vModel = computed({
   set: (val) => {
     localState.value = val
     if (!parseProp(column.value.meta)?.validate || (val && validateEmail(val)) || !val || isForm.value || isEditColumn.value) {
-      emit('update:modelValue', val)
+      // Store an empty Email value as null rather than '' to keep cleared cells null
+      emit('update:modelValue', val || null)
     }
   },
 })
@@ -78,11 +81,13 @@ const onBlur = () => {
   isFocused.value = false
 }
 
-const validEmail = computed(() => vModel.value && validateEmail(vModel.value))
+const emailHref = computed(() => getEmailHref(vModel.value))
 
 const showClicableLink = computed(() => {
-  return (isExpandedFormOpen.value || isForm.value) && !isFocused.value && validEmail.value
+  return (isExpandedFormOpen.value || isForm.value) && !isFocused.value && !!emailHref.value
 })
+
+const formFieldAutocomplete = inject(FormFieldAutocompleteInj, ref(undefined))
 </script>
 
 <template>
@@ -91,12 +96,14 @@ const showClicableLink = computed(() => {
     v-bind="$attrs"
     :ref="focus"
     v-model="vModel"
+    :aria-label="cellAriaLabel"
     class="nc-cell-field w-full outline-none py-1"
     :class="{
       'nc-text-transparent': showClicableLink,
     }"
     :disabled="readOnly"
     inputmode="email"
+    :autocomplete="formFieldAutocomplete"
     @blur="onBlur"
     @focus="isFocused = true"
     @keydown.down.stop
@@ -116,7 +123,7 @@ const showClicableLink = computed(() => {
     <nuxt-link
       no-ref
       class="truncate text-primary cursor-pointer pointer-events-auto no-user-select"
-      :href="`mailto:${vModel}`"
+      :href="emailHref!"
       target="_blank"
       :tabindex="-1"
     >

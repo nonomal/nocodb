@@ -10,14 +10,15 @@ import type { Socket } from 'socket.io';
 import { T } from '~/utils';
 import { JwtStrategy } from '~/strategies/jwt.strategy';
 import { TelemetryService } from '~/services/telemetry.service';
+import { ncSiteUrl } from '~/utils/envs';
+import { traceSocketEvents } from '~/helpers/perf/traceSocket';
 
 function getHash(str) {
   return crypto.createHash('md5').update(str).digest('hex');
 }
 
 const url = new URL(
-  process.env.NC_PUBLIC_URL ||
-    `http://localhost:${process.env.PORT || '8080'}/`,
+  ncSiteUrl || `http://localhost:${process.env.PORT || '8080'}/`,
 );
 let namespace = url.pathname;
 namespace += namespace.endsWith('/') ? '' : '/';
@@ -48,6 +49,12 @@ export class SocketGateway implements OnModuleInit {
   server: Server;
 
   async onModuleInit() {
+    // This socket exposes only telemetry beacons (`page`, `event`) — no data
+    // subscriptions, rooms, or privileged operations are registered below, so an
+    // unauthenticated connection cannot reach any sensitive surface. The JWT step
+    // is best-effort attribution only: on success the client's `user` is attached
+    // to the handshake, and on failure the connection is still accepted so
+    // anonymous telemetry pings work. This is intentional, not an auth bypass.
     this.server
       .use(async (socket, next) => {
         try {
@@ -59,6 +66,7 @@ export class SocketGateway implements OnModuleInit {
         next();
       })
       .on('connection', (socket) => {
+        traceSocketEvents(socket);
         this.clients[socket.id] = socket;
         const id = getHash(
           (process.env.NC_SERVER_UUID || T.id) +
@@ -76,6 +84,10 @@ export class SocketGateway implements OnModuleInit {
         socket.on('event', ({ event, ...args }) => {
           // T.event({ ...args, id });
           this.telemetryService.sendEvent({ evt_type: event, ...args, id });
+        });
+        socket.on('disconnect', () => {
+          delete this.clients[socket.id];
+          delete this._jobs[socket.id];
         });
       });
   }

@@ -1,7 +1,8 @@
 import dayjs from 'dayjs';
 import { ButtonActionsType, ColumnType } from '~/lib/Api';
 import { LongTextAiMetaProp } from '~/lib/globals';
-import { parseProp } from '~/lib/helperFunctions';
+import { isIntegerUiType, parseProp } from '~/lib/helperFunctions';
+export { isIntegerUiType };
 import UITypes, { isAIPromptCol } from '~/lib/UITypes';
 
 export const dataTypeLow = (column: ColumnType) => column.dt?.toLowerCase();
@@ -17,6 +18,9 @@ export const isTextArea = (column: ColumnType) =>
 
 export const isRichText = (column: ColumnType) =>
   column.uidt === UITypes.LongText && !!parseProp(column?.meta).richMode;
+
+export const isSmartText = (column: ColumnType) =>
+  column.uidt === UITypes.LongText && !!parseProp(column?.meta).smartMode;
 
 export const isInt = (_column: ColumnType, abstractType: any) =>
   abstractType === 'integer';
@@ -84,11 +88,16 @@ export const isGeoData = (column: ColumnType) =>
 export const isPercent = (column: ColumnType) =>
   column.uidt === UITypes.Percent;
 
+export const isColour = (column: ColumnType) => column.uidt === UITypes.Colour;
+
 export const isSpecificDBType = (column: ColumnType) =>
   column.uidt === UITypes.SpecificDBType;
 
 export const isGeometry = (column: ColumnType) =>
   column.uidt === UITypes.Geometry;
+
+// PR review fix #1: UUID is in the ColumnType.uidt union — no cast needed
+export const isUUID = (column: ColumnType) => column.uidt === UITypes.UUID;
 
 export const isUser = (column: ColumnType) => column.uidt === UITypes.User;
 

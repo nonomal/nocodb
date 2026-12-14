@@ -1,11 +1,18 @@
 <script lang="ts" setup>
-import { type TableType, viewTypeAlias } from 'nocodb-sdk'
-import { ViewTypes } from 'nocodb-sdk'
+import { PlanFeatureTypes, type TableType, ViewTypes, viewTypeAlias } from 'nocodb-sdk'
+import type { NcDropdownPlacement } from '#imports'
 
 const props = defineProps<{
   // Prop used to align the dropdown to the left in sidebar
   alignLeftLevel: number | undefined
   source: Source
+  placement?: NcDropdownPlacement
+  /** Create the view inside this view folder */
+  viewSectionId?: string
+}>()
+
+const emit = defineEmits<{
+  visibleChange: [boolean]
 }>()
 
 const { $e } = useNuxtApp()
@@ -14,8 +21,19 @@ const alignLeftLevel = toRef(props, 'alignLeftLevel')
 
 const viewsStore = useViewsStore()
 const { loadViews, onOpenViewCreateModal } = viewsStore
+const { isListViewEnabled } = storeToRefs(viewsStore)
+const { showUpgradeToUseListView } = viewsStore
 
 const { isAiFeaturesEnabled } = useNocoAi()
+
+const {
+  blockListView,
+  blockTimelineView,
+  blockGanttView,
+  showEEFeatures,
+  showUpgradeToUseTimelineView,
+  showUpgradeToUseGanttView,
+} = useEeConfig()
 
 const table = inject(SidebarTableInj)!
 const base = inject(ProjectInj)!
@@ -28,6 +46,8 @@ const isOpen = ref(false)
 const isSqlView = computed(() => (table.value as TableType)?.type === 'view')
 
 const isSyncedTable = computed(() => (table.value as TableType)?.synced)
+
+const isPgSource = computed(() => props.source?.type === 'pg')
 
 const overlayClassName = computed(() => {
   if (alignLeftLevel.value === 1) return 'nc-view-create-dropdown nc-view-create-dropdown-left-1'
@@ -84,7 +104,8 @@ async function onOpenModal({
 
   isViewListLoading.value = true
   await loadViews({
-    tableId: table.value.id!,
+    tableId: table.value?.id as string,
+    baseId: base.value.id!,
   })
 
   isOpen.value = false
@@ -100,16 +121,28 @@ async function onOpenModal({
     baseId: base.value.id!,
     tableId: table.value.id!,
     sourceId: table.value?.source_id,
+    viewSectionId: props.viewSectionId,
   })
 }
+
+// Let the parent table node keep its action buttons visible while this menu is open
+watch(isOpen, (val) => {
+  emit('visibleChange', val)
+})
 </script>
 
 <template>
-  <NcDropdown v-model:visible="isOpen" :overlay-class-name="overlayClassName" destroy-popup-on-hide @click.stop="isOpen = true">
+  <NcDropdown
+    v-model:visible="isOpen"
+    :overlay-class-name="overlayClassName"
+    :placement="placement || 'bottomLeft'"
+    destroy-popup-on-hide
+    @click.stop="isOpen = true"
+  >
     <slot />
     <template #overlay>
-      <NcMenu class="max-w-48" variant="medium">
-        <NcMenuItem @click.stop="onOpenModal({ type: ViewTypes.GRID })">
+      <NcMenu variant="small">
+        <NcMenuItem inner-class="w-full" @click.stop="onOpenModal({ type: ViewTypes.GRID })">
           <div class="item" data-testid="sidebar-view-create-grid">
             <div class="item-inner">
               <GeneralViewIcon :meta="{ type: ViewTypes.GRID }" />
@@ -117,16 +150,17 @@ async function onOpenModal({
             </div>
 
             <GeneralLoader v-if="toBeCreateType === ViewTypes.GRID && isViewListLoading" />
-            <GeneralIcon v-else class="plus" icon="plus" />
           </div>
         </NcMenuItem>
 
         <NcTooltip
           :title="isSyncedTable ? $t('tooltip.formViewCreationNotSupportedForSyncedTable') : $t('tooltip.sourceDataIsReadonly')"
           :disabled="!source.is_data_readonly && !isSqlView && !isSyncedTable"
+          class="w-full"
         >
           <NcMenuItem
             :disabled="!!source.is_data_readonly || isSqlView || isSyncedTable"
+            inner-class="w-full"
             @click="onOpenModal({ type: ViewTypes.FORM })"
           >
             <div class="item" data-testid="sidebar-view-create-form">
@@ -141,18 +175,10 @@ async function onOpenModal({
               </div>
 
               <GeneralLoader v-if="toBeCreateType === ViewTypes.FORM && isViewListLoading" />
-              <GeneralIcon
-                v-else
-                class="plus"
-                icon="plus"
-                :class="{
-                  '!text-current': !!source.is_data_readonly || isSqlView || isSyncedTable,
-                }"
-              />
             </div>
           </NcMenuItem>
         </NcTooltip>
-        <NcMenuItem @click="onOpenModal({ type: ViewTypes.GALLERY })">
+        <NcMenuItem inner-class="w-full" @click="onOpenModal({ type: ViewTypes.GALLERY })">
           <div class="item" data-testid="sidebar-view-create-gallery">
             <div class="item-inner">
               <GeneralViewIcon :meta="{ type: ViewTypes.GALLERY }" />
@@ -160,10 +186,13 @@ async function onOpenModal({
             </div>
 
             <GeneralLoader v-if="toBeCreateType === ViewTypes.GALLERY && isViewListLoading" />
-            <GeneralIcon v-else class="plus" icon="plus" />
           </div>
         </NcMenuItem>
-        <NcMenuItem data-testid="sidebar-view-create-kanban" @click="onOpenModal({ type: ViewTypes.KANBAN })">
+        <NcMenuItem
+          inner-class="w-full"
+          data-testid="sidebar-view-create-kanban"
+          @click="onOpenModal({ type: ViewTypes.KANBAN })"
+        >
           <div class="item">
             <div class="item-inner">
               <GeneralViewIcon :meta="{ type: ViewTypes.KANBAN }" />
@@ -171,10 +200,13 @@ async function onOpenModal({
             </div>
 
             <GeneralLoader v-if="toBeCreateType === ViewTypes.KANBAN && isViewListLoading" />
-            <GeneralIcon v-else class="plus" icon="plus" />
           </div>
         </NcMenuItem>
-        <NcMenuItem data-testid="sidebar-view-create-calendar" @click="onOpenModal({ type: ViewTypes.CALENDAR })">
+        <NcMenuItem
+          inner-class="w-full"
+          data-testid="sidebar-view-create-calendar"
+          @click="onOpenModal({ type: ViewTypes.CALENDAR })"
+        >
           <div class="item">
             <div class="item-inner">
               <GeneralViewIcon :meta="{ type: ViewTypes.CALENDAR }" class="!w-4 !h-4" />
@@ -182,12 +214,136 @@ async function onOpenModal({
             </div>
 
             <GeneralLoader v-if="toBeCreateType === ViewTypes.CALENDAR && isViewListLoading" />
-            <GeneralIcon v-else class="plus" icon="plus" />
           </div>
         </NcMenuItem>
+        <NcMenuItem
+          v-if="isEeUI"
+          inner-class="w-full"
+          data-testid="sidebar-view-create-map"
+          @click="
+            () => {
+              isOpen = false
+              onOpenModal({ type: ViewTypes.MAP })
+            }
+          "
+        >
+          <div class="item">
+            <div class="item-inner">
+              <GeneralViewIcon :meta="{ type: ViewTypes.MAP }" />
+              <div>{{ $t('objects.viewType.map') }}</div>
+            </div>
+
+            <GeneralLoader v-if="toBeCreateType === ViewTypes.MAP && isViewListLoading" />
+          </div>
+        </NcMenuItem>
+        <NcTooltip
+          v-if="isListViewEnabled"
+          :title="$t('tooltip.listViewOnlyPg')"
+          :disabled="isPgSource"
+          placement="right"
+          class="w-full"
+        >
+          <NcMenuItem
+            :disabled="!isPgSource"
+            inner-class="w-full"
+            data-testid="sidebar-view-create-list"
+            @click="
+              isPgSource &&
+                showUpgradeToUseListView({
+                  successCallback: () => {
+                    onOpenModal({ type: ViewTypes.LIST })
+                  },
+                  triggerSource: 'treeview-list',
+                })
+            "
+          >
+            <div class="item">
+              <div class="item-inner">
+                <GeneralViewIcon :meta="{ type: ViewTypes.LIST }" :class="{ '!opacity-50': !isPgSource }" />
+                <div>{{ $t('objects.viewType.list') }}</div>
+              </div>
+
+              <template v-if="blockListView">
+                <PaymentUpgradeBadge :feature="PlanFeatureTypes.FEATURE_LIST_VIEW" remove-click show-as-lock />
+              </template>
+              <template v-else>
+                <GeneralLoader v-if="toBeCreateType === ViewTypes.LIST && isViewListLoading" />
+              </template>
+            </div>
+          </NcMenuItem>
+        </NcTooltip>
+        <NcMenuItem
+          v-if="showEEFeatures"
+          inner-class="w-full"
+          data-testid="sidebar-view-create-timeline"
+          @click="
+            () => {
+              isOpen = false
+              showUpgradeToUseTimelineView({
+                successCallback: () => {
+                  onOpenModal({ type: ViewTypes.TIMELINE })
+                },
+                triggerSource: 'treeview-timeline',
+              })
+            }
+          "
+        >
+          <div class="item">
+            <div class="item-inner">
+              <GeneralViewIcon :meta="{ type: ViewTypes.TIMELINE }" class="!w-4 !h-4" />
+              <div>{{ $t('objects.viewType.timeline') }}</div>
+            </div>
+
+            <template v-if="blockTimelineView">
+              <PaymentUpgradeBadge :feature="PlanFeatureTypes.FEATURE_TIMELINE_VIEW" show-as-lock remove-click />
+            </template>
+            <template v-else>
+              <GeneralLoader v-if="toBeCreateType === ViewTypes.TIMELINE && isViewListLoading" />
+            </template>
+          </div>
+        </NcMenuItem>
+        <NcMenuItem
+          v-if="showEEFeatures"
+          inner-class="w-full"
+          data-testid="sidebar-view-create-gantt"
+          @click="
+            () => {
+              isOpen = false
+              showUpgradeToUseGanttView({
+                successCallback: () => {
+                  onOpenModal({ type: ViewTypes.GANTT })
+                },
+                triggerSource: 'treeview-gantt',
+              })
+            }
+          "
+        >
+          <div class="item">
+            <div class="item-inner">
+              <GeneralViewIcon :meta="{ type: ViewTypes.GANTT }" class="!w-4 !h-4" />
+              <div>{{ $t('objects.viewType.gantt') }}</div>
+            </div>
+
+            <template v-if="blockGanttView">
+              <PaymentUpgradeBadge :feature="PlanFeatureTypes.FEATURE_GANTT_VIEW" show-as-lock remove-click />
+            </template>
+            <template v-else>
+              <GeneralLoader v-if="toBeCreateType === ViewTypes.GANTT && isViewListLoading" />
+            </template>
+          </div>
+        </NcMenuItem>
+
+        <!-- View folders don't nest -->
+        <template v-if="showEEFeatures && !viewSectionId">
+          <!-- Section -->
+          <NcDivider />
+
+          <DashboardTreeViewCreateViewBtnSectionMenu @close="isOpen = false" />
+        </template>
+
         <template v-if="isAiFeaturesEnabled">
           <NcDivider />
-          <NcTooltip :title="`Auto suggest views for ${table?.title || 'the current table'}`" placement="right">
+          <NcTooltip :title="`Auto suggest views for ${table?.title || 'the current table'}`" placement="right" class="w-full">
             <NcMenuItem data-testid="sidebar-view-create-ai" @click="onOpenModal({ type: 'AI' })">
               <div class="item">
                 <div class="item-inner">
@@ -203,23 +359,17 @@ async function onOpenModal({
   </NcDropdown>
 </template>
 
-<style lang="scss" scoped>
-.item {
-  @apply flex flex-row items-center w-36 justify-between;
-}
-
-.item-inner {
-  @apply flex flex-row items-center gap-x-1.75;
-}
-
-.plus {
-  @apply text-nc-content-gray-muted;
-}
-</style>
-
 <style lang="scss">
 .nc-view-create-dropdown {
-  @apply !max-w-43 !min-w-43;
+  @apply !min-w-43;
+
+  .item {
+    @apply flex flex-row items-center w-full justify-between gap-x-1.75;
+  }
+
+  .item-inner {
+    @apply flex flex-row items-center gap-x-1.75;
+  }
 }
 
 .nc-view-create-dropdown-left-1 {

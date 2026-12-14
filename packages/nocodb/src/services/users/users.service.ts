@@ -1,34 +1,107 @@
+import { createHash, randomBytes, timingSafeEqual } from 'crypto';
 import { promisify } from 'util';
+import dayjs from 'dayjs';
+import * as jwt from 'jsonwebtoken';
 import { Injectable, Logger } from '@nestjs/common';
-import { AppEvents, OrgUserRoles, validatePassword } from 'nocodb-sdk';
+import {
+  AppEvents,
+  extractRolesObj,
+  OrgUserRoles,
+  validatePassword,
+} from 'nocodb-sdk';
 import { v4 as uuidv4 } from 'uuid';
 import isEmail from 'validator/lib/isEmail';
 import bcrypt from 'bcryptjs';
 import type {
   MetaType,
+  NcContext,
   PasswordChangeReqType,
   PasswordForgotReqType,
   PasswordResetReqType,
+  SessionClient,
+  SessionEndReason,
+  SessionExtra,
+  SessionInfoType,
   SignUpReqType,
   UserType,
 } from 'nocodb-sdk';
+import type { Response } from 'express';
 import type { NcRequest } from '~/interface/config';
-import { T } from '~/utils';
-import { genJwt, setTokenCookie } from '~/services/users/helpers';
-import { NC_APP_SETTINGS } from '~/constants';
+import {
+  ensureUserInDefaultWorkspace,
+  verifyDefaultWsOwner,
+} from '~/helpers/verifyDefaultWorkspace';
+import { ensureUserInDefaultOrg } from '~/helpers/verifyDefaultOrg';
+import { isEE, isOnPrem, sanitiseUserObj, T } from '~/utils';
+import {
+  clearAuthCookie,
+  genJwt,
+  setTokenCookie,
+} from '~/services/users/helpers';
 import { AppHooksService } from '~/services/app-hooks/app-hooks.service';
 import { validatePayload } from '~/helpers';
 import { MetaService } from '~/meta/meta.service';
 import { MetaTable, RootScopes } from '~/utils/globals';
 import Noco from '~/Noco';
-import { PresignedUrl, Store, User, UserRefreshToken } from '~/models';
-import { randomTokenString } from '~/helpers/stringHelpers';
+import NocoSocket from '~/socket/NocoSocket';
+import {
+  ApiToken,
+  MCPToken,
+  OAuthToken,
+  PresignedUrl,
+  User,
+  UserRefreshToken,
+} from '~/models';
+import { randomTokenString, safeEqual } from '~/helpers/stringHelpers';
 import { NcError } from '~/helpers/catchError';
+import { deviceLabel } from '~/helpers/deviceLabel';
+import { assertMetaIconOwned } from '~/helpers/attachmentHelpers';
+import { isTokenExpired } from '~/helpers/isTokenExpired';
+import { withSignupClaim } from '~/helpers/signupClaim';
+import { withFirstUserLock } from '~/helpers/firstUserLock';
+import {
+  SIGNUP_EMAIL_UNAVAILABLE_MSG,
+  SIGNUP_INVITE_ONLY_MSG,
+  SSO_SIGNUP_INVITE_ONLY_MSG,
+} from '~/helpers/authMessages';
 import { BasesService } from '~/services/bases.service';
 import { extractProps } from '~/helpers/extractProps';
+import { cleanDisplayName, displayNameError } from '~/helpers/displayName';
 import deepClone from '~/helpers/deepClone';
 import { MailService } from '~/services/mail/mail.service';
 import { MailEvent } from '~/interface/Mail';
+import { isAllowedMobileRedirect } from '~/modules/auth/helpers/mobileRedirect';
+import {
+  emailAliasNotAllowedMessage,
+  isEmailAlias,
+  sanitizeEmail,
+} from '~/utils/emailUtils';
+
+/** The `purpose` claim of a mobile sign-in code. */
+const MOBILE_HANDOFF_PURPOSE = 'mobile-handoff';
+const MOBILE_HANDOFF_TTL_SECONDS = 120;
+
+export interface MobileHandoffRequest {
+  challenge: unknown;
+  /** Where the browser sends the code; absent when the code is the response itself. */
+  redirectUri?: unknown;
+  /** The page's hint that a `Macintosh` user agent is an iPad. */
+  touch?: boolean;
+}
+
+/** What a sign-in asks for in its headers; undefined: no hand-off. */
+export function mobileHandoffFromHeaders(
+  headers: NcRequest['headers'] | undefined,
+): MobileHandoffRequest | undefined {
+  const challenge = headers?.['xc-mobile-challenge'];
+  if (challenge === undefined) return undefined;
+  return {
+    challenge,
+    redirectUri: headers?.['xc-mobile-redirect-uri'],
+    touch: headers?.['xc-mobile-touch'] === '1',
+  };
+}
+
 @Injectable()
 export class UsersService {
   logger = new Logger(UsersService.name);
@@ -42,7 +115,9 @@ export class UsersService {
 
   // allow signup/signin only if email matches against pattern
   validateEmailPattern(email: string) {
-    const emailPattern = process.env.NC_AUTH_EMAIL_PATTERN;
+    const emailPattern =
+      process.env.NC_USER_ALLOWED_EMAIL_PATTERN ||
+      process.env.NC_AUTH_EMAIL_PATTERN;
     if (emailPattern) {
       const regex = new RegExp(emailPattern);
       if (!regex.test(email)) {
@@ -52,15 +127,7 @@ export class UsersService {
   }
 
   async findOne(_email: string) {
-    const email = _email.toLowerCase();
-    const user = await this.metaService.metaGet(
-      RootScopes.ROOT,
-      RootScopes.ROOT,
-      MetaTable.USERS,
-      {
-        email,
-      },
-    );
+    const user = await User.getByEmail(_email);
 
     await PresignedUrl.signMetaIconImage(user);
 
@@ -113,6 +180,23 @@ export class UsersService {
       'meta',
     ]);
 
+    if (typeof updateObj.display_name === 'string') {
+      updateObj.display_name = cleanDisplayName(updateObj.display_name);
+      const error =
+        updateObj.display_name !== oldUser?.display_name &&
+        displayNameError(updateObj.display_name);
+      if (error) NcError.badRequest(error);
+    }
+
+    await assertMetaIconOwned(
+      { workspace_id: RootScopes.ROOT, base_id: RootScopes.ROOT },
+      {
+        meta: updateObj.meta,
+        previousMeta: oldUser?.meta,
+        userId: req?.user?.id ?? id,
+      },
+    );
+
     const user = await User.update(id, updateObj);
 
     this.appHooksService.emit(AppEvents.USER_PROFILE_UPDATE, {
@@ -123,7 +207,15 @@ export class UsersService {
 
     await PresignedUrl.signMetaIconImage(user);
 
-    return user;
+    // Strip secrets before returning this user as the API response.
+    // sanitiseUserObj drops password/salt/tokens/totp; also drop token_version
+    // here (the JWT-invalidation counter), which the shared sanitiser
+    // intentionally keeps because the auth/token-issuance paths read it. The
+    // audit hook above gets the full object but already excludes secrets and
+    // only diffs changed fields.
+    const safeUser = sanitiseUserObj(user);
+    delete safeUser.token_version;
+    return safeUser;
   }
 
   async registerNewUserIfAllowed(
@@ -133,71 +225,134 @@ export class UsersService {
       password,
       email_verification_token,
       req,
+      invite_token,
+      display_name,
+      meta,
       is_invite = false,
+      workspace_invite = false,
+      allowEmailAlias = false,
     }: {
       email: string;
       salt: any;
       password;
       email_verification_token;
       req: NcRequest;
+      invite_token?: string;
+      display_name?: string;
+      meta?: MetaType;
       is_invite?: boolean;
+      workspace_invite?: boolean;
+      allowEmailAlias?: boolean;
     },
     ncMeta = Noco.ncMeta,
   ) {
     this.validateEmailPattern(email);
 
-    let roles: string = OrgUserRoles.CREATOR;
-
-    const isFirstUser = await User.isFirst(ncMeta);
-
-    if (isFirstUser && process.env.NC_CLOUD !== 'true') {
-      roles = `${OrgUserRoles.CREATOR},${OrgUserRoles.SUPER_ADMIN}`;
-      // todo: update in nc_store
-      // roles = 'owner,creator,editor'
-      T.emit('evt', {
-        evt_type: 'base:invite',
-        count: 1,
-      });
-    } else {
-      let settings: { invite_only_signup?: boolean } = {};
-      try {
-        settings = JSON.parse(
-          (await Store.get(NC_APP_SETTINGS, undefined, ncMeta))?.value,
-        );
-      } catch {}
-
-      if (settings?.invite_only_signup && !is_invite) {
-        NcError.badRequest('Not allowed to signup, contact super admin.');
-      } else {
-        roles = OrgUserRoles.VIEWER;
-      }
+    if (!allowEmailAlias && isEmailAlias(email)) {
+      NcError.badRequest(emailAliasNotAllowedMessage());
     }
 
-    const token_version = randomTokenString();
-    const user = await User.insert(
-      {
-        email,
-        salt,
-        password,
-        email_verification_token,
-        roles,
-        token_version,
-      },
-      ncMeta,
-    );
+    return withFirstUserLock(async (isFirstUser) => {
+      let roles: string = OrgUserRoles.CREATOR;
 
-    // if first user and super admin, create a base
-    if (isFirstUser && process.env.NC_CLOUD !== 'true') {
-      // todo: update swagger type
-      (user as any).createdProject = await this.createDefaultProject(
-        user,
-        req,
+      if (isFirstUser && process.env.NC_CLOUD !== 'true') {
+        roles = `${OrgUserRoles.CREATOR},${OrgUserRoles.SUPER_ADMIN}`;
+        // todo: update in nc_store
+        // roles = 'owner,creator,editor'
+        T.emit('evt', {
+          evt_type: 'base:invite',
+          count: 1,
+        });
+      } else {
+        const settings = await Noco.getAppSettings();
+
+        if (settings?.invite_only_signup && !is_invite && !workspace_invite) {
+          // SSO/OAuth callers register with an empty password.
+          NcError.badRequest(
+            password ? SIGNUP_INVITE_ONLY_MSG : SSO_SIGNUP_INVITE_ONLY_MSG,
+          );
+        } else {
+          roles = OrgUserRoles.VIEWER;
+        }
+      }
+
+      const token_version = randomTokenString();
+      const user = await User.insert(
+        {
+          email,
+          salt,
+          password,
+          email_verification_token,
+          roles,
+          token_version,
+          invite_token,
+          // set expiry only when an invite token is present
+          invite_token_expires: invite_token
+            ? new Date(Date.now() + 24 * 60 * 60 * 1000)
+            : null,
+          // `user_name` is deliberately not forwarded: it is absent from the CE
+          // User type, and neither edition's User.insert persists it.
+          display_name,
+          meta,
+        },
         ncMeta,
       );
-    }
 
-    // todo: update swagger type
-    return user as any;
+      // if first user and super admin, create a base
+      // On unlicensed on-prem (EE build), @EEOnly() falls back to this CE code,
+      // so on-prem also needs workspace + base creation here.
+      if (isFirstUser && (!isEE || isOnPrem)) {
+        try {
+          // Also makes this user the owner if a failed first signup left the workspace behind
+          await verifyDefaultWsOwner(ncMeta);
+          await ensureUserInDefaultOrg(user.id, undefined, ncMeta);
+
+          // todo: update swagger type
+          (user as any).createdProject = await this.createDefaultProject(
+            user,
+            req,
+            ncMeta,
+          );
+        } catch (e) {
+          await this.discardFailedFirstUser(user, e, ncMeta);
+          throw e;
+        }
+      } else if (!isFirstUser && !is_invite && !workspace_invite) {
+        // Only add to default workspace for self-signups, not invites.
+        // Workspace invites set the role explicitly via the invite flow;
+        // org invites call ensureUserInDefaultWorkspace separately.
+        await ensureUserInDefaultWorkspace(user.id, undefined, ncMeta);
+        await ensureUserInDefaultOrg(user.id, undefined, ncMeta);
+      }
+
+      // todo: update swagger type
+      return user as any;
+    }, ncMeta);
+  }
+
+  // Undoes a first signup whose setup failed. Never throws, so callers rethrow the setup error.
+  protected async discardFailedFirstUser(
+    user: Pick<User, 'id' | 'roles'>,
+    setupError: Error,
+    ncMeta = Noco.ncMeta,
+  ) {
+    if (!extractRolesObj(user.roles)?.[OrgUserRoles.SUPER_ADMIN]) {
+      this.logger.error(setupError?.message, setupError?.stack);
+      return;
+    }
+    try {
+      await User.delete(user.id, ncMeta);
+      this.logger.error(
+        `First-user setup failed for user ${user.id}, account removed: ${setupError?.message}`,
+        setupError?.stack,
+      );
+    } catch (cleanupError) {
+      // Keep the row: it is still the only first-user claimant, so demoting would leave no super admin.
+      this.logger.error(
+        `First-user setup failed for user ${user.id} and removing the account also failed; keeping it as the first user. Setup error: ${setupError?.message}. Cleanup error: ${cleanupError?.message}`,
+        setupError?.stack,
+      );
+    }
   }
 
   async passwordChange(param: {
@@ -225,12 +380,12 @@ export class UsersService {
 
     const user = await User.getByEmail(param.user.email);
 
-    const hashedPassword = await promisify(bcrypt.hash)(
+    const isValid = await promisify(bcrypt.compare)(
       currentPassword,
-      user.salt,
+      user.password,
     );
 
-    if (hashedPassword !== user.password) {
+    if (!isValid) {
       return NcError.badRequest('Current password is wrong');
     }
 
@@ -241,18 +396,33 @@ export class UsersService {
       salt,
       password,
       email: user.email,
-      token_version: randomTokenString(),
+      reset_password_token: null,
+      reset_password_expires: null,
     });
 
-    // delete all refresh token and populate a new one
-    await UserRefreshToken.deleteAllUserToken(user.id);
+    // The password is changed now; a failure here must not fail the request
+    // before the controller re-issues the current device's session.
+    let sessionsRevoked = true;
+    try {
+      await this.revokeAllSessions(user, {
+        revokeOAuthTokens: false,
+        reason: 'password_changed',
+      });
+      if (param.body.disconnectApps) await this.disconnectApps(user.id);
+    } catch (e) {
+      this.logger.error(
+        'Failed to revoke sessions after password change',
+        e?.stack,
+      );
+      sessionsRevoked = false;
+    }
 
     this.appHooksService.emit(AppEvents.USER_PASSWORD_CHANGE, {
       user: user,
       req: param.req,
     });
 
-    return true;
+    return { sessionsRevoked };
   }
 
   async passwordForgot(param: {
@@ -265,7 +435,7 @@ export class UsersService {
       param.body,
     );
 
-    const _email = param.body.email;
+    const _email = sanitizeEmail(param.body.email);
 
     if (!_email) {
       NcError.badRequest('Please enter your email address.');
@@ -276,11 +446,15 @@ export class UsersService {
 
     if (user) {
       const token = uuidv4();
+      // Issue the reset token WITHOUT rotating `token_version`. Rotating it here
+      // would invalidate every active access JWT the moment an unauthenticated
+      // caller requests a reset link for a known address, letting an attacker
+      // repeatedly sign a user out (CWE-400). Session revocation belongs in
+      // reset COMPLETION (passwordReset), not reset-token issuance.
       const updatedUser = await User.update(user.id, {
         email: user.email,
         reset_password_token: token,
         reset_password_expires: new Date(Date.now() + 60 * 60 * 1000),
-        token_version: randomTokenString(),
       });
       try {
         await this.mailService.sendMail({
@@ -296,12 +470,13 @@ export class UsersService {
         );
       }
 
+      // Unauthenticated endpoint: revoking here would let anyone sign a user
+      // out. passwordReset revokes on completion.
+
       this.appHooksService.emit(AppEvents.USER_PASSWORD_FORGOT, {
         user: user,
         req: param.req,
       });
-    } else {
-      return NcError.badRequest('Your email has not been registered.');
     }
 
     return true;
@@ -322,7 +497,7 @@ export class UsersService {
     if (!user || !user.email) {
       NcError.badRequest('Invalid reset url');
     }
-    if (new Date(user.reset_password_expires) < new Date()) {
+    if (isTokenExpired(user.reset_password_expires)) {
       NcError.badRequest('Password reset url expired');
     }
 
@@ -353,7 +528,7 @@ export class UsersService {
     if (!user) {
       NcError.badRequest('Invalid reset url');
     }
-    if (user.reset_password_expires < new Date()) {
+    if (isTokenExpired(user.reset_password_expires)) {
       NcError.badRequest('Password reset url expired');
     }
     if (user.provider && user.provider !== 'local') {
@@ -369,21 +544,43 @@ export class UsersService {
     const salt = await promisify(bcrypt.genSalt)(10);
     const password = await promisify(bcrypt.hash)(body.password, salt);
 
-    await User.update(user.id, {
-      salt,
-      password,
-      email: user.email,
-      reset_password_expires: null,
-      reset_password_token: '',
-      token_version: randomTokenString(),
-    });
+    // The read above is stale by the time we get here — the bcrypt hash alone is
+    // a ~100ms window in which the same link can be replayed. Claim the token in
+    // the write itself and reject if another request already consumed it.
+    const consumed = await User.consumeResetPasswordToken(
+      token,
+      { id: user.id, email: user.email },
+      { salt, password, token_version: randomTokenString() },
+    );
+
+    if (!consumed) {
+      NcError.badRequest('Invalid reset url');
+    }
+
+    // end every session, leaving tombstones so those devices are told
+    await UserRefreshToken.supersedeAllUserTokens(user.id, 'password_changed');
+    await NocoSocket.disconnectUsers([user.id]);
+
+    // The reset is committed and the link used up, so this must not fail it.
+    let appsDisconnected = !!body.disconnectApps;
+    if (body.disconnectApps) {
+      try {
+        await this.disconnectApps(user.id);
+      } catch (e) {
+        this.logger.error(
+          'Failed to disconnect apps after password reset',
+          e?.stack,
+        );
+        appsDisconnected = false;
+      }
+    }
 
     this.appHooksService.emit(AppEvents.USER_PASSWORD_RESET, {
       user: user,
       req: param.req,
     });
 
-    return true;
+    return { appsDisconnected };
   }
 
   async emailVerification(param: {
@@ -430,29 +627,111 @@ export class UsersService {
         NcError.badRequest(`Missing refresh token`);
       }
 
-      const oldRefreshToken = param.req.cookies.refresh_token;
+      const presentedToken = param.req.cookies.refresh_token;
+      const ncError = NcError.get(param.req.context);
 
-      const user = await User.getByRefreshToken(oldRefreshToken);
+      let userRefreshToken = await UserRefreshToken.getByToken(presentedToken);
+      let grace: Awaited<
+        ReturnType<typeof UserRefreshToken.getByRotatedToken>
+      > = null;
+
+      if (!userRefreshToken) {
+        // A mobile token rotated in the last minute, whose response was lost.
+        grace = await UserRefreshToken.getByRotatedToken(presentedToken);
+        userRefreshToken = grace?.row;
+      }
+
+      if (!userRefreshToken) {
+        const endReason = await UserRefreshToken.endReasonOf(presentedToken);
+        if (endReason) ncError.sessionSuperseded(endReason);
+        ncError.invalidRefreshToken('Invalid refresh token');
+      }
+
+      // Not `row.token`: a row may hold only the hash.
+      const oldRefreshToken = grace?.token ?? presentedToken;
+
+      // check if refresh token expired and delete it if expired
+      if (
+        userRefreshToken.expires_at &&
+        new Date(userRefreshToken.expires_at) < new Date()
+      ) {
+        await UserRefreshToken.deleteToken(oldRefreshToken);
+        ncError.invalidRefreshToken('Refresh token expired');
+      }
+
+      const user = await User.get(userRefreshToken.fk_user_id);
 
       if (!user) {
-        NcError.badRequest(`Invalid refresh token`);
+        ncError.invalidRefreshToken('Invalid refresh token');
       }
 
-      const refreshToken = randomTokenString();
+      User.assertNotBlocked(user);
 
-      try {
-        await UserRefreshToken.updateOldToken(oldRefreshToken, refreshToken);
-      } catch (error) {
-        console.error('Failed to update old refresh token:', error);
-        NcError.internalServerError('Failed to update refresh token');
+      let refreshToken: string;
+      if (grace) {
+        // A replayed lost response: the same successor, no second rotation.
+        refreshToken = grace.token;
+      } else {
+        refreshToken = randomTokenString();
+
+        // Rotation is a compare-and-swap: 0 rows means this token was already
+        // rotated (concurrent presentation / replay of a single-use token).
+        let rotatedRows: number;
+        try {
+          rotatedRows = await UserRefreshToken.updateOldToken(
+            oldRefreshToken,
+            refreshToken,
+          );
+        } catch (error) {
+          console.error('Failed to update old refresh token:', error);
+          NcError.internalServerError('Failed to update refresh token');
+        }
+
+        if (!rotatedRows) {
+          // Ended by a sign-in between reading the row and rotating it.
+          const endReason = await UserRefreshToken.endReasonOf(oldRefreshToken);
+          if (endReason) ncError.sessionSuperseded(endReason);
+          // Reject without minting a second token. Deliberately not invalidating
+          // the user's whole token set: rows are per-login with no lineage column,
+          // so that would sign them out on every device for what is usually a
+          // benign double-submit.
+          NcError.unauthorized('Invalid refresh token');
+        }
+
+        // Best effort: without it a lost response costs a sign-in, not this refresh.
+        try {
+          await UserRefreshToken.rememberRotation(
+            oldRefreshToken,
+            refreshToken,
+            userRefreshToken,
+          );
+        } catch (e) {
+          this.logger.error(e.message, e.stack);
+        }
       }
 
-      setTokenCookie(param.res, refreshToken);
+      let sid = userRefreshToken.session_id;
+      if (!sid) {
+        sid = await UserRefreshToken.ensureSessionId({
+          token: refreshToken,
+          session_id: sid,
+        });
+        // The row's earlier JWTs carry no sid, so only token_version ends
+        // them; the JWT minted below carries the new one.
+        user.token_version = randomTokenString();
+        await User.update(user.id, { token_version: user.token_version });
+      }
+
+      setTokenCookie(param.res, refreshToken, param.req);
 
       return {
-        token: genJwt(user, Noco.getConfig()),
+        token: genJwt(
+          { ...user, extra: userRefreshToken.meta, sid },
+          Noco.getConfig(),
+        ),
       } as any;
     } catch (e) {
+      if (e?.details?.reason === 'invalid_refresh_token') throw e;
       NcError.badRequest(e.message);
     }
   }
@@ -464,7 +743,8 @@ export class UsersService {
   }): Promise<any> {
     validatePayload('swagger.json#/components/schemas/SignUpReq', param.body);
 
-    const { email: _email, token, ignore_subscribe } = param.req.body;
+    const { email: rawEmail, token, ignore_subscribe } = param.req.body;
+    const _email = sanitizeEmail(rawEmail);
 
     let { password } = param.req.body;
 
@@ -478,17 +758,31 @@ export class UsersService {
       NcError.badRequest(`Invalid email`);
     }
 
+    // Reject aliases (always abusive) — also refuses accepting an invite made out to one
+    if (isEmailAlias(_email)) {
+      NcError.badRequest(emailAliasNotAllowedMessage());
+    }
+
     const email = _email.toLowerCase();
 
     this.validateEmailPattern(email);
 
-    let user = await User.getByEmail(email);
+    // Check for existing user by canonical email to prevent alias abuse
+    let user = await User.getByCanonicalEmail(email);
 
     if (user) {
       if (token) {
-        if (token !== user.invite_token) {
+        // A completed account never redeems a token; any sign-in clears it (see login).
+        if (!safeEqual(token, user.invite_token)) {
+          // Same rule as for an unknown email, so a live token cannot tell registered emails apart.
+          NcError.badRequest(
+            (await User.hasPendingInvite(token))
+              ? 'This invite was sent to a different email address'
+              : 'Invalid invite url',
+          );
+        } else if (user.password) {
           NcError.badRequest(`Invalid invite url`);
-        } else if (user.invite_token_expires < new Date()) {
+        } else if (isTokenExpired(user.invite_token_expires)) {
           NcError.badRequest(
             'Expired invite url, Please contact super admin to get a new invite url',
           );
@@ -497,6 +791,13 @@ export class UsersService {
         // todo : opening up signup for timebeing
         // return next(new Error(`Email '${email}' already registered`));
       }
+    } else if (token) {
+      // Unknown tokens get the same answer as for a known email, so invite-only stays uniform.
+      NcError.badRequest(
+        (await User.hasPendingInvite(token))
+          ? 'This invite was sent to a different email address'
+          : 'Invalid invite url',
+      );
     }
 
     const salt = await promisify(bcrypt.genSalt)(10);
@@ -519,20 +820,33 @@ export class UsersService {
           email: user.email,
         });
       } else {
-        NcError.badRequest('User already exist');
+        // One answer for registered, invited and SSO accounts; invite-only matches a new email's.
+        NcError.badRequest(
+          (await Noco.getAppSettings())?.invite_only_signup
+            ? SIGNUP_INVITE_ONLY_MSG
+            : SIGNUP_EMAIL_UNAVAILABLE_MSG,
+        );
       }
     } else {
-      const { createdProject: _createdProject } =
-        await this.registerNewUserIfAllowed({
+      // Lock outside the claim, so waiting on it cannot outlast the claim's TTL.
+      const { createdProject: _createdProject } = await withFirstUserLock(() =>
+        withSignupClaim(
           email,
-          salt,
-          password,
-          email_verification_token,
-          req: param.req,
-        });
+          () => User.getByCanonicalEmail(email),
+          () =>
+            this.registerNewUserIfAllowed({
+              email,
+              salt,
+              password,
+              email_verification_token,
+              req: param.req,
+            }),
+        ),
+      );
       createdProject = _createdProject;
     }
-    user = await User.getByEmail(email);
+    // An accepted invite keeps the invited address, which may only match canonically
+    user = user ? await User.get(user.id) : await User.getByEmail(email);
 
     // TODO: Right now we are not actively enforcing email verification @pranavxc
     // so we are not sending email verification email
@@ -552,11 +866,16 @@ export class UsersService {
       );
     }
 */
+    const handoff = await this.mobileHandoff(user, param.req);
+    if (handoff) return { ...handoff, createdProject };
+
     const refreshToken = randomTokenString();
 
-    await UserRefreshToken.insert({
+    const sid = await UserRefreshToken.startSession({
       token: refreshToken,
       fk_user_id: user.id,
+      client: 'web',
+      device: deviceLabel(param.req.headers?.['user-agent'], 'web'),
     });
 
     setTokenCookie(param.res, refreshToken);
@@ -579,10 +898,28 @@ export class UsersService {
       req: param.req,
     });
 
-    return { ...(await this.login(user, param.req)), createdProject };
+    return {
+      ...(await this.login({ ...user, sid }, param.req)),
+      createdProject,
+    };
   }
 
-  async login(user: UserType & { provider?: string }, req: any) {
+  async login(
+    user: UserType & { provider?: string; sid?: string },
+    req: NcRequest,
+  ) {
+    // Reject at signin so a blocked user gets a clear failure instead of a
+    // successful login followed by 401s on every subsequent request.
+    User.assertNotBlocked(user);
+
+    // Signing in by any provider completes signup, so the invite can no longer set a password.
+    if (user.id && (await User.get(user.id))?.invite_token) {
+      await User.update(user.id, {
+        invite_token: null,
+        invite_token_expires: null,
+      });
+    }
+
     this.appHooksService.emit(AppEvents.USER_SIGNIN, {
       user,
       req,
@@ -597,11 +934,29 @@ export class UsersService {
       this.clearCookie(param);
       const user = (param.req as any).user;
       if (user?.id) {
-        await User.update(user.id, {
-          token_version: randomTokenString(),
-        });
-        // todo: clear only token present in cookie to avoid invalidating all refresh token
-        await UserRefreshToken.deleteAllUserToken(user.id);
+        if (user.sid) {
+          // This session only; its JWTs die with its row.
+          await UserRefreshToken.deleteSession(user.id, user.sid);
+        } else {
+          // A JWT from before session ids ends only with token_version; the
+          // user's other sessions survive it by refreshing.
+          const presented = param.req.cookies?.refresh_token;
+          const row = presented
+            ? await UserRefreshToken.getByToken(presented)
+            : null;
+          if (row?.fk_user_id === user.id) {
+            await UserRefreshToken.deleteToken(presented);
+          }
+          await User.update(user.id, {
+            token_version: randomTokenString(),
+          });
+        }
+        // The handshake checks only at connect; the user's other sessions
+        // reconnect and re-handshake, the ended one can't.
+        await NocoSocket.disconnectUsers([user.id]);
+        // OAuth tokens are not revoked on sign-out: sign-out ends the user's
+        // own session, not third-party OAuth client grants. They are revoked
+        // only when the user asks to disconnect apps.
       }
       return { msg: 'Signed out successfully' };
     } catch (e) {
@@ -611,6 +966,7 @@ export class UsersService {
 
   protected clearCookie(param: { res: any; req: any }) {
     param.res.clearCookie('refresh_token');
+    clearAuthCookie(param.res);
   }
 
   private async createDefaultProject(
@@ -630,7 +986,172 @@ export class UsersService {
     return base;
   }
 
-  async setRefreshToken({ res, req }) {
+  // Test-only bypass: parallel Playwright workers share user@nocodb.com
+  // and would otherwise invalidate each other's sessions. EE overrides to
+  // add an operator-controlled opt-out as well.
+  protected shouldEnforceSingleSession(_req?: any): boolean {
+    return process.env.PLAYWRIGHT_TEST !== 'true';
+  }
+
+  /**
+   * A PKCE challenge swaps the session for a one-time code bound to it, which
+   * the app trades with the verifier in `redeemMobileHandoff`: the only way
+   * to a mobile session. Single use through its pending row in the meta DB.
+   * Bound to the redirect_uri it may be sent to, which the exchange must name.
+   * No challenge (undefined): no hand-off.
+   */
+  async mobileHandoff(
+    user: Pick<NcRequest['user'], 'id' | 'extra' | 'provider' | 'sid'>,
+    req: Pick<NcRequest, 'headers' | 'ncSiteUrl'>,
+    request: MobileHandoffRequest | undefined = mobileHandoffFromHeaders(
+      req.headers,
+    ),
+  ): Promise<{ code: string } | null> {
+    if (!request) return null;
+    const { challenge, redirectUri } = request;
+    // RFC 7636: base64url(sha256(verifier)) is always 43 characters.
+    if (
+      typeof challenge !== 'string' ||
+      !/^[A-Za-z0-9_-]{43}$/.test(challenge)
+    ) {
+      NcError.badRequest('Invalid code_challenge');
+    }
+    if (
+      redirectUri !== undefined &&
+      !isAllowedMobileRedirect(redirectUri, {
+        userAgent: req.headers?.['user-agent'],
+        siteUrl: req.ncSiteUrl,
+        touch: request.touch,
+      })
+    ) {
+      NcError.badRequest('Invalid redirect_uri');
+    }
+    const code = jwt.sign(
+      {
+        purpose: MOBILE_HANDOFF_PURPOSE,
+        id: user.id,
+        challenge,
+        ...(redirectUri !== undefined && { redirect_uri: redirectUri }),
+        // The session's identity (SSO org/client, Cognito flavour): MFA gating
+        // and org scoping read it, so the mobile session must keep it.
+        extra: user.extra,
+        provider: user.provider,
+        // The approving session; the code dies with it.
+        sid: user.sid,
+        // Two codes minted in one second must not share a row.
+        jti: randomBytes(16).toString('hex'),
+      },
+      Noco.getConfig().auth.jwt.secret,
+      { expiresIn: MOBILE_HANDOFF_TTL_SECONDS, algorithm: 'HS256' },
+    );
+    await UserRefreshToken.insertHandoff(
+      user.id,
+      code,
+      dayjs().add(MOBILE_HANDOFF_TTL_SECONDS, 'second').toDate(),
+    );
+    return { code };
+  }
+
+  /**
+   * Trades a hand-off code and its PKCE verifier for the user it signs in,
+   * with the session identity the code carried. Works once.
+   */
+  async redeemMobileHandoff(
+    context: NcContext,
+    code: unknown,
+    verifier: unknown,
+    redirectUri: unknown,
+  ): Promise<NcRequest['user']> {
+    const ncError = NcError.get(context);
+    // RFC 7636: verifiers are 43-128 characters.
+    if (
+      typeof code !== 'string' ||
+      typeof verifier !== 'string' ||
+      !/^[A-Za-z0-9._~-]{43,128}$/.test(verifier) ||
+      (redirectUri !== undefined && typeof redirectUri !== 'string')
+    ) {
+      return ncError.badRequest('Invalid code or code_verifier');
+    }
+
+    let payload: {
+      purpose?: string;
+      id?: string;
+      challenge?: string;
+      redirect_uri?: string;
+      extra?: SessionExtra;
+      provider?: string;
+      sid?: string;
+    };
+    try {
+      payload = jwt.verify(code, Noco.getConfig().auth.jwt.secret, {
+        algorithms: ['HS256'],
+      }) as typeof payload;
+    } catch {
+      return ncError.unauthorized('Invalid or expired code');
+    }
+    if (payload?.purpose !== MOBILE_HANDOFF_PURPOSE || !payload.id) {
+      ncError.unauthorized('Invalid or expired code');
+    }
+
+    const computed = Buffer.from(
+      createHash('sha256').update(verifier).digest('base64url'),
+    );
+    const expected = Buffer.from(String(payload.challenge));
+    if (
+      computed.length !== expected.length ||
+      !timingSafeEqual(computed, expected) ||
+      payload.redirect_uri !== redirectUri
+    ) {
+      ncError.unauthorized('Invalid or expired code');
+    }
+
+    if (
+      payload.sid &&
+      !(await UserRefreshToken.isSessionActive(payload.sid, payload.id))
+    ) {
+      ncError.unauthorized('Invalid or expired code');
+    }
+
+    // After PKCE, so a stranger holding the code can't burn it.
+    if (!(await UserRefreshToken.claimHandoff(code))) {
+      ncError.unauthorized('Code already used');
+    }
+
+    const user = await User.get(payload.id);
+    if (!user) return ncError.unauthorized('Invalid or expired code');
+    User.assertNotBlocked(user);
+
+    return {
+      ...(await User.getWithRoles(context, user.id, { user })),
+      ...(payload.extra ? { extra: payload.extra } : {}),
+      ...(payload.provider ? { provider: payload.provider } : {}),
+    } as NcRequest['user'];
+  }
+
+  /** Tells the account owner a phone signed in. Not awaited by sign-in. */
+  notifyMobileSignIn(req: NcRequest) {
+    this.mailService
+      .sendMail({
+        mailEvent: MailEvent.MOBILE_SIGN_IN,
+        payload: { req, user: req.user },
+      })
+      .catch((e) => this.logger.warn(`Mobile sign-in mail: ${e?.message}`));
+  }
+
+  /**
+   * Starts a session. `client` defaults to the caller's own session kind, which
+   * the JWT strategy read from its session row, so a re-issue keeps it; only
+   * the mobile token exchange asks for 'mobile'.
+   */
+  async setRefreshToken({
+    res,
+    req,
+    client,
+  }: {
+    res: Response;
+    req: NcRequest;
+    client?: SessionClient;
+  }) {
     const userId = req.user?.id;
 
     if (!userId) return;
@@ -639,22 +1160,106 @@ export class UsersService {
 
     if (!user) return;
 
+    client ??= req.user?.client ?? 'web';
     const refreshToken = randomTokenString();
 
-    if (!user['token_version']) {
-      user['token_version'] = randomTokenString();
+    // Single-session enforcement, per client kind: a sign-in ends the user's
+    // other sessions of its kind, whose JWTs die with their rows. API tokens
+    // are not sessions and are unaffected. The bypass conditions live in
+    // `shouldEnforceSingleSession`, which EE overrides.
+    const swept = this.shouldEnforceSingleSession(req)
+      ? await UserRefreshToken.deleteAllUserTokenOfClient(user.id, client)
+      : undefined;
 
+    // Rotated for users that pre-date the column, and to end a JWT without a
+    // `sid`; the other kind's sessions recover by refreshing.
+    if (!user.token_version || swept?.legacy) {
+      user.token_version = randomTokenString();
       await User.update(user.id, {
-        token_version: user['token_version'],
+        token_version: user.token_version,
       });
     }
+    // The handshake checks only at connect.
+    if (swept?.ended) {
+      await NocoSocket.disconnectUsers([user.id]);
+    }
+    // req.user can predate a rotation earlier in this request (password
+    // change, sign-out of other sessions).
+    if (req.user) {
+      req.user.token_version = user.token_version;
+    }
 
-    await UserRefreshToken.insert({
+    const sid = await UserRefreshToken.startSession({
       token: refreshToken,
       fk_user_id: user.id,
+      client,
       meta: req.user?.extra,
+      device: deviceLabel(req.headers?.['user-agent'], client),
     });
 
-    setTokenCookie(res, refreshToken);
+    // The JWT minted next (login/genJwt) belongs to this session.
+    if (req.user) {
+      req.user.sid = sid;
+    }
+
+    setTokenCookie(res, refreshToken, req);
+  }
+
+  /** The user's signed-in devices; `current` is the one asking. */
+  async listSessions(
+    user: Pick<UserType, 'id'> & { sid?: string },
+  ): Promise<SessionInfoType[]> {
+    const sessions = await UserRefreshToken.listSessions(user.id);
+    return sessions.map((session) => ({
+      ...session,
+      created_at: new Date(session.created_at).toISOString(),
+      last_active_at: new Date(session.last_active_at).toISOString(),
+      current: session.id === user.sid,
+    }));
+  }
+
+  /** Ends one of the user's other sessions; false when it isn't a live one of theirs. */
+  async signOutSession(userId: string, sid: string): Promise<boolean> {
+    const ended = await UserRefreshToken.endSession(
+      userId,
+      sid,
+      'signed_out_others',
+    );
+    // The socket handshake checks the session only once, at connect.
+    if (ended) await NocoSocket.disconnectSession(userId, sid);
+    return ended;
+  }
+
+  // Invalidates every session of the user, including the caller's; the caller
+  // re-issues one for the current device. API tokens are left alone.
+  async revokeAllSessions(
+    user: Pick<UserType, 'id' | 'email'>,
+    {
+      revokeOAuthTokens = true,
+      reason = 'signed_out_others',
+    }: { revokeOAuthTokens?: boolean; reason?: SessionEndReason } = {},
+  ) {
+    await User.update(user.id, {
+      email: user.email,
+      token_version: randomTokenString(),
+    });
+    await UserRefreshToken.supersedeAllUserTokens(user.id, reason);
+    // The socket handshake checks token_version only once, at connect.
+    await NocoSocket.disconnectUsers([user.id]);
+    if (revokeOAuthTokens) {
+      await this.revokeAllOAuthTokensByUser(user.id);
+    }
+  }
+
+  protected async revokeAllOAuthTokensByUser(userId: string) {
+    await OAuthToken.revokeAllByUser(userId);
+  }
+
+  // "Also disconnect apps" on a password change/reset: OAuth grants and every
+  // token the user minted. None of these are tied to token_version.
+  protected async disconnectApps(userId: string) {
+    await this.revokeAllOAuthTokensByUser(userId);
+    await ApiToken.deleteByUser(userId);
+    await MCPToken.bulkDelete({ fk_user_id: userId });
   }
 }

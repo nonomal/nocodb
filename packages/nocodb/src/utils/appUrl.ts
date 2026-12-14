@@ -1,6 +1,7 @@
-export const getAppUrl = () => {
-  const siteUrl =
-    process.env.NC_PUBLIC_URL || `http://localhost:${process.env.PORT || 8080}`;
+import { ncSiteUrl } from '~/utils/envs';
 
-  return `${siteUrl}${process.env.NC_DASHBOARD_URL ?? '/dashboard'}`;
+export const getAppUrl = () => {
+  const siteUrl = ncSiteUrl || `http://localhost:${process.env.PORT || 8080}`;
+
+  return `${siteUrl}${process.env.NC_DASHBOARD_URL ?? '/'}`;
 };

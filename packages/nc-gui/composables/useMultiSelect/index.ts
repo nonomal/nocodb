@@ -6,6 +6,7 @@ import type { Ref } from 'vue'
 import { computed } from 'vue'
 import { ComputedTypePasteError } from '../../error/computed-type-paste.error'
 import { SelectTypeConversionError } from '../../error/select-type-conversion.error'
+import { SilentTypeConversionError } from '../../error/silent-type-conversion.error'
 import type { SuppressedError } from '../../error/suppressed.error'
 import { TypeConversionError } from '../../error/type-conversion.error'
 import { generateUniqueColumnName } from '../../helpers/parsers/parserHelpers'
@@ -24,7 +25,7 @@ export function useMultiSelect(
   _meta: MaybeRef<TableType | undefined>,
   fields: MaybeRef<ColumnType[]>,
   data: MaybeRef<Row[]> | MaybeRef<Map<number, Row>>,
-  _totalRows?: MaybeRef<number>,
+  _totalRows: MaybeRef<number> | undefined,
   _editEnabled: MaybeRef<boolean>,
   isPkAvail: MaybeRef<boolean | undefined>,
   contextMenu: Ref<boolean>,
@@ -48,19 +49,14 @@ export function useMultiSelect(
   }>,
   keyEventHandler?: Function,
   syncCellData?: Function,
-  bulkUpdateRows?: (
-    rows: Row[],
-    props: string[],
-    metas?: { metaValue?: TableType; viewMetaValue?: ViewType },
-    undo?: boolean,
-  ) => Promise<void>,
+  bulkUpdateRows?: (rows: Row[], props: string[], metas?: { metaValue?: TableType; viewMetaValue?: ViewType }) => Promise<void>,
   bulkUpsertRows?: (
     insertRows: Row[],
     updateRows: Row[],
     props: string[],
     metas?: { metaValue?: TableType; viewMetaValue?: ViewType },
     newColumns?: Partial<ColumnType>[],
-  ) => Promise<void>,
+  ) => Promise<Record<string, any>[] | void>,
   fillHandle?: MaybeRef<HTMLElement | undefined>,
   view?: MaybeRef<ViewType | undefined>,
   paginationData?: MaybeRef<PaginatedType | undefined>,
@@ -72,13 +68,13 @@ export function useMultiSelect(
 ) {
   const meta = ref(_meta)
 
-  const MAX_ROW_SELECTION = 100
-
   const CHUNK_SIZE = 50
+
+  const LINK_BY_DISPLAY_VALUE_BATCH_SIZE = 100
 
   const { t } = useI18n()
 
-  const { copy } = useCopy()
+  const { copy, copyMimes } = useCopy()
 
   const { getMeta, metas } = useMetas()
 
@@ -92,13 +88,15 @@ export function useMultiSelect(
 
   const { $api } = useNuxtApp()
 
-  const { addUndo, clone, defineViewScope } = useUndoRedo()
+  const { internalGet } = useInternalBatch()
+
+  const { fillRows } = useNocoAi()
 
   const { isDataReadOnly } = useRoles()
 
   const { meta: metaKey } = useMagicKeys()
 
-  const { isAiFeaturesEnabled } = useNocoAi()
+  const { isFeatureEnabled } = useBetaFeatureToggle()
 
   const { isSqlView, isExternalSource } = useSmartsheetStoreOrThrow()
 
@@ -107,11 +105,21 @@ export function useMultiSelect(
 
   const { batchUploadFiles } = useAttachment()
 
+  const {
+    setCellClipboardDataItem,
+    getClipboardItemId,
+    getCurrentCopiedCellClipboardData,
+    extractCellClipboardData,
+    waitingCellClipboardDataIds,
+  } = useNcClipboardData()
+
+  // Trigger a view-data reload after operations that change links — lookup/rollup
+  // values depend on linked records and don't update via cell sync alone.
+  const reloadViewDataHook = inject(ReloadViewDataHookInj, createEventHook())
+
   const aiMode = ref(false)
 
   const isArrayStructure = typeof unref(data) === 'object' && Array.isArray(unref(data))
-
-  const paginationDataRef = ref(paginationData)
 
   const editEnabled = ref(_editEnabled)
 
@@ -138,11 +146,12 @@ export function useMultiSelect(
   )
 
   function limitSelection(anchor: Cell, end: Cell): Cell {
+    const maxRowSelection = appInfo.value.ncGridMaxSelectionLimit || 1000
     const limitedEnd = { ...end }
     const totalRows = Math.abs(end.row - anchor.row) + 1
-    if (totalRows > MAX_ROW_SELECTION) {
+    if (totalRows > maxRowSelection) {
       const direction = end.row > anchor.row ? 1 : -1
-      limitedEnd.row = anchor.row + (MAX_ROW_SELECTION - 1) * direction
+      limitedEnd.row = anchor.row + (maxRowSelection - 1) * direction
     }
     return limitedEnd
   }
@@ -159,69 +168,39 @@ export function useMultiSelect(
     activeCell.col = col
   }
 
-  const valueToCopy = (
-    rowObj: Row,
-    columnObj: ColumnType,
-    option?: {
-      skipUidt?: UITypes[]
-    },
-  ) => {
-    const textToCopy = (columnObj.title && rowObj.row[columnObj.title]) ?? ''
-
-    if (option?.skipUidt?.includes(columnObj.uidt as UITypes)) {
-      return textToCopy
-    }
-    return ColumnHelper.parseValue(textToCopy, {
-      col: columnObj,
-      isMysql,
-      isPg,
-      meta: meta.value,
-      metas: metas.value,
-      rowId: isMm(columnObj) ? extractPkFromRow(rowObj.row, meta.value?.columns as ColumnType[]) : null,
-    })
-  }
-
-  const serializeRange = (
-    rows: Row[],
-    cols: ColumnType[],
-    option?: {
-      skipUidt?: UITypes[]
-    },
-  ) => {
-    let html = '<table>'
-    let text = ''
-    const json: string[][] = []
-
-    rows.forEach((row, i) => {
-      let copyRow = '<tr>'
-      const jsonRow: string[] = []
-      cols.forEach((col, i) => {
-        const value = valueToCopy(row, col, option)
-        copyRow += `<td>${value}</td>`
-        text = `${text}${value}${cols.length - 1 !== i ? '\t' : ''}`
-        jsonRow.push(value)
-      })
-      html += `${copyRow}</tr>`
-      if (rows.length - 1 !== i) {
-        text = `${text}\n`
-      }
-      json.push(jsonRow)
-    })
-    html += '</table>'
-
-    return { html, text, json }
-  }
-
   const copyTable = async (rows: Row[], cols: ColumnType[]) => {
-    const { html: copyHTML, text: copyPlainText } = serializeRange(rows, cols)
+    const {
+      html: copyHTML,
+      text: copyPlainText,
+      clipboardItemConfig,
+    } = serializeRange(
+      rows,
+      cols,
+      {
+        isPg,
+        isMysql,
+        meta: meta.value,
+        metas: metas.value,
+      },
+      { enrichClipboard: true },
+    )
 
     const blobHTML = new Blob([copyHTML], { type: 'text/html' })
     const blobPlainText = new Blob([copyPlainText], { type: 'text/plain' })
 
-    return (
-      navigator.clipboard?.write([new ClipboardItem({ [blobHTML.type]: blobHTML, [blobPlainText.type]: blobPlainText })]) ??
-      copy(copyPlainText)
-    )
+    const clipboardItem: NcClipboardDataItemType = {
+      ...clipboardItemConfig,
+      tableId: meta.value?.id,
+      id: getClipboardItemId(),
+    }
+
+    const res = await (navigator.clipboard?.write([
+      new ClipboardItem({ [blobHTML.type]: blobHTML, [blobPlainText.type]: blobPlainText }),
+    ]) ?? copy(copyPlainText))
+
+    setCellClipboardDataItem(clipboardItem)
+
+    return res
   }
 
   async function copyValue(ctx?: Cell) {
@@ -262,9 +241,35 @@ export function useMultiSelect(
           if (!rowObj) return
           const columnObj = unref(fields)[cpCol]
 
-          const textToCopy = valueToCopy(rowObj, columnObj)
+          const { textToCopy, cellValue, clipboardColumn, rowId, clipboardContent } = valueToCopy(
+            rowObj,
+            columnObj,
+            {
+              meta: meta.value,
+              metas: metas.value,
+              isPg,
+              isMysql,
+            },
+            { enrichClipboard: true, includeHtml: true },
+          )
 
-          await copy(isValidValue(textToCopy) ? textToCopy : '')
+          // Must be a string: `copiedPlainText` is strict-compared against the OS
+          // clipboard text on paste, so a number here silently drops the item.
+          const plainTextValue = isValidValue(textToCopy) ? String(textToCopy) : ''
+
+          await copyMimes({ 'text/plain': plainTextValue, ...clipboardContent })
+
+          const clipboardItem: NcClipboardDataItemType = {
+            dbCellValueArr: [[cellValue]],
+            columns: [clipboardColumn],
+            copiedPlainText: plainTextValue,
+            copiedHtml: clipboardContent['text/html'],
+            rowIds: [rowId],
+            tableId: meta.value?.id,
+            id: getClipboardItemId(),
+          }
+
+          setCellClipboardDataItem(clipboardItem)
           message.toast(
             t(`msg.toast.nCellCopied`, {
               n: 1,
@@ -401,6 +406,46 @@ export function useMultiSelect(
     scrollToCell?.(row, col)
   }
 
+  /** Range-paste entry for a link column: the row's links are replaced by the records the text names. */
+  function getLinkPasteEntry(row: Row, col: ColumnType, text?: string) {
+    if (!row || row.rowMeta?.new || row.rowMeta?.isExistingRow === false) return
+
+    const displayValues = (text ?? '')
+      .split(',')
+      .map((v: string) => v.trim())
+      .filter(Boolean)
+    if (!displayValues.length) return
+
+    const rowId = extractPkFromRow(row.row, meta.value?.columns as ColumnType[])
+    if (!rowId) return
+
+    return { columnId: col.id as string, rowId, displayValues }
+  }
+
+  async function linkByDisplayValues(entries: { columnId: string; rowId: string; displayValues: string[] }[]) {
+    if (!entries.length) return
+
+    try {
+      // Chunked to stay within the backend per-request entry cap
+      for (let i = 0; i < entries.length; i += LINK_BY_DISPLAY_VALUE_BATCH_SIZE) {
+        await api.internal.postOperation(
+          meta.value?.fk_workspace_id ?? base.value.fk_workspace_id,
+          meta.value?.base_id ?? base.value.id,
+          {
+            operation: 'nestedDataBulkLinkByDisplayValue',
+            tableId: meta.value?.id as string,
+            viewId: activeView?.value?.id,
+          },
+          entries.slice(i, i + LINK_BY_DISPLAY_VALUE_BATCH_SIZE),
+        )
+      }
+    } catch (e: any) {
+      message.error(await extractSdkResponseErrorMsg(e))
+    }
+
+    reloadViewDataHook?.trigger({ shouldShowLoading: false })
+  }
+
   function isPasteable(row?: Row, col?: ColumnType, showInfo = false) {
     if (!row || !col) {
       if (showInfo) {
@@ -488,22 +533,37 @@ export function useMultiSelect(
       const rowObj = data[rowIndex]
       if (rowObj) {
         for (const [colIndex, cpCol] of cpCols.entries()) {
-          const pasteValue = convertCellData(
-            {
-              value: fillValuesByCols[colIndex!]![incrementIndex],
-              to: cpCol.uidt as UITypes,
-              column: cpCol,
-              appInfo: unref(appInfo),
-              maxAttachmentsAllowedInCell: maxAttachmentsAllowedInCell.value,
-              showUpgradeToAddMoreAttachmentsInCell,
-              isInfoShown: isColInfoShown[cpCol.title!],
-              markInfoShown: () => {
-                isColInfoShown[cpCol.title!] = true
+          let pasteValue: any
+
+          try {
+            pasteValue = convertCellData(
+              {
+                value: fillValuesByCols[colIndex!]![incrementIndex],
+                to: cpCol.uidt as UITypes,
+                column: cpCol,
+                appInfo: unref(appInfo),
+                maxAttachmentsAllowedInCell: maxAttachmentsAllowedInCell.value,
+                showUpgradeToAddMoreAttachmentsInCell,
+                isInfoShown: isColInfoShown[cpCol.title!],
+                markInfoShown: () => {
+                  isColInfoShown[cpCol.title!] = true
+                },
               },
-            },
-            isMysql(meta.value?.source_id),
-            true,
-          )
+              isMysql(meta.value?.source_id),
+              true,
+            )
+          } catch (ex) {
+            // Only conversion failures are per-column recoverable; anything else
+            // still aborts so it stays visible.
+            if (!(ex instanceof TypeConversionError) || ex instanceof ComputedTypePasteError) throw ex
+
+            // A column the serializer rejects (link cells, whose clipboard text
+            // is the display value) must not take the whole fill down with it.
+            // Leave the cell untouched rather than writing null — the title is
+            // still sent to bulkUpdateRows below.
+            continue
+          }
+
           rowObj.row[cpCol.title] = pasteValue
         }
         rowsToPaste.push(rowObj)
@@ -545,7 +605,12 @@ export function useMultiSelect(
 
           const cpcols = unref(fields).slice(selectedRange.start.col, selectedRange.end.col + 1) // slice the selected cols for copy
 
-          const rawMatrix = serializeRange(cprows, cpcols).json
+          const rawMatrix = serializeRange(cprows, cpcols, {
+            isPg,
+            isMysql,
+            meta: meta.value,
+            metas: metas.value,
+          }).json
 
           const fillDirection = fillRange._start.row <= fillRange._end.row ? 1 : -1
           const startRangeBottomMost = Math.max(
@@ -707,40 +772,46 @@ export function useMultiSelect(
             // string[] of Ids of rows to paste
             const generateIds = rowsToPaste.map((row) => extractPkFromRow(row.row, meta.value?.columns as ColumnType[]))
 
-            $api.ai
-              .dataFill(meta.value?.id, {
+            fillRows(
+              meta.value?.id as string,
+              {
                 rows: sampleRows,
                 generateIds,
                 numRows: generateIds.length,
-              })
-              .then((r: Record<string, any>[]) => {
-                if (fillRange._start === null || fillRange._end === null) return
-                // update cells with the generated data
+              },
+              {
+                workspaceId: (meta.value as any)?.fk_workspace_id ?? base.value!.fk_workspace_id!,
+                baseId: meta.value!.base_id!,
+              },
+            ).then((r?: Record<string, any>[]) => {
+              if (!r) return
+              if (fillRange._start === null || fillRange._end === null) return
+              // update cells with the generated data
 
-                for (const row of rowsToPaste.concat(rowsToFill)) {
-                  const generatedRow = r.find(
-                    (genRow) =>
-                      extractPkFromRow(row.row, meta.value?.columns as ColumnType[]) ===
-                      extractPkFromRow(genRow, meta.value?.columns as ColumnType[]),
-                  )
+              for (const row of rowsToPaste.concat(rowsToFill)) {
+                const generatedRow = r.find(
+                  (genRow) =>
+                    extractPkFromRow(row.row, meta.value?.columns as ColumnType[]) ===
+                    extractPkFromRow(genRow, meta.value?.columns as ColumnType[]),
+                )
 
-                  if (!generatedRow) {
-                    continue
-                  }
-
-                  for (const prop of propsToPaste.concat(propsToFill)) {
-                    row.row[prop] = generatedRow[prop]
-                  }
+                if (!generatedRow) {
+                  continue
                 }
 
-                bulkUpdateRows?.(rowsToPaste.concat(rowsToFill), propsToPaste.concat(propsToFill)).then(() => {
-                  if (fillRange._start === null || fillRange._end === null) return
-                  selectedRange.startRange(tempActiveCell)
-                  selectedRange.endRange(fillRange._end)
-                  makeActive(tempActiveCell.row, tempActiveCell.col)
-                  fillRange.clear()
-                })
+                for (const prop of propsToPaste.concat(propsToFill)) {
+                  row.row[prop] = generatedRow[prop]
+                }
+              }
+
+              bulkUpdateRows?.(rowsToPaste.concat(rowsToFill), propsToPaste.concat(propsToFill)).then(() => {
+                if (fillRange._start === null || fillRange._end === null) return
+                selectedRange.startRange(tempActiveCell)
+                selectedRange.endRange(fillRange._end)
+                makeActive(tempActiveCell.row, tempActiveCell.col)
+                fillRange.clear()
               })
+            })
             return
           }
 
@@ -960,13 +1031,16 @@ export function useMultiSelect(
   const handleThrottledKeyDownAction = useThrottleFn(handleKeyDownAction, 60)
 
   const handleKeyDown = async (e: KeyboardEvent) => {
+    // Skip keyboard handling during IME composition (e.g. Japanese, Chinese, Korean input)
+    if (e.isComposing) return
+
     // invoke the keyEventHandler if provided and return if it returns true
 
     if (isArrayStructure ? await keyEventHandler?.(e) : keyEventHandler?.(e)) {
       return true
     }
 
-    if (isExpandedCellInputExist() || isLinkDropdownExist()) {
+    if (isExpandedCellInputExist() || isLinkDropdownExist() || isInterfaceRecordSheetOpen()) {
       return
     }
 
@@ -1051,7 +1125,7 @@ export function useMultiSelect(
       return
     }
 
-    if (isDrawerOrModalExist() || isExpandedCellInputExist() || isLinkDropdownExist()) {
+    if (isDrawerOrModalExist() || isExpandedCellInputExist() || isLinkDropdownExist() || isInterfaceRecordSheetOpen()) {
       return
     }
 
@@ -1071,6 +1145,13 @@ export function useMultiSelect(
 
     // Replace \" with " in clipboard data
     let clipboardData = e.clipboardData?.getData('text/plain') || ''
+
+    const storedCopiedData = getCurrentCopiedCellClipboardData(clipboardData)
+
+    // Add the waiting clipboard data id so that if setClipboardData fn is called during this operation, it will not remove the currentCopiedCellClipboardDataItem from the clipboard data
+    if (storedCopiedData && !waitingCellClipboardDataIds.value.includes(storedCopiedData.id)) {
+      waitingCellClipboardDataIds.value.push(storedCopiedData.id)
+    }
 
     if (clipboardData?.endsWith('\n')) {
       // Remove '\n' from the end of the clipboardData
@@ -1128,9 +1209,13 @@ export function useMultiSelect(
           rowsToAdd = Math.max(0, selectionRowCount - availableRowsToUpdate)
         }
 
+        // M2M junction tables don't support inserting rows/columns via paste —
+        // records are owned by the link cell, not the junction directly.
+        const isMmTable = !!meta.value?.mm
+
         let options = {
           continue: false,
-          expand: (rowsToAdd > 0 || newColsNeeded > 0) && !isArrayStructure,
+          expand: (rowsToAdd > 0 || newColsNeeded > 0) && !isArrayStructure && !isMmTable,
         }
         if (options.expand && !isArrayStructure) {
           options = await expandRows?.({
@@ -1151,7 +1236,12 @@ export function useMultiSelect(
           colsToPaste = existingFields.slice(startColIndex, startColIndex + pasteMatrixCols)
 
           if (newColsNeeded > 0) {
-            const columnsHash = (await api.dbTableColumn.hash(meta.value?.id)).hash
+            const columnsHash = (
+              await internalGet((meta.value as any)?.fk_workspace_id ?? base.value!.fk_workspace_id!, meta.value!.base_id!, {
+                operation: 'columnsHash',
+                tableId: meta.value?.id,
+              })
+            ).hash
             const columnsLength = meta.value?.columns?.length || 0
 
             for (let i = 0; i < newColsNeeded; i++) {
@@ -1180,12 +1270,17 @@ export function useMultiSelect(
               })
             }
 
-            await api.dbTableColumn.bulk(meta.value?.id, {
-              hash: columnsHash,
-              ops: bulkOpsCols,
-            })
+            await $api.internal.postOperation(
+              (meta.value as any)?.fk_workspace_id ?? base.value!.fk_workspace_id!,
+              meta.value!.base_id!,
+              { operation: 'columnsBulk', tableId: meta.value?.id },
+              {
+                hash: columnsHash,
+                ops: bulkOpsCols,
+              },
+            )
 
-            await getMeta(meta?.value?.id as string, true)
+            await getMeta({ baseId: meta.value!.base_id!, tableIdOrTitle: meta?.value?.id as string, force: true })
 
             colsToPaste = [...colsToPaste, ...bulkOpsCols.map(({ column }) => column)]
           }
@@ -1199,6 +1294,7 @@ export function useMultiSelect(
         const updatedRows: Row[] = []
         const newRows: Row[] = []
         const propsToPaste: string[] = []
+        const linkPasteEntries: { columnId: string; rowId: string; displayValues: string[] }[] = []
         let isInfoShown = false
         // We can use this if we want to avoid same info multiple times per column
         const isColInfoShown = {} as Record<string, boolean>
@@ -1246,6 +1342,20 @@ export function useMultiSelect(
           for (let j = 0; j < clipboardMatrix[clipboardRowIndex].length; j++) {
             const column = colsToPaste[j]
             if (!column) continue
+            if (isLinkRangePasteSupported(column)) {
+              const entry = getLinkPasteEntry(targetRow, column, clipboardMatrix[clipboardRowIndex][j])
+              if (entry) linkPasteEntries.push(entry)
+              // Rows the paste creates have no id to link yet
+              else if (
+                targetRow.rowMeta?.isExistingRow === false &&
+                clipboardMatrix[clipboardRowIndex][j]?.trim() &&
+                !isInfoShown
+              ) {
+                message.toast(t('msg.info.groupPasteIsNotSupportedOnLinksColumn'))
+                isInfoShown = true
+              }
+              continue
+            }
             if (column && isPasteable(targetRow, column)) {
               propsToPaste.push(column.title!)
               let pasteValue: any
@@ -1263,6 +1373,7 @@ export function useMultiSelect(
                     markInfoShown: () => {
                       isColInfoShown[column.title!] = true
                     },
+                    clipboardItem: extractCellClipboardData(storedCopiedData, clipboardRowIndex, j),
                   },
                   isMysql(meta.value?.source_id),
                   true,
@@ -1272,11 +1383,8 @@ export function useMultiSelect(
                 if (ex instanceof ComputedTypePasteError) {
                   throw ex
                 } else if (ex instanceof SelectTypeConversionError) {
-                  await appendSelectOptions({
-                    api: $api,
-                    col: column!,
-                    addOptions: ex.missingOptions,
-                  })
+                  // Backend `typecast=true` (default on data save APIs) creates
+                  // the missing options server-side as part of the same request.
                   pasteValue = ex.value.join(',')
                 } else if (ex instanceof TypeConversionError) {
                   pasteValue = null
@@ -1286,7 +1394,7 @@ export function useMultiSelect(
               if (pasteValue !== undefined) {
                 targetRow.row[column.title!] = pasteValue
               }
-            } else if ((isBt(column) || isOo(column) || isMm(column)) && !isInfoShown) {
+            } else if (isLinksOrLTAR(column) && !isInfoShown) {
               message.toast(t('msg.info.groupPasteIsNotSupportedOnLinksColumn'))
               isInfoShown = true
             }
@@ -1305,6 +1413,8 @@ export function useMultiSelect(
         } else {
           await bulkUpdateRows?.(updatedRows, propsToPaste)
         }
+
+        await linkByDisplayValues(linkPasteEntries)
         // #endregion handle tabbed newline data
       } else {
         if (selectedRange.isSingleCell()) {
@@ -1315,14 +1425,57 @@ export function useMultiSelect(
           if (!rowObj) return
           const columnObj = unref(fields)[activeCell.col]
 
-          // handle belongs to column, skip custom links
-          if (isBt(columnObj) && !columnObj.meta?.custom) {
+          const singleCellClipboardItem = extractCellClipboardData(storedCopiedData, 0, 0)
+          const isStructuredLtarPaste = singleCellClipboardItem && isLinksOrLTAR(singleCellClipboardItem.column)
+
+          const isBtTextTarget = isBt(columnObj) && !columnObj.meta?.custom
+          const isLtarTextTarget = isBtTextTarget || isMMOrMMLike(columnObj)
+
+          // Plain text paste into LTAR (BT v1/v2, MM) — resolve display values to linked records
+          if (isLtarTextTarget && !isStructuredLtarPaste) {
+            const plainText = clipboardData
+            if (!plainText?.trim()) return
+
+            const displayValues = plainText
+              .split(',')
+              .map((v: string) => v.trim())
+              .filter(Boolean)
+            if (!displayValues.length) return
+
+            const pasteRowPk = extractPkFromRow(rowObj.row, meta.value?.columns as ColumnType[])
+            if (!pasteRowPk) return
+
+            try {
+              await api.internal.postOperation(
+                meta.value?.fk_workspace_id ?? base.value.fk_workspace_id,
+                meta.value?.base_id ?? base.value.id,
+                {
+                  operation: 'nestedDataBulkLinkByDisplayValue',
+                  tableId: meta.value?.id as string,
+                  viewId: activeView?.value?.id,
+                },
+                [{ columnId: columnObj.id as string, rowId: pasteRowPk, displayValues }],
+              )
+
+              // Refresh view data so lookup/rollup columns reflect the new links
+              reloadViewDataHook?.trigger({ shouldShowLoading: false })
+
+              return await syncCellData?.(activeCell)
+            } catch (e: any) {
+              message.error(await extractSdkResponseErrorMsg(e))
+              return
+            }
+          }
+
+          // handle belongs to column, skip custom links — structured paste only (text path handled above)
+          if (isBtTextTarget) {
             const pasteVal = convertCellData(
               {
                 value: clipboardData,
                 to: columnObj.uidt as UITypes,
                 column: columnObj,
                 appInfo: unref(appInfo),
+                clipboardItem: singleCellClipboardItem,
               },
               isMysql(meta.value?.source_id),
             )
@@ -1335,9 +1488,11 @@ export function useMultiSelect(
 
             if (!foreignKeyColumn) return
 
-            const relatedTableMeta = await getMeta((columnObj.colOptions as LinkToAnotherRecordType).fk_related_model_id!)
+            const colOpts = columnObj.colOptions as LinkToAnotherRecordType
+            const relatedBaseId = colOpts.fk_related_base_id || (base.value?.id as string)
+            const relatedTableMeta = await getMeta({ baseId: relatedBaseId, tableIdOrTitle: colOpts.fk_related_model_id! })
 
-            // update old row to allow undo redo as bt column update only through foreignKeyColumn title
+            // mirror the bt column value to the foreign-key column title in oldRow so subsequent diffs see the right shape
             rowObj.oldRow[columnObj.title!] = rowObj.row[columnObj.title!]
             rowObj.oldRow[foreignKeyColumn.title!] = rowObj.row[columnObj.title!]
               ? extractPkFromRow(rowObj.row[columnObj.title!], (relatedTableMeta as any)!.columns!)
@@ -1352,13 +1507,15 @@ export function useMultiSelect(
             return await syncCellData?.({ ...activeCell, updatedColumnTitle: foreignKeyColumn.title })
           }
 
-          if (isMm(columnObj)) {
+          // Handle junction-table-based LTAR column paste (V1 MM, V2 om/mo/oo/mm) — structured only
+          if (isMMOrMMLike(columnObj)) {
             const pasteVal = convertCellData(
               {
                 value: clipboardData,
                 to: columnObj.uidt as UITypes,
                 column: columnObj,
                 appInfo: unref(appInfo),
+                clipboardItem: singleCellClipboardItem,
               },
               isMysql(meta.value?.source_id),
             )
@@ -1375,9 +1532,15 @@ export function useMultiSelect(
             let result
 
             try {
-              result = await api.dbDataTableRow.nestedListCopyPasteOrDeleteAll(
-                meta.value?.id as string,
-                columnObj.id as string,
+              result = await api.internal.postOperation(
+                meta.value?.fk_workspace_id ?? base.value.fk_workspace_id,
+                meta.value?.base_id ?? base.value.id,
+                {
+                  operation: 'nestedDataListCopyPasteOrDeleteAll',
+                  tableId: meta.value?.id as string,
+                  columnId: columnObj.id as string,
+                  viewId: activeView?.value?.id,
+                },
                 [
                   {
                     operation: 'copy',
@@ -1393,7 +1556,6 @@ export function useMultiSelect(
                       (columnObj.colOptions as LinkToAnotherRecordType).fk_related_model_id || pasteVal.fk_related_model_id,
                   },
                 ],
-                { viewId: activeView?.value?.id },
               )
             } catch {
               rowObj.row[columnObj.title!] = oldCellValue
@@ -1405,219 +1567,8 @@ export function useMultiSelect(
                 rowObj.row[columnObj.title!] = oldCellValue
                 return
               }
-
-              if (isArrayStructure) {
-                addUndo({
-                  redo: {
-                    fn: async (
-                      activeCell: Cell,
-                      col: ColumnType,
-                      row: Row,
-                      pg: PaginatedType,
-                      value: number,
-                      result: { link: any[]; unlink: any[] },
-                    ) => {
-                      if (paginationDataRef.value?.pageSize === pg?.pageSize) {
-                        if (paginationDataRef.value?.page !== pg?.page) {
-                          await changePage?.(pg?.page)
-                        }
-                        const pasteRowPk = extractPkFromRow(row.row, meta.value?.columns as ColumnType[])
-                        const rowObj = (unref(data) as Row[])[activeCell.row]
-                        const columnObj = unref(fields)[activeCell.col]
-                        if (
-                          pasteRowPk === extractPkFromRow(rowObj.row, meta.value?.columns as ColumnType[]) &&
-                          columnObj.id === col.id
-                        ) {
-                          await Promise.all([
-                            result.link.length &&
-                              api.dbDataTableRow.nestedLink(
-                                meta.value?.id as string,
-                                columnObj.id as string,
-                                encodeURIComponent(pasteRowPk),
-                                result.link,
-                                {
-                                  viewId: activeView?.value?.id,
-                                },
-                              ),
-                            result.unlink.length &&
-                              api.dbDataTableRow.nestedUnlink(
-                                meta.value?.id as string,
-                                columnObj.id as string,
-                                encodeURIComponent(pasteRowPk),
-                                result.unlink,
-                                { viewId: activeView?.value?.id },
-                              ),
-                          ])
-
-                          rowObj.row[columnObj.title!] = value
-
-                          await syncCellData?.(activeCell)
-                        } else {
-                          throw new Error(t('msg.recordCouldNotBeFound'))
-                        }
-                      } else {
-                        throw new Error(t('msg.pageSizeChanged'))
-                      }
-                    },
-                    args: [
-                      clone(activeCell),
-                      clone(columnObj),
-                      clone(rowObj),
-                      clone(paginationDataRef.value),
-                      clone(pasteVal.value),
-                      result,
-                    ],
-                  },
-                  undo: {
-                    fn: async (
-                      activeCell: Cell,
-                      col: ColumnType,
-                      row: Row,
-                      pg: PaginatedType,
-                      value: number,
-                      result: { link: any[]; unlink: any[] },
-                    ) => {
-                      if (paginationDataRef.value?.pageSize === pg.pageSize) {
-                        if (paginationDataRef.value?.page !== pg.page) {
-                          await changePage?.(pg.page!)
-                        }
-
-                        const pasteRowPk = extractPkFromRow(row.row, meta.value?.columns as ColumnType[])
-                        const rowObj = (unref(data) as Row[])[activeCell.row]
-                        const columnObj = unref(fields)[activeCell.col]
-
-                        if (
-                          pasteRowPk === extractPkFromRow(rowObj.row, meta.value?.columns as ColumnType[]) &&
-                          columnObj.id === col.id
-                        ) {
-                          await Promise.all([
-                            result.unlink.length &&
-                              api.dbDataTableRow.nestedLink(
-                                meta.value?.id as string,
-                                columnObj.id as string,
-                                encodeURIComponent(pasteRowPk),
-                                result.unlink,
-                              ),
-                            result.link.length &&
-                              api.dbDataTableRow.nestedUnlink(
-                                meta.value?.id as string,
-                                columnObj.id as string,
-                                encodeURIComponent(pasteRowPk),
-                                result.link,
-                              ),
-                          ])
-
-                          rowObj.row[columnObj.title!] = value
-
-                          await syncCellData?.(activeCell)
-                        } else {
-                          throw new Error(t('msg.recordCouldNotBeFound'))
-                        }
-                      } else {
-                        throw new Error(t('msg.pageSizeChanged'))
-                      }
-                    },
-                    args: [
-                      clone(activeCell),
-                      clone(columnObj),
-                      clone(rowObj),
-                      clone(paginationDataRef.value),
-                      clone(oldCellValue),
-                      result,
-                    ],
-                  },
-                  scope: defineViewScope({ view: activeView?.value }),
-                })
-              } else {
-                addUndo({
-                  redo: {
-                    fn: async (
-                      activeCell: Cell,
-                      col: ColumnType,
-                      row: Row,
-                      value: number,
-                      result: { link: any[]; unlink: any[] },
-                    ) => {
-                      const pasteRowPk = extractPkFromRow(row.row, meta.value?.columns as ColumnType[])
-                      const rowObj = (unref(data) as Map<number, Row>).get(activeCell.row)
-                      if (!rowObj) return
-                      const columnObj = unref(fields)[activeCell.col]
-                      if (
-                        pasteRowPk === extractPkFromRow(rowObj.row, meta.value?.columns as ColumnType[]) &&
-                        columnObj.id === col.id
-                      ) {
-                        await Promise.all([
-                          result.link.length &&
-                            api.dbDataTableRow.nestedLink(
-                              meta.value?.id as string,
-                              columnObj.id as string,
-                              encodeURIComponent(pasteRowPk),
-                              result.link,
-                              {
-                                viewId: activeView?.value?.id,
-                              },
-                            ),
-                          result.unlink.length &&
-                            api.dbDataTableRow.nestedUnlink(
-                              meta.value?.id as string,
-                              columnObj.id as string,
-                              encodeURIComponent(pasteRowPk),
-                              result.unlink,
-                              { viewId: activeView?.value?.id },
-                            ),
-                        ])
-
-                        rowObj.row[columnObj.title!] = value
-
-                        await syncCellData?.(activeCell)
-                      }
-                    },
-                    args: [clone(activeCell), clone(columnObj), clone(rowObj), clone(pasteVal.value), result],
-                  },
-                  undo: {
-                    fn: async (
-                      activeCell: Cell,
-                      col: ColumnType,
-                      row: Row,
-                      value: number,
-                      result: { link: any[]; unlink: any[] },
-                    ) => {
-                      const pasteRowPk = extractPkFromRow(row.row, meta.value?.columns as ColumnType[])
-                      const rowObj = (unref(data) as Map<number, Row>).get(activeCell.row)
-                      if (!rowObj) return
-                      const columnObj = unref(fields)[activeCell.col]
-
-                      if (
-                        pasteRowPk === extractPkFromRow(rowObj.row, meta.value?.columns as ColumnType[]) &&
-                        columnObj.id === col.id
-                      ) {
-                        await Promise.all([
-                          result.unlink.length &&
-                            api.dbDataTableRow.nestedLink(
-                              meta.value?.id as string,
-                              columnObj.id as string,
-                              encodeURIComponent(pasteRowPk),
-                              result.unlink,
-                            ),
-                          result.link.length &&
-                            api.dbDataTableRow.nestedUnlink(
-                              meta.value?.id as string,
-                              columnObj.id as string,
-                              encodeURIComponent(pasteRowPk),
-                              result.link,
-                            ),
-                        ])
-
-                        rowObj.row[columnObj.title!] = value
-
-                        await syncCellData?.(activeCell)
-                      }
-                    },
-                    args: [clone(activeCell), clone(columnObj), clone(rowObj), clone(oldCellValue), result],
-                  },
-                  scope: defineViewScope({ view: activeView?.value }),
-                })
-              }
+              // Refresh view data so lookup/rollup columns reflect the changed links
+              reloadViewDataHook?.trigger({ shouldShowLoading: false })
             }
 
             return await syncCellData?.(activeCell)
@@ -1640,19 +1591,18 @@ export function useMultiSelect(
                 oldValue: rowObj.row[columnObj.title!],
                 maxAttachmentsAllowedInCell: maxAttachmentsAllowedInCell.value,
                 showUpgradeToAddMoreAttachmentsInCell,
+                clipboardItem: extractCellClipboardData(storedCopiedData, 0, 0),
               },
               isMysql(meta.value?.source_id),
             )
             validateColumnValue(columnObj, pasteValue)
           } catch (ex) {
-            if (ex instanceof ComputedTypePasteError) {
+            // Silent: the value can't be pasted into this cell, so keep the old value.
+            if (ex instanceof ComputedTypePasteError || ex instanceof SilentTypeConversionError) {
               throw ex
             } else if (ex instanceof SelectTypeConversionError) {
-              await appendSelectOptions({
-                api: $api,
-                col: columnObj!,
-                addOptions: ex.missingOptions,
-              })
+              // Backend `typecast=true` (default on data save APIs) creates
+              // the missing options server-side as part of the same request.
               pasteValue = ex.value.join(',')
             } else if (ex instanceof TypeConversionError) {
               pasteValue = null
@@ -1693,6 +1643,7 @@ export function useMultiSelect(
               .map(([, row]) => row)
           }
           const props = []
+          const linkPasteEntries: { columnId: string; rowId: string; displayValues: string[] }[] = []
 
           let pasteValue
           let isInfoShown = false
@@ -1706,8 +1657,14 @@ export function useMultiSelect(
             if (!row || row.rowMeta.new) continue
 
             for (const col of cols) {
+              if (isLinkRangePasteSupported(col)) {
+                const entry = !files?.length && getLinkPasteEntry(row, col, clipboardData)
+                if (entry) linkPasteEntries.push(entry)
+                continue
+              }
+
               if (!col.title || !isPasteable(row, col)) {
-                if ((isBt(col) || isOo(col) || isMm(col)) && !isInfoShown) {
+                if (isLinksOrLTAR(col) && !isInfoShown) {
                   message.toast(t('msg.info.groupPasteIsNotSupportedOnLinksColumn'))
                   isInfoShown = true
                 }
@@ -1734,6 +1691,7 @@ export function useMultiSelect(
                       markInfoShown: () => {
                         isColInfoShown[col.title!] = true
                       },
+                      clipboardItem: extractCellClipboardData(storedCopiedData, 0, 0),
                     },
                     isMysql(meta.value?.source_id),
                     true,
@@ -1760,6 +1718,7 @@ export function useMultiSelect(
                       markInfoShown: () => {
                         isColInfoShown[col.title!] = true
                       },
+                      clipboardItem: extractCellClipboardData(storedCopiedData, 0, 0),
                     },
                     isMysql(meta.value?.source_id),
                     true,
@@ -1769,11 +1728,8 @@ export function useMultiSelect(
                   if (ex instanceof ComputedTypePasteError) {
                     throw ex
                   } else if (ex instanceof SelectTypeConversionError) {
-                    await appendSelectOptions({
-                      api: $api,
-                      col,
-                      addOptions: ex.missingOptions,
-                    })
+                    // Backend `typecast=true` (default on data save APIs) creates
+                    // the missing options server-side as part of the same request.
                     pasteValue = ex.value.join(',')
                   } else if (ex instanceof TypeConversionError) {
                     pasteValue = null
@@ -1789,8 +1745,8 @@ export function useMultiSelect(
             }
           }
 
-          if (!props.length) return
-          await bulkUpdateRows?.(rows, props)
+          if (props.length) await bulkUpdateRows?.(rows, props)
+          await linkByDisplayValues(linkPasteEntries)
           // #endregion handle multi cell paste
         }
       }
@@ -1798,6 +1754,11 @@ export function useMultiSelect(
       if (error instanceof TypeConversionError !== true || !(error as SuppressedError).isErrorSuppressed) {
         console.error(error, (error as SuppressedError).isErrorSuppressed)
         message.error(await extractSdkResponseErrorMsg(error))
+      }
+    } finally {
+      // After paste operation is completed, remove the waiting clipboard data id so that on setClipboardDateItem can remove the item from the clipboard data
+      if (storedCopiedData && waitingCellClipboardDataIds.value.includes(storedCopiedData.id)) {
+        waitingCellClipboardDataIds.value = waitingCellClipboardDataIds.value.filter((id) => id !== storedCopiedData.id)
       }
     }
   }
@@ -1808,7 +1769,7 @@ export function useMultiSelect(
     }
 
     isFillMode.value = true
-    if (metaKey?.value && isAiFeaturesEnabled.value) {
+    if (metaKey?.value && isFeatureEnabled(FEATURE_FLAG.AI_FILL_HANDLE)) {
       aiMode.value = true
     }
 

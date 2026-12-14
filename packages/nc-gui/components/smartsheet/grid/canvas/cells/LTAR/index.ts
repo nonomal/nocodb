@@ -1,4 +1,5 @@
 import type { ColumnType, LinkToAnotherRecordType } from 'nocodb-sdk'
+import { LinksVersion, RelationTypes, isBtLikeV2Junction } from 'nocodb-sdk'
 import { BelongsToCellRenderer } from './BelongsTo'
 import { HasManyCellRenderer } from './HasMany'
 import { ManyToManyCellRenderer } from './ManyToMany'
@@ -6,7 +7,12 @@ import { OneToOneCellRenderer } from './OneToOne'
 
 export const getLtarCellRenderer = (column: ColumnType): CellRenderer | undefined => {
   if (isHm(column)) return HasManyCellRenderer
-  if (isMm(column)) return ManyToManyCellRenderer
+  if (isBtLikeV2Junction(column)) {
+    const opts = (column as ColumnType).colOptions as LinkToAnotherRecordType
+    if (opts?.type === RelationTypes.ONE_TO_ONE) return OneToOneCellRenderer
+    return BelongsToCellRenderer
+  }
+  if (isMm(column) || (column.colOptions as LinkToAnotherRecordType)?.version === LinksVersion.V2) return ManyToManyCellRenderer
   if (isBt(column)) return BelongsToCellRenderer
   if (isOo(column)) return OneToOneCellRenderer
 }
@@ -25,7 +31,6 @@ export const LtarCellRenderer: CellRenderer = {
 
     if (colOption?.fk_related_base_id && colOption.fk_related_base_id !== colOption.base_id) {
       const relatedBaseId = colOption?.fk_related_base_id
-      const { isUIAllowed } = useRoles()
       const baseRoles = props.baseRoles?.[relatedBaseId]
 
       // Load related table meta if not present
@@ -35,9 +40,12 @@ export const LtarCellRenderer: CellRenderer = {
         props.baseRoleLoader.loadBaseRole(relatedBaseId)
         return
       }
+      // isUIAllowed is bound at the grid's setup and threaded through props —
+      // calling useRoles() here (inside a raw click handler) runs outside any
+      // component setup, where its inject()s resolve to undefined and it throws.
       props = {
         ...props,
-        readonly: props.readonly || !isUIAllowed('dataEdit', baseRoles),
+        readonly: props.readonly || !props.isUIAllowed?.('dataEdit', baseRoles),
       }
     }
 

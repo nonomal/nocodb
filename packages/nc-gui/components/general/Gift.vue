@@ -57,9 +57,9 @@ const closeAndShowAgain = () => {
     <div class="wrapper">
       <div class="header">
         <GeneralIcon class="icon" icon="gift" size="xlarge" />
-        <h4>Gifts Unlocked!</h4>
+        <h4>{{ $t('labels.giftsUnlocked') }}</h4>
       </div>
-      <div class="body">We are giving away $25 worth of amazon coupons to our pro open source users!</div>
+      <div class="body">{{ $t('msg.info.giftCouponGiveaway') }}</div>
     </div>
     <div v-if="!hideImage && !giftBannerDismissedCount" class="img-wrapper">
       <img src="~assets/img/giftCard.svg" />
@@ -70,10 +70,10 @@ const closeAndShowAgain = () => {
     </NcButton>
     <NcModal v-model:visible="confirmDialog" size="small">
       <div>
-        <div class="mt-1 text-sm">Do you want to remind later on your next visit?</div>
+        <div class="mt-1 text-sm">{{ $t('msg.info.giftRemindLater') }}</div>
         <div class="flex justify-end mt-7 gap-x-2">
-          <NcButton type="secondary" size="small" @click="dontShowAgain"> Don’t show again </NcButton>
-          <NcButton type="primary" size="small" @click="closeAndShowAgain"> Yes </NcButton>
+          <NcButton type="secondary" size="small" @click="dontShowAgain"> {{ $t('labels.dontShowAgain') }} </NcButton>
+          <NcButton type="primary" size="small" @click="closeAndShowAgain"> {{ $t('general.yes') }} </NcButton>
         </div>
       </div>
     </NcModal>
@@ -82,7 +82,7 @@ const closeAndShowAgain = () => {
 
 <style scoped lang="scss">
 .container {
-  @apply relative bg-white hover:(shadow-default bg-gray-50) overflow-hidden cursor-pointer rounded-lg;
+  @apply relative bg-nc-bg-default hover:(shadow-default bg-nc-bg-gray-light) overflow-hidden cursor-pointer rounded-lg;
   .wrapper {
     @apply p-3;
 
@@ -98,12 +98,12 @@ const closeAndShowAgain = () => {
     }
 
     .body {
-      @apply text-gray-600;
+      @apply text-nc-content-gray-subtle2;
     }
   }
 
   .img-wrapper {
-    @apply flex justify-center items-center bg-maroon-50 py-5 px-2 w-full;
+    @apply flex justify-center items-center bg-nc-bg-maroon-light py-5 px-2 w-full;
     img {
       @apply !max-w-[170px];
     }

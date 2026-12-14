@@ -5,6 +5,7 @@ import Noco from '~/Noco';
 import NocoCache from '~/cache/NocoCache';
 import { CacheGetType, CacheScope, MetaTable } from '~/utils/globals';
 import { extractProps } from '~/helpers/extractProps';
+import { replayedViewColumnId } from '~/helpers/viewColumnReplay';
 
 export default class MapViewColumn {
   id: string;
@@ -29,6 +30,7 @@ export default class MapViewColumn {
     let viewColumn =
       mapViewColumnId &&
       (await NocoCache.get(
+        context,
         `${CacheScope.MAP_VIEW_COLUMN}:${mapViewColumnId}`,
         CacheGetType.TYPE_OBJECT,
       ));
@@ -41,6 +43,7 @@ export default class MapViewColumn {
       );
       if (viewColumn) {
         await NocoCache.set(
+          context,
           `${CacheScope.MAP_VIEW_COLUMN}:${mapViewColumnId}`,
           viewColumn,
         );
@@ -53,7 +56,7 @@ export default class MapViewColumn {
     column: Partial<MapViewColumn>,
     ncMeta = Noco.ncMeta,
   ) {
-    const insertObj = {
+    const insertObj: Record<string, any> = {
       fk_view_id: column.fk_view_id,
       fk_column_id: column.fk_column_id,
       order: await ncMeta.metaGetNextOrder(MetaTable.MAP_VIEW_COLUMNS, {
@@ -64,8 +67,19 @@ export default class MapViewColumn {
       source_id: column.source_id,
     };
 
+    const replayId = replayedViewColumnId(
+      insertObj.fk_view_id,
+      insertObj.fk_column_id,
+    );
+    if (replayId) insertObj.id = replayId;
+
     if (!insertObj.source_id) {
-      const viewRef = await View.get(context, insertObj.fk_view_id, ncMeta);
+      const viewRef = await View.get(
+        context,
+        insertObj.fk_view_id,
+        false,
+        ncMeta,
+      );
       insertObj.source_id = viewRef.source_id;
     }
 
@@ -78,6 +92,7 @@ export default class MapViewColumn {
 
     return this.get(context, id, ncMeta).then(async (viewCol) => {
       await NocoCache.appendToList(
+        context,
         CacheScope.MAP_VIEW_COLUMN,
         [column.fk_view_id],
         `${CacheScope.MAP_VIEW_COLUMN}:${id}`,
@@ -91,9 +106,11 @@ export default class MapViewColumn {
     viewId: string,
     ncMeta = Noco.ncMeta,
   ): Promise<MapViewColumn[]> {
-    const cachedList = await NocoCache.getList(CacheScope.MAP_VIEW_COLUMN, [
-      viewId,
-    ]);
+    const cachedList = await NocoCache.getList(
+      context,
+      CacheScope.MAP_VIEW_COLUMN,
+      [viewId],
+    );
     let { list: views } = cachedList;
     const { isNoneList } = cachedList;
     if (!isNoneList && !views.length) {
@@ -110,7 +127,12 @@ export default class MapViewColumn {
           },
         },
       );
-      await NocoCache.setList(CacheScope.MAP_VIEW_COLUMN, [viewId], views);
+      await NocoCache.setList(
+        context,
+        CacheScope.MAP_VIEW_COLUMN,
+        [viewId],
+        views,
+      );
     }
     views.sort(
       (a, b) =>
@@ -147,13 +169,17 @@ export default class MapViewColumn {
 
     // get existing cache
     const key = `${CacheScope.MAP_VIEW_COLUMN}:${columnId}`;
-    await NocoCache.update(key, updateObj);
+    await NocoCache.update(context, key, updateObj);
 
     // on view column update, delete any optimised single query cache
     {
       const viewCol = await this.get(context, columnId, ncMeta);
-      const view = await View.get(context, viewCol.fk_view_id, ncMeta);
-      await View.clearSingleQueryCache(context, view.fk_model_id, [view]);
+      if (viewCol?.fk_view_id) {
+        const view = await View.get(context, viewCol.fk_view_id, false, ncMeta);
+        if (view) {
+          await View.clearSingleQueryCache(context, view.fk_model_id, [view]);
+        }
+      }
     }
 
     return res;

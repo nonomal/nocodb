@@ -7,6 +7,11 @@ import NocoCache from '~/cache/NocoCache';
 import { extractProps } from '~/helpers/extractProps';
 import { CacheGetType, CacheScope, MetaTable } from '~/utils/globals';
 import { prepareForDb, prepareForResponse } from '~/utils/modelUtils';
+import {
+  getModelContext,
+  setModelContext,
+  throwMissingContext,
+} from '~/helpers/modelContext';
 
 export default class GridView implements GridType {
   fk_view_id: string;
@@ -21,8 +26,23 @@ export default class GridView implements GridType {
     Object.assign(this, data);
   }
 
-  async getColumns(context: NcContext): Promise<GridViewColumn[]> {
-    return (this.columns = await GridViewColumn.list(context, this.fk_view_id));
+  get context(): NcContext {
+    const ctx = getModelContext(this);
+    if (ctx) return ctx;
+    if (this.fk_workspace_id && this.base_id) {
+      return {
+        workspace_id: this.fk_workspace_id,
+        base_id: this.base_id,
+      } as NcContext;
+    }
+    throwMissingContext('GridView');
+  }
+
+  async getColumns(): Promise<GridViewColumn[]> {
+    return (this.columns = await GridViewColumn.list(
+      this.context,
+      this.fk_view_id,
+    ));
   }
 
   public static async get(
@@ -33,6 +53,7 @@ export default class GridView implements GridType {
     let view =
       viewId &&
       (await NocoCache.get(
+        context,
         `${CacheScope.GRID_VIEW}:${viewId}`,
         CacheGetType.TYPE_OBJECT,
       ));
@@ -45,10 +66,12 @@ export default class GridView implements GridType {
           fk_view_id: viewId,
         },
       );
-      await NocoCache.set(`${CacheScope.GRID_VIEW}:${viewId}`, view);
+      await NocoCache.set(context, `${CacheScope.GRID_VIEW}:${viewId}`, view);
     }
 
-    return view && new GridView(view);
+    const instance = view && new GridView(view);
+    if (instance) setModelContext(instance, context);
+    return instance;
   }
 
   static async insert(
@@ -61,9 +84,15 @@ export default class GridView implements GridType {
       'base_id',
       'source_id',
       'row_height',
+      'meta',
     ]);
 
-    const viewRef = await View.get(context, insertObj.fk_view_id, ncMeta);
+    const viewRef = await View.get(
+      context,
+      insertObj.fk_view_id,
+      false,
+      ncMeta,
+    );
 
     if (!insertObj.source_id) {
       insertObj.source_id = viewRef.source_id;
@@ -109,6 +138,7 @@ export default class GridView implements GridType {
     );
 
     await NocoCache.update(
+      context,
       `${CacheScope.GRID_VIEW}:${viewId}`,
       prepareForResponse(updateObj),
     );

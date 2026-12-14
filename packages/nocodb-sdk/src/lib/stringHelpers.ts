@@ -1,3 +1,4 @@
+import { v4 as uuidv4 } from 'uuid';
 import { ncIsUndefined } from './is';
 
 const AppendToLengthSuffixConfig = {
@@ -110,7 +111,7 @@ export function generateUniqueCopyName<T = string>(
     /** Property name or accessor function to get the name from objects */
     accessor?: keyof T | ((item: T) => string);
     /** Prefix to use (default: "Copy of") */
-    prefix?: string;
+    prefix?: string | null;
     /** Separator before counter (default: " ") */
     separator?: string;
     /** Format for counter, use {counter} placeholder (default: "({counter})") */
@@ -136,12 +137,15 @@ export function generateUniqueCopyName<T = string>(
     return String((item as any).title);
   });
 
-  let newName = `${prefix} ${originalName}`;
+  const getPrefix = () => {
+    return prefix ? `${prefix} ` : prefix ?? '';
+  };
+  let newName = `${getPrefix()}${originalName}`;
   let counter = 1;
 
   while (existingNames.includes(newName)) {
     const counterText = counterFormat.replace('{counter}', counter.toString());
-    newName = `${prefix} ${originalName}${separator}${counterText}`;
+    newName = `${getPrefix()}${originalName}${separator}${counterText}`;
     counter++;
   }
 
@@ -162,3 +166,40 @@ export const trimMatchingQuotes = (str?: string | null): string => {
 
   return str?.trim()?.replace(/^(['"])(.*)\1$/, '$2') ?? '';
 };
+
+/**
+ * Get all matches of a regex in a string
+ * @param str - The string to search
+ * @param regex - The regular expression to match against
+ * @returns An array of all matches of the regex in the string
+ *
+ * Note: Since we are using ES2017, `String.prototype.matchAll` is not available.
+ * This function acts as a fallback to achieve the same behavior.
+ */
+export function stringAllMatches(
+  str: string,
+  regex: RegExp
+): RegExpExecArray[] {
+  // Ensure regex has the global flag, because exec() needs it to iterate
+  const globalRegex = new RegExp(
+    regex.source,
+    regex.flags.includes('g') ? regex.flags : regex.flags + 'g'
+  );
+
+  const matches: RegExpExecArray[] = [];
+  let m: RegExpExecArray | null;
+
+  while ((m = globalRegex.exec(str)) !== null) {
+    matches.push(m);
+  }
+
+  return matches;
+}
+
+export function generateRandomUuid() {
+  if (crypto?.randomUUID && typeof crypto.randomUUID === 'function') {
+    return crypto.randomUUID();
+  }
+
+  return uuidv4();
+}

@@ -16,7 +16,7 @@ const emit = defineEmits(['update:modelValue', 'currentDate'])
 
 const { isXcdbBase } = useBase()
 
-const { showNull } = useGlobal()
+const { appInfo, showNull } = useGlobal()
 
 const readOnly = inject(ReadonlyInj, ref(false))
 
@@ -39,6 +39,8 @@ const isEditColumn = inject(EditColumnInj, ref(false))
 const isExpandedForm = inject(IsExpandedFormOpenInj, ref(false))
 
 const column = inject(ColumnInj)!
+
+const cellAriaLabel = useCellAriaLabel()
 
 const isDateInvalid = ref(false)
 
@@ -121,7 +123,7 @@ const localState = computed({
 })
 
 const timeZoneDisplay = computed(() => {
-  if (!isEeUI) {
+  if (!appInfo.value?.ee) {
     return undefined
   }
   if (!localState.value) {
@@ -137,7 +139,7 @@ const savingValue = ref()
 
 function saveChanges(val?: dayjs.Dayjs, saveOnChange = false) {
   if (!val) {
-    if (savingValue.value === null) {
+    if (savingValue.value === val && !ncIsUndefined(val)) {
       return
     }
 
@@ -302,6 +304,12 @@ const cellClickHandler = () => {
   open.value = active.value || editable.value
 }
 
+onBeforeUnmount(() => {
+  if (tempDate.value && tempDate.value.isValid() && !localState.value?.isSame(tempDate.value)) {
+    saveChanges(tempDate.value)
+  }
+})
+
 onMounted(() => {
   cellClickHook?.on(cellClickHandler)
 })
@@ -330,7 +338,7 @@ const handleKeydown = (e: KeyboardEvent, _open?: boolean, _isDatePicker = false)
         e.stopPropagation()
       }
 
-      localState.value = tempDate.value
+      localState.value = tempDate.value ?? dayjs(new Date())
       if (!_isDatePicker) {
         e.stopPropagation()
         timePickerRef.value?.blur?.()
@@ -496,13 +504,14 @@ const minimizeMaxWidth = computed(() => {
           :class="{
             'py-0': isForm,
             'py-0.5': !isForm && !isColDisabled,
-            'bg-gray-100': isDatePicker && isOpen,
-            'hover:bg-gray-100 px-1': !isColDisabled,
+            'bg-nc-bg-gray-light': isDatePicker && isOpen,
+            'hover:bg-nc-bg-gray-light px-1': !isColDisabled,
           }"
         >
           <input
             v-if="!rawReadOnly"
             ref="datePickerRef"
+            :aria-label="`${cellAriaLabel ?? ''} ${$t('datatype.Date')}`.trim()"
             :value="localState?.format(dateFormat) ?? ''"
             :placeholder="typeof placeholder === 'string' ? placeholder : placeholder?.date"
             class="nc-date-input w-full !truncate border-transparent outline-none !text-current !bg-transparent !focus:(border-none ring-transparent)"
@@ -526,14 +535,15 @@ const minimizeMaxWidth = computed(() => {
             {
               'py-0': isForm,
               'py-0.5': !isForm && !isColDisabled,
-              'bg-gray-100': !isDatePicker && isOpen,
-              'hover:bg-gray-100 px-1': !isColDisabled,
+              'bg-nc-bg-gray-light': !isDatePicker && isOpen,
+              'hover:bg-nc-bg-gray-light px-1': !isColDisabled,
             },
           ]"
         >
           <input
             v-if="!rawReadOnly"
             ref="timePickerRef"
+            :aria-label="`${cellAriaLabel ?? ''} ${$t('datatype.Time')}`.trim()"
             :value="cellValue"
             :placeholder="typeof placeholder === 'string' ? placeholder : placeholder?.time"
             class="nc-time-input w-full !truncate border-transparent outline-none !text-current !bg-transparent !focus:(border-none ring-transparent)"

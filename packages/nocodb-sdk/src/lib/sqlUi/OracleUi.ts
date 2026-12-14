@@ -1,30 +1,75 @@
-import { ColumnType, NormalColumnRequestType } from '../Api';
 import UITypes from '../UITypes';
+import { abstractTypeToMetaUIType } from './metaUiDataType';
 import { IDType } from './index';
+import { ColumnType } from '~/lib/Api';
 import { SqlUi } from './SqlUI.types';
+
+// Oracle data types surfaced in the column-type picker.
+// Must stay in sync with OracleClient.getKnexDataTypes (backend).
+//
+// Creation defaults stay 19c-compatible: Checkbox → number(1), JSON/LongText →
+// clob, strings → varchar2 (4000-byte cap). The 21c+/23ai native types (json,
+// boolean, vector) are listed so introspected columns round-trip, but NocoDB
+// doesn't emit them yet.
+const dbTypes = [
+  // character
+  'char',
+  'nchar',
+  'varchar2',
+  'nvarchar2',
+  'clob',
+  'nclob',
+  'long',
+  // numeric
+  'number',
+  'float',
+  'binary_float',
+  'binary_double',
+  // date & time — Oracle DATE carries a time component (to seconds); there is
+  // no time-only type.
+  'date',
+  'timestamp',
+  'timestamp with time zone',
+  'timestamp with local time zone',
+  'interval year to month',
+  'interval day to second',
+  // binary
+  'blob',
+  'raw',
+  'long raw',
+  'bfile',
+  // other
+  'rowid',
+  'urowid',
+  'xmltype',
+  // 21c+ native JSON; 23ai boolean / vector
+  'json',
+  'boolean',
+  'vector',
+];
 
 export class OracleUi implements SqlUi {
   //#region statics
-  static getNewTableColumns(): any[] {
+  static getNewTableColumns() {
     return [
       {
         column_name: 'id',
         title: 'Id',
-        dt: 'integer',
+        dt: 'number',
         dtx: 'integer',
-        ct: 'int(11)',
+        ct: 'number(11)',
         nrqd: false,
         rqd: true,
         ck: false,
         pk: true,
         un: false,
-        ai: false,
+        ai: true,
         cdf: null,
         clen: null,
-        np: null,
-        ns: null,
-        dtxp: '',
-        dtxs: '',
+        np: 11,
+        ns: 0,
+        dtxp: '11',
+        dtxs: '0',
         altered: 1,
         uidt: 'ID',
         uip: '',
@@ -33,9 +78,9 @@ export class OracleUi implements SqlUi {
       {
         column_name: 'title',
         title: 'Title',
-        dt: 'TEXT',
+        dt: 'varchar2',
         dtx: 'specificType',
-        ct: null,
+        ct: 'varchar2(4000)',
         nrqd: true,
         rqd: false,
         ck: false,
@@ -43,58 +88,114 @@ export class OracleUi implements SqlUi {
         un: false,
         ai: false,
         cdf: null,
-        clen: null,
+        clen: 4000,
         np: null,
         ns: null,
-        dtxp: '45',
+        dtxp: '4000',
         dtxs: '',
         altered: 1,
         uidt: 'SingleLineText',
         uip: '',
         uicn: '',
       },
-      // {
-      //  column_name: "created_at",
-      //   dt: "timestamp",
-      //   dtx: "specificType",
-      //   ct: "varchar(45)",
-      //   nrqd: true,
-      //   rqd: false,
-      //   ck: false,
-      //   pk: false,
-      //   un: false,
-      //   ai: false,
-      //   cdf: 'CURRENT_TIMESTAMP',
-      //   clen: 45,
-      //   np: null,
-      //   ns: null,
-      //   dtxp: '',
-      //   dtxs: ''
-      // },
-      // {
-      //  column_name: "updated_at",
-      //   dt: "timestamp",
-      //   dtx: "specificType",
-      //   ct: "varchar(45)",
-      //   nrqd: true,
-      //   rqd: false,
-      //   ck: false,
-      //   pk: false,
-      //   un: false,
-      //   ai: false,
-      //   cdf: 'CURRENT_TIMESTAMP on update CURRENT_TIMESTAMP',
-      //   clen: 45,
-      //   np: null,
-      //   ns: null,
-      //   dtxp: '',
-      //   dtxs: ''
-      // }
+      {
+        column_name: 'created_at',
+        title: 'CreatedAt',
+        dt: 'timestamp',
+        dtx: 'specificType',
+        ct: 'timestamp',
+        nrqd: true,
+        rqd: false,
+        ck: false,
+        pk: false,
+        un: false,
+        ai: false,
+        clen: 45,
+        np: null,
+        ns: null,
+        dtxp: '',
+        dtxs: '',
+        altered: 1,
+        uidt: UITypes.CreatedTime,
+        uip: '',
+        uicn: '',
+        system: true,
+      },
+      {
+        column_name: 'updated_at',
+        title: 'UpdatedAt',
+        dt: 'timestamp',
+        dtx: 'specificType',
+        ct: 'timestamp',
+        nrqd: true,
+        rqd: false,
+        ck: false,
+        pk: false,
+        un: false,
+        ai: false,
+        clen: 45,
+        np: null,
+        ns: null,
+        dtxp: '',
+        dtxs: '',
+        altered: 1,
+        uidt: UITypes.LastModifiedTime,
+        uip: '',
+        uicn: '',
+        system: true,
+      },
+      {
+        column_name: 'created_by',
+        title: 'nc_created_by',
+        dt: 'varchar2',
+        dtx: 'specificType',
+        ct: 'varchar2(45)',
+        nrqd: true,
+        rqd: false,
+        ck: false,
+        pk: false,
+        un: false,
+        ai: false,
+        clen: 45,
+        np: null,
+        ns: null,
+        dtxp: '45',
+        dtxs: '',
+        altered: 1,
+        uidt: UITypes.CreatedBy,
+        uip: '',
+        uicn: '',
+        system: true,
+      },
+      {
+        column_name: 'updated_by',
+        title: 'nc_updated_by',
+        dt: 'varchar2',
+        dtx: 'specificType',
+        ct: 'varchar2(45)',
+        nrqd: true,
+        rqd: false,
+        ck: false,
+        pk: false,
+        un: false,
+        ai: false,
+        clen: 45,
+        np: null,
+        ns: null,
+        dtxp: '45',
+        dtxs: '',
+        altered: 1,
+        uidt: UITypes.LastModifiedBy,
+        uip: '',
+        uicn: '',
+        system: true,
+      },
       {
         column_name: 'nc_order',
         title: 'nc_order',
         dt: 'number',
         dtx: 'specificType',
-        ct: 'number(38,19)',
+        ct: 'number(38,20)',
         nrqd: true,
         rqd: false,
         ck: false,
@@ -104,11 +205,35 @@ export class OracleUi implements SqlUi {
         cdf: null,
         clen: null,
         np: 38,
-        ns: 19,
-        dtxp: '38,19',
-        dtxs: '',
+        ns: 20,
+        dtxp: '38',
+        dtxs: '20',
         altered: 1,
         uidt: UITypes.Order,
+        uip: '',
+        uicn: '',
+        system: true,
+      },
+      {
+        column_name: '__nc_deleted',
+        title: '__nc_deleted',
+        dt: 'number',
+        dtx: 'specificType',
+        ct: 'number(1)',
+        nrqd: true,
+        rqd: false,
+        ck: false,
+        pk: false,
+        un: false,
+        ai: false,
+        cdf: '0',
+        clen: null,
+        np: 1,
+        ns: 0,
+        dtxp: '1',
+        dtxs: '0',
+        altered: 1,
+        uidt: UITypes.Deleted,
         uip: '',
         uicn: '',
         system: true,
@@ -119,9 +244,9 @@ export class OracleUi implements SqlUi {
   static getNewColumn(suffix) {
     return {
       column_name: 'title' + suffix,
-      dt: 'varchar',
+      dt: 'varchar2',
       dtx: 'specificType',
-      ct: 'varchar(45)',
+      ct: 'varchar2(4000)',
       nrqd: true,
       rqd: false,
       ck: false,
@@ -129,10 +254,10 @@ export class OracleUi implements SqlUi {
       un: false,
       ai: false,
       cdf: null,
-      clen: 45,
+      clen: 4000,
       np: null,
       ns: null,
-      dtxp: '45',
+      dtxp: '4000',
       dtxs: '',
       altered: 1,
       uidt: 'SingleLineText',
@@ -141,124 +266,17 @@ export class OracleUi implements SqlUi {
     };
   }
 
-  // static getDefaultLengthForDatatype(type) {
-  //   switch (type) {
-  //     case "int":
-  //       return 11;
-  //       break;
-  //     case "tinyint":
-  //       return 1;
-  //       break;
-  //     case "smallint":
-  //       return 5;
-  //       break;
-  //
-  //     case "mediumint":
-  //       return 9;
-  //       break;
-  //     case "bigint":
-  //       return 20;
-  //       break;
-  //     case "bit":
-  //       return 64;
-  //       break;
-  //     case "boolean":
-  //       return '';
-  //       break;
-  //     case "float":
-  //       return 12;
-  //       break;
-  //     case "decimal":
-  //       return 10;
-  //       break;
-  //     case "double":
-  //       return 22;
-  //       break;
-  //     case "serial":
-  //       return 20;
-  //       break;
-  //     case "date":
-  //       return '';
-  //       break;
-  //     case "datetime":
-  //     case "timestamp":
-  //       return 6;
-  //       break;
-  //     case "time":
-  //       return '';
-  //       break;
-  //     case "year":
-  //       return '';
-  //       break;
-  //     case "char":
-  //       return 255;
-  //       break;
-  //     case "varchar":
-  //       return 45;
-  //       break;
-  //     case "nchar":
-  //       return 255;
-  //       break;
-  //     case "text":
-  //       return '';
-  //       break;
-  //     case "tinytext":
-  //       return '';
-  //       break;
-  //     case "mediumtext":
-  //       return '';
-  //       break;
-  //     case "longtext":
-  //       break;
-  //       return ''
-  //     case "binary":
-  //       return 255;
-  //       break;
-  //     case "varbinary":
-  //       return 65500;
-  //       break;
-  //     case "blob":
-  //       return '';
-  //       break;
-  //     case "tinyblob":
-  //       return '';
-  //       break;
-  //     case "mediumblob":
-  //       return '';
-  //       break;
-  //     case "longblob":
-  //       return '';
-  //       break;
-  //     case "enum":
-  //       return '\'a\',\'b\'';
-  //       break;
-  //     case "set":
-  //       return '\'a\',\'b\'';
-  //       break;
-  //     case "geometry":
-  //       return '';
-  //     case "point":
-  //       return '';
-  //     case "linestring":
-  //       return '';
-  //     case "polygon":
-  //       return '';
-  //     case "multipoint":
-  //       return '';
-  //     case "multilinestring":
-  //       return '';
-  //     case "multipolygon":
-  //       return '';
-  //     case "json":
-  //       return ''
-  //       break;
-  //
-  //   }
-  //
-  // }
-
-  static getDefaultLengthForDatatype(type) {
+  static getDefaultLengthForDatatype(type): any {
     switch (type) {
+      // varchar2/nvarchar2 cap at 4000 bytes without MAX_STRING_SIZE=EXTENDED;
+      // default to the full width so text doesn't truncate at an arbitrary 255.
+      case 'varchar2':
+      case 'nvarchar2':
+        return 4000;
+      case 'char':
+      case 'nchar':
+      case 'raw':
+        return 255;
       default:
         return '';
     }
@@ -266,134 +284,35 @@ export class OracleUi implements SqlUi {
 
   static getDefaultLengthIsDisabled(type): any {
     switch (type) {
-      case 'integer':
-        return true;
-      case 'bfile':
-      case 'binary rowid':
-      case 'binary double':
-      case 'binary_float':
-      case 'blob':
-      case 'canoical':
-      case 'cfile':
       case 'char':
-      case 'clob':
-      case 'content pointer':
-      case 'contigous array':
-      case 'date':
-      case 'decimal':
-      case 'double precision':
-      case 'float':
-      case 'interval day to second':
-      case 'interval year to month':
-      case 'lob pointer':
-      case 'long':
-      case 'long raw':
-      case 'named collection':
-      case 'named object':
       case 'nchar':
-      case 'nclob':
-      case 'number':
-      case 'nvarchar2':
-      case 'octet':
-      case 'oid':
-      case 'pointer':
-      case 'raw':
-      case 'real':
-      case 'ref':
-      case 'ref cursor':
-      case 'rowid':
-      case 'signed binary integer':
-      case 'smallint':
-      case 'table':
-      case 'time':
-      case 'time with tz':
-      case 'timestamp':
-      case 'timestamp with local time zone':
-      case 'timestamp with local tz':
-      case 'timestamp with timezone':
-      case 'timestamp with tz':
-      case 'unsigned binary integer':
-      case 'urowid':
-      case 'varchar':
       case 'varchar2':
-      case 'varray':
-      case 'varying array':
+      case 'nvarchar2':
+      case 'raw':
+      case 'number':
         return false;
+      default:
+        return true;
     }
   }
 
-  static getDefaultValueForDatatype(type) {
-    switch (type) {
-      default:
-        return '';
-    }
+  static getDefaultValueForDatatype(_type): any {
+    return 'eg: ';
   }
 
   static getDefaultScaleForDatatype(type): any {
     switch (type) {
-      case 'integer':
-      case 'bfile':
-      case 'binary rowid':
-      case 'binary double':
-      case 'binary_float':
-      case 'blob':
-      case 'canoical':
-      case 'cfile':
-      case 'char':
-      case 'clob':
-      case 'content pointer':
-      case 'contigous array':
-      case 'date':
-      case 'decimal':
-      case 'double precision':
-      case 'float':
-      case 'interval day to second':
-      case 'interval year to month':
-      case 'lob pointer':
-      case 'long':
-      case 'long raw':
-      case 'named collection':
-      case 'named object':
-      case 'nchar':
-      case 'nclob':
       case 'number':
-      case 'nvarchar2':
-      case 'octet':
-      case 'oid':
-      case 'pointer':
-      case 'raw':
-      case 'real':
-      case 'ref':
-      case 'ref cursor':
-      case 'rowid':
-      case 'signed binary integer':
-      case 'smallint':
-      case 'table':
-      case 'time':
-      case 'time with tz':
-      case 'timestamp':
-      case 'timestamp with local time zone':
-      case 'timestamp with local tz':
-      case 'timestamp with timezone':
-      case 'timestamp with tz':
-      case 'unsigned binary integer':
-      case 'urowid':
-      case 'varchar':
-      case 'varchar2':
-      case 'varray':
-      case 'varying array':
+        return '2';
+      default:
         return ' ';
     }
   }
 
   static colPropAIDisabled(col, columns) {
-    // console.log(col);
-    if (
-      col.dt === 'int4' ||
-      col.dt === 'integer' ||
-      col.dt === 'bigint' ||
-      col.dt === 'smallint'
-    ) {
+    // Oracle IDENTITY (12c+) is only valid on NUMBER-family columns,
+    // and at most one column per table can be IDENTITY.
+    if (col.dt === 'number') {
       for (let i = 0; i < columns.length; ++i) {
         if (columns[i].cn !== col.cn && columns[i].ai) {
           return true;
@@ -406,35 +325,21 @@ export class OracleUi implements SqlUi {
   }
 
   static colPropUNDisabled(_col) {
-    // console.log(col);
+    // Oracle has no UNSIGNED modifier.
     return true;
-    // if (col.dt === 'int' ||
-    //   col.dt === 'tinyint' ||
-    //   col.dt === 'smallint' ||
-    //   col.dt === 'mediumint' ||
-    //   col.dt === 'bigint') {
-    //   return false;
-    // } else {
-    //   return true;
-    // }
   }
 
   static onCheckboxChangeAI(col) {
-    console.log(col);
-    if (
-      col.dt === 'int' ||
-      col.dt === 'bigint' ||
-      col.dt === 'smallint' ||
-      col.dt === 'tinyint'
-    ) {
+    if (col.dt === 'number') {
       col.altered = col.altered || 2;
     }
+  }
 
-    // if (!col.ai) {
-    //   col.dtx = 'specificType'
-    // } else {
-    //   col.dtx = ''
-    // }
+  static onCheckboxChangeAU(col) {
+    col.altered = col.altered || 2;
+    if (col.au) {
+      col.cdf = 'CURRENT_TIMESTAMP';
+    }
   }
 
   static showScale(_columnObj) {
@@ -442,21 +347,11 @@ export class OracleUi implements SqlUi {
   }
 
   static removeUnsigned(columns) {
+    // Oracle has no UNSIGNED — always clear the flag on altered columns.
     for (let i = 0; i < columns.length; ++i) {
-      if (
-        columns[i].altered === 1 &&
-        !(
-          columns[i].dt === 'int' ||
-          columns[i].dt === 'bigint' ||
-          columns[i].dt === 'tinyint' ||
-          columns[i].dt === 'smallint' ||
-          columns[i].dt === 'mediumint'
-        )
-      ) {
+      if (columns[i].altered === 1) {
         columns[i].un = false;
-        console.log('>> resetting unsigned value', columns[i].cn);
       }
-      console.log(columns[i].cn);
     }
   }
 
@@ -464,331 +359,151 @@ export class OracleUi implements SqlUi {
     return colObj.tn !== '_evolutions' || colObj.tn !== 'nc_evolutions';
   }
 
-  static extractFunctionName(query) {
-    const reg =
-      /^\s*CREATE\s+(?:OR\s+REPLACE\s*)?\s*FUNCTION\s+(?:[\w\d_]+\.)?([\w_\d]+)/i;
-    const match = query.match(reg);
-    return match && match[1];
-  }
-
-  static extractProcedureName(query) {
-    const reg =
-      /^\s*CREATE\s+(?:OR\s+REPLACE\s*)?\s*PROCEDURE\s+(?:[\w\d_]+\.)?([\w_\d]+)/i;
-    const match = query.match(reg);
-    return match && match[1];
-  }
-
-  static splitQueries(query) {
-    /***
-     * we are splitting based on semicolon
-     * there are mechanism to escape semicolon within single/double quotes(string)
-     */
-    return query.match(/\b("[^"]*;[^"]*"|'[^']*;[^']*'|[^;])*;/g);
-  }
-
-  static onCheckboxChangeAU(col) {
-    console.log(col);
-    // if (1) {
-    col.altered = col.altered || 2;
-    // }
-
-    // if (!col.ai) {
-    //   col.dtx = 'specificType'
-    // } else {
-    //   col.dtx = ''
-    // }
-  }
-
-  /**
-   * if sql statement is SELECT - it limits to a number
-   * @param args
-   * @returns {string|*}
-   */
-  sanitiseQuery(args) {
-    let q = args.query.trim().split(';');
-
-    if (q[0].startsWith('Select')) {
-      q = q[0] + ` LIMIT 0,${args.limit ? args.limit : 100};`;
-    } else if (q[0].startsWith('select')) {
-      q = q[0] + ` LIMIT 0,${args.limit ? args.limit : 100};`;
-    } else if (q[0].startsWith('SELECT')) {
-      q = q[0] + ` LIMIT 0,${args.limit ? args.limit : 100};`;
-    } else {
-      return args.query;
+  static colPropAuDisabled(col) {
+    if (col.altered !== 1) {
+      return true;
     }
 
-    return q;
-  }
-
-  getColumnsFromJson(json, tn) {
-    const columns = [];
-
-    try {
-      if (typeof json === 'object' && !Array.isArray(json)) {
-        const keys = Object.keys(json);
-
-        for (let i = 0; i < keys.length; ++i) {
-          switch (typeof json[keys[i]]) {
-            case 'number':
-              if (Number.isInteger(json[keys[i]])) {
-                columns.push({
-                  dp: null,
-                  tn,
-                  column_name: keys[i],
-                  cno: keys[i],
-                  dt: 'int',
-                  np: 10,
-                  ns: 0,
-                  clen: null,
-                  cop: 1,
-                  pk: false,
-                  nrqd: false,
-                  rqd: false,
-                  un: false,
-                  ct: 'int(11) unsigned',
-                  ai: false,
-                  unique: false,
-                  cdf: null,
-                  cc: '',
-                  csn: null,
-                  dtx: 'specificType',
-                  dtxp: '11',
-                  dtxs: 0,
-                  altered: 1,
-                });
-              } else {
-                columns.push({
-                  dp: null,
-                  tn,
-                  column_name: keys[i],
-                  cno: keys[i],
-                  dt: 'float',
-                  np: 10,
-                  ns: 2,
-                  clen: null,
-                  cop: 1,
-                  pk: false,
-                  nrqd: false,
-                  rqd: false,
-                  un: false,
-                  ct: 'int(11) unsigned',
-                  ai: false,
-                  unique: false,
-                  cdf: null,
-                  cc: '',
-                  csn: null,
-                  dtx: 'specificType',
-                  dtxp: '11',
-                  dtxs: 2,
-                  altered: 1,
-                });
-              }
-
-              break;
-
-            case 'string':
-              if (json[keys[i]].length <= 255) {
-                columns.push({
-                  dp: null,
-                  tn,
-                  column_name: keys[i],
-                  cno: keys[i],
-                  dt: 'varchar',
-                  np: 45,
-                  ns: 0,
-                  clen: null,
-                  cop: 1,
-                  pk: false,
-                  nrqd: false,
-                  rqd: false,
-                  un: false,
-                  ct: 'int(11) unsigned',
-                  ai: false,
-                  unique: false,
-                  cdf: null,
-                  cc: '',
-                  csn: null,
-                  dtx: 'specificType',
-                  dtxp: '45',
-                  dtxs: 0,
-                  altered: 1,
-                });
-              } else {
-                columns.push({
-                  dp: null,
-                  tn,
-                  column_name: keys[i],
-                  cno: keys[i],
-                  dt: 'text',
-                  np: null,
-                  ns: 0,
-                  clen: null,
-                  cop: 1,
-                  pk: false,
-                  nrqd: false,
-                  rqd: false,
-                  un: false,
-                  ct: 'int(11) unsigned',
-                  ai: false,
-                  unique: false,
-                  cdf: null,
-                  cc: '',
-                  csn: null,
-                  dtx: 'specificType',
-                  dtxp: null,
-                  dtxs: 0,
-                  altered: 1,
-                });
-              }
-
-              break;
-
-            case 'boolean':
-              columns.push({
-                dp: null,
-                tn,
-                column_name: keys[i],
-                cno: keys[i],
-                dt: 'boolean',
-                np: 3,
-                ns: 0,
-                clen: null,
-                cop: 1,
-                pk: false,
-                nrqd: false,
-                rqd: false,
-                un: false,
-                ct: 'int(11) unsigned',
-                ai: false,
-                unique: false,
-                cdf: null,
-                cc: '',
-                csn: null,
-                dtx: 'specificType',
-                dtxp: '1',
-                dtxs: 0,
-                altered: 1,
-              });
-              break;
-
-            case 'object':
-              columns.push({
-                dp: null,
-                tn,
-                column_name: keys[i],
-                cno: keys[i],
-                dt: 'json',
-                np: 3,
-                ns: 0,
-                clen: null,
-                cop: 1,
-                pk: false,
-                nrqd: false,
-                rqd: false,
-                un: false,
-                ct: 'int(11) unsigned',
-                ai: false,
-                unique: false,
-                cdf: null,
-                cc: '',
-                csn: null,
-                dtx: 'specificType',
-                dtxp: null,
-                dtxs: 0,
-                altered: 1,
-              });
-              break;
-
-            default:
-              break;
-          }
-        }
-      }
-    } catch (e) {
-      console.log('Error in getColumnsFromJson', e);
+    switch (col.dt) {
+      case 'date':
+      case 'timestamp':
+      case 'timestamp with time zone':
+      case 'timestamp with local time zone':
+        return false;
+      default:
+        return true;
     }
-    return columns;
-  }
-
-  static colPropAuDisabled(_col) {
-    return true;
   }
 
   static getAbstractType(col): any {
-    switch (col.dt?.toLowerCase()) {
-      case 'integer':
-        return 'integer';
-      case 'bfile':
-      case 'binary rowid':
-      case 'binary double':
-      case 'binary_float':
-        return 'string';
-      case 'blob':
-        return 'blob';
-      case 'canoical':
-      case 'cfile':
-      case 'char':
-      case 'clob':
-      case 'content pointer':
-      case 'contigous array':
-        return 'string';
-      case 'date':
-        return 'date';
-      case 'decimal':
-      case 'double precision':
+    // Oracle has no time-only type — a `Time` column is physically stored as
+    // DATE (see getDataTypeForUiType), which would otherwise resolve to the
+    // 'datetime' abstract type below. pg/mysql derive 'time' from their native
+    // `time` dt; here the authoritative signal is the persisted uidt. Honor it
+    // so a Time column reports the 'time' abstract type (drives the frontend
+    // Time picker / Time filter widget). Raw introspection passes no uidt, so
+    // this guard only fires for already-typed NocoDB columns — a bare DATE with
+    // no uidt still falls through to 'datetime'.
+    if (col.uidt === UITypes.Time) {
+      return 'time';
+    }
+
+    const dt = (col.dt || col.dt_s)?.toLowerCase();
+    switch (dt) {
+      // NUMBER scale decides integer vs float: explicit scale 0 (NUMBER(p),
+      // INTEGER) is integral; a fractional or unconstrained scale (bare
+      // NUMBER has data_scale = null) can hold fractions. Identity columns
+      // are sequence-backed integers regardless of declared scale — a bare
+      // NUMBER identity has data_scale = null and would otherwise introspect
+      // as float (pg parity: serial/identity → integer).
+      case 'number': {
+        if (col.ai) return 'integer';
+        const scale = col.ns ?? col.dtxs;
+        return scale !== null &&
+          scale !== undefined &&
+          String(scale).trim() !== '' &&
+          +scale === 0
+          ? 'integer'
+          : 'float';
+      }
+
       case 'float':
+      case 'binary_float':
+      case 'binary_double':
         return 'float';
-      case 'interval day to second':
-      case 'interval year to month':
-        return 'string';
-      case 'lob pointer':
-        return 'string';
-      case 'long':
-        return 'integer';
-      case 'long raw':
-        return 'string';
-      case 'named collection':
-      case 'named object':
-      case 'nchar':
-      case 'nclob':
-        return 'string';
-      case 'nvarchar2':
-      case 'octet':
-      case 'oid':
-      case 'pointer':
-      case 'raw':
-        return 'string';
-      case 'real':
-      case 'number':
-        return 'float';
-      case 'ref':
-      case 'ref cursor':
-      case 'rowid':
-      case 'signed binary integer':
-        return 'string';
-      case 'smallint':
-        return 'integer';
-      case 'table':
-        return 'string';
-      case 'time':
-      case 'time with tz':
-        return 'time';
+
+      case 'boolean':
+        return 'boolean';
+
+      // Oracle DATE carries a time component (to seconds) — it is a datetime,
+      // not a calendar date.
+      case 'date':
       case 'timestamp':
+      case 'timestamp with time zone':
       case 'timestamp with local time zone':
-      case 'timestamp with local tz':
-      case 'timestamp with timezone':
-      case 'timestamp with tz':
         return 'datetime';
-      case 'unsigned binary integer':
-      case 'urowid':
-      case 'varchar':
+
+      case 'char':
+      case 'nchar':
       case 'varchar2':
+      case 'nvarchar2':
+      case 'raw':
+      case 'rowid':
+      case 'urowid':
+      case 'xmltype':
+      case 'interval year to month':
+      case 'interval day to second':
+      case 'vector':
         return 'string';
-      case 'varray':
-      case 'varying array':
-        return 'string';
+
+      case 'clob':
+      case 'nclob':
+      case 'long':
+        return 'text';
+
+      case 'blob':
+      case 'long raw':
+      case 'bfile':
+        return 'blob';
+
+      case 'json':
+        return 'json';
     }
     return 'string';
+  }
+
+  static getMetaAbstractType(col): any {
+    const dt = (col.dt || col.dt_s)?.toLowerCase();
+    switch (dt) {
+      case 'number':
+      case 'float':
+      case 'binary_float':
+      case 'binary_double':
+      case 'boolean':
+      case 'date':
+      case 'timestamp':
+      case 'timestamp with time zone':
+      case 'timestamp with local time zone':
+      case 'char':
+      case 'nchar':
+      case 'varchar2':
+      case 'nvarchar2':
+      case 'clob':
+      case 'nclob':
+      case 'long':
+      case 'json':
+        return this.getAbstractType(col);
+
+      // pg meta-sync parity: interval → 'string' → SingleLineText
+      case 'interval year to month':
+      case 'interval day to second':
+        return 'string';
+
+      // Binary and opaque Oracle-native types intentionally return no
+      // abstract type so abstractTypeToMetaUIType falls through to
+      // SpecificDBType. NB: unlike PgUi we can't return the raw dt here —
+      // Oracle's 'blob' would collide with the mapped 'blob' abstract type
+      // (mysql's blob → LongText behavior), and pg maps binary (bytea) to
+      // SpecificDBType, which is the reference.
+      case 'blob':
+      case 'long raw':
+      case 'bfile':
+      case 'raw':
+      case 'rowid':
+      case 'urowid':
+      case 'xmltype':
+      case 'vector':
+        return undefined;
+    }
+    // Unknown native types → SpecificDBType as well (pg parity: unlisted
+    // types return undefined from getMetaAbstractType).
+    return undefined;
+  }
+
+  // Introspection UIType for meta-sync — distinct from getUIType
+  // (column-creation default). See metaUiDataType.ts.
+  static getMetaUIDataType(col): any {
+    return abstractTypeToMetaUIType(this.getMetaAbstractType(col));
   }
 
   static getUIType(col): any {
@@ -802,49 +517,46 @@ export class OracleUi implements SqlUi {
       case 'date':
         return 'Date';
       case 'datetime':
+        // Mirrors PgUi/MysqlUi/MssqlUi: a bare datetime introspects to
+        // CreatedTime.
         return 'CreatedTime';
       case 'time':
         return 'Time';
-      case 'year':
-        return 'Year';
       case 'string':
         return 'SingleLineText';
       case 'text':
-        return 'LongText';
       case 'blob':
-        return 'Attachment';
-      case 'enum':
-        return 'SingleSelect';
-      case 'set':
-        return 'MultiSelect';
-      case 'json':
         return 'LongText';
+      case 'json':
+        return 'JSON';
     }
   }
 
-  static getDataTypeForUiType(
-    col: { uidt: UITypes | NormalColumnRequestType['uidt'] },
-    idType?: IDType
-  ) {
+  static getDataTypeForUiType(col: { uidt: UITypes }, idType?: IDType) {
     const colProp: any = {};
     switch (col.uidt) {
       case 'ID':
         {
           const isAutoIncId = idType === 'AI';
           const isAutoGenId = idType === 'AG';
-          colProp.dt = isAutoGenId ? 'varchar' : 'integer';
+          colProp.dt = isAutoGenId ? 'varchar2' : 'number';
           colProp.pk = true;
-          colProp.un = isAutoIncId;
           colProp.ai = isAutoIncId;
           colProp.rqd = true;
+          if (!isAutoGenId) {
+            colProp.dtxp = '11';
+            colProp.dtxs = '0';
+          }
           colProp.meta = isAutoGenId ? { ag: 'nc' } : undefined;
         }
         break;
       case 'ForeignKey':
-        colProp.dt = 'varchar';
+        colProp.dt = 'varchar2';
+        colProp.dtxp = '4000';
         break;
       case 'SingleLineText':
-        colProp.dt = 'clob';
+        colProp.dt = 'varchar2';
+        colProp.dtxp = '4000';
         break;
       case 'LongText':
         colProp.dt = 'clob';
@@ -853,34 +565,45 @@ export class OracleUi implements SqlUi {
         colProp.dt = 'clob';
         break;
       case 'GeoData':
-        colProp.dt = 'varchar';
+        colProp.dt = 'varchar2';
+        colProp.dtxp = '4000';
         break;
       case 'Checkbox':
-        colProp.dt = 'tinyint';
-        colProp.dtxp = 1;
+        colProp.dt = 'number';
+        colProp.dtxp = '1';
+        colProp.dtxs = '0';
         colProp.cdf = '0';
         break;
+      // Select options can be grouped / filtered with equality — keep them on
+      // varchar2 (CLOB columns can't be used in GROUP BY / DISTINCT / UNION).
       case 'MultiSelect':
         colProp.dt = 'varchar2';
+        colProp.dtxp = '4000';
         break;
       case 'SingleSelect':
         colProp.dt = 'varchar2';
+        colProp.dtxp = '4000';
         break;
       case 'Collaborator':
-        colProp.dt = 'varchar';
+        colProp.dt = 'varchar2';
+        colProp.dtxp = '4000';
         break;
       case 'Date':
-        colProp.dt = 'varchar';
-
+        colProp.dt = 'date';
         break;
       case 'Year':
-        colProp.dt = 'year';
+        colProp.dt = 'number';
+        colProp.dtxp = '4';
+        colProp.dtxs = '0';
         break;
       case 'Time':
-        colProp.dt = 'time';
+        // Oracle has no time-only type — DATE (time component) is the
+        // conventional stand-in.
+        colProp.dt = 'date';
         break;
       case 'PhoneNumber':
-        colProp.dt = 'varchar';
+        colProp.dt = 'varchar2';
+        colProp.dtxp = '4000';
         colProp.validate = {
           func: ['isMobilePhone'],
           args: [''],
@@ -888,7 +611,8 @@ export class OracleUi implements SqlUi {
         };
         break;
       case 'Email':
-        colProp.dt = 'varchar';
+        colProp.dt = 'varchar2';
+        colProp.dtxp = '4000';
         colProp.validate = {
           func: ['isEmail'],
           args: [''],
@@ -896,7 +620,8 @@ export class OracleUi implements SqlUi {
         };
         break;
       case 'URL':
-        colProp.dt = 'clob';
+        colProp.dt = 'varchar2';
+        colProp.dtxp = '4000';
         colProp.validate = {
           func: ['isURL'],
           args: [''],
@@ -904,13 +629,19 @@ export class OracleUi implements SqlUi {
         };
         break;
       case 'Number':
-        colProp.dt = 'integer';
+        colProp.dt = 'number';
+        colProp.dtxp = '38';
+        colProp.dtxs = '0';
         break;
       case 'Decimal':
-        colProp.dt = 'decimal';
+        colProp.dt = 'number';
+        colProp.dtxp = '18';
+        colProp.dtxs = '4';
         break;
       case 'Currency':
-        colProp.dt = 'decimal';
+        colProp.dt = 'number';
+        colProp.dtxp = '18';
+        colProp.dtxs = '4';
         colProp.validate = {
           func: ['isCurrency'],
           args: [''],
@@ -918,26 +649,35 @@ export class OracleUi implements SqlUi {
         };
         break;
       case 'Percent':
-        colProp.dt = 'double';
+        colProp.dt = 'binary_double';
         break;
       case 'Duration':
-        colProp.dt = 'integer';
+        colProp.dt = 'number';
+        colProp.dtxp = '18';
+        colProp.dtxs = '4';
         break;
       case 'Rating':
-        colProp.dt = 'integer';
+        colProp.dt = 'number';
+        colProp.dtxp = '3';
+        colProp.dtxs = '0';
         colProp.cdf = '0';
         break;
       case 'Formula':
-        colProp.dt = 'varchar';
+        colProp.dt = 'varchar2';
+        colProp.dtxp = '4000';
         break;
       case 'Rollup':
-        colProp.dt = 'varchar';
+        colProp.dt = 'varchar2';
+        colProp.dtxp = '4000';
         break;
       case 'Count':
-        colProp.dt = 'integer';
+        colProp.dt = 'number';
+        colProp.dtxp = '38';
+        colProp.dtxs = '0';
         break;
       case 'Lookup':
-        colProp.dt = 'varchar';
+        colProp.dt = 'varchar2';
+        colProp.dtxp = '4000';
         break;
       case 'DateTime':
         colProp.dt = 'timestamp';
@@ -949,46 +689,169 @@ export class OracleUi implements SqlUi {
         colProp.dt = 'timestamp';
         break;
       case 'AutoNumber':
-        colProp.dt = 'integer';
+        colProp.dt = 'number';
+        colProp.dtxp = '38';
+        colProp.dtxs = '0';
+        colProp.ai = true;
         break;
       case 'Barcode':
-        colProp.dt = 'varchar';
+        colProp.dt = 'varchar2';
+        colProp.dtxp = '4000';
         break;
       case 'Button':
-        colProp.dt = 'varchar';
+        colProp.dt = 'varchar2';
+        colProp.dtxp = '4000';
+        break;
+      case 'JSON':
+        // Stay 19c-compatible: store JSON as CLOB (the native JSON type is
+        // 21c+). CLOB never participates in GROUP BY / DISTINCT, which JSON
+        // payloads don't need.
+        colProp.dt = 'clob';
+        break;
+      case 'Meta':
+        colProp.dt = 'clob';
+        break;
+      case 'Order':
+        // BigNumber-style fractional row ordering. Match `getNewTableColumns`
+        // (number(38,20)).
+        colProp.dt = 'number';
+        colProp.dtxp = '38';
+        colProp.dtxs = '20';
+        break;
+      case UITypes.Deleted:
+        colProp.dt = 'number';
+        colProp.dtxp = '1';
+        colProp.dtxs = '0';
+        break;
+      case 'UUID':
+        // No native UUID type — store the canonical 36-char text form.
+        // (SYS_GUID() returns un-dashed RAW(16), a different format — leave
+        // generation to the application.)
+        colProp.dt = 'varchar2';
+        colProp.dtxp = '36';
+        colProp.rqd = false;
         break;
       default:
-        colProp.dt = 'varchar';
+        colProp.dt = 'varchar2';
+        colProp.dtxp = '4000';
         break;
     }
     return colProp;
   }
 
+  static getDataTypeListForUiType(col: { uidt?: UITypes }, idType?: IDType) {
+    switch (col.uidt) {
+      case 'ID':
+        if (idType === 'AG') {
+          return ['char', 'nchar', 'varchar2', 'nvarchar2', 'raw'];
+        } else if (idType === 'AI') {
+          return ['number'];
+        } else {
+          return dbTypes;
+        }
+      case 'ForeignKey':
+        return ['char', 'nchar', 'varchar2', 'nvarchar2', 'number'];
+
+      case 'SingleLineText':
+      case 'Collaborator':
+      case 'PhoneNumber':
+      case 'Email':
+      case 'Formula':
+      case 'Rollup':
+      case 'Lookup':
+      case 'Barcode':
+      case 'Button':
+        return ['char', 'nchar', 'varchar2', 'nvarchar2'];
+
+      case 'LongText':
+      case 'Attachment':
+      case 'GeoData':
+      case 'Geometry':
+      case 'URL':
+      case 'MultiSelect':
+      case 'SingleSelect':
+      case 'JSON':
+      case 'Meta':
+        return ['clob', 'nclob', 'varchar2', 'nvarchar2'];
+
+      case 'Checkbox':
+      case UITypes.Deleted:
+        return ['number', 'boolean'];
+
+      case 'Number':
+      case 'AutoNumber':
+      case 'Count':
+      case 'Rating':
+      case 'Year':
+        return ['number'];
+
+      case 'Decimal':
+      case 'Percent':
+      case 'Duration':
+      case 'Currency':
+      case 'Order':
+        return ['number', 'float', 'binary_float', 'binary_double'];
+
+      case 'Date':
+        return ['date', 'timestamp'];
+
+      case 'Time':
+        return ['date', 'timestamp'];
+
+      case 'DateTime':
+      case 'CreatedTime':
+      case 'LastModifiedTime':
+        return [
+          'timestamp',
+          'timestamp with time zone',
+          'timestamp with local time zone',
+          'date',
+        ];
+
+      case 'User':
+      case 'CreatedBy':
+      case 'LastModifiedBy':
+        return ['char', 'nchar', 'varchar2', 'nvarchar2'];
+
+      case 'UUID':
+        return ['varchar2', 'char', 'nchar', 'nvarchar2', 'raw'];
+
+      default:
+        return dbTypes;
+    }
+  }
+
   static getUnsupportedFnList() {
     return [
-      'XOR',
-      'REGEX_MATCH',
-      'REGEX_EXTRACT',
-      'REGEX_REPLACE',
-      'VALUE',
-      'COUNTA',
-      'COUNT',
-      'ROUNDDOWN',
-      'ROUNDUP',
-      'DATESTR',
+      // Array functions need a native array type (PostgreSQL-only).
       'ARRAYSORT',
       'ARRAYUNIQUE',
       'ARRAYSLICE',
       'ARRAYCOMPACT',
+      'EXP',
+      // DATETIME_FORMAT is only implemented for PG, MySQL and SQLite.
+      'DATETIME_FORMAT',
+      // Checksum functions are only mapped for PostgreSQL and MySQL.
+      'MD5',
+      'SHA256',
+      'SHA512',
+      'TEXTSPLIT',
+      'ARRAYJOIN',
+      'ARRAYFLATTEN',
+      // implemented for PG, MySQL and SQLite only, like DATETIME_FORMAT
+      'DATETIME_PARSE',
     ];
   }
 
-  static getCurrentDateDefault(_col: Partial<ColumnType>) {
+  static getCurrentDateDefault(col: Partial<ColumnType>) {
+    if (col.uidt === UITypes.DateTime || col.uidt === UITypes.Date) {
+      return 'CURRENT_TIMESTAMP';
+    }
     return null;
   }
 
   static isEqual(dataType1: string, dataType2: string) {
-    if (dataType1 === dataType2) return true;
+    if (dataType1?.toLowerCase() === dataType2?.toLowerCase()) return true;
 
     const abstractType1 = this.getAbstractType({ dt: dataType1 });
     const abstractType2 = this.getAbstractType({ dt: dataType2 });
@@ -1074,18 +937,26 @@ export class OracleUi implements SqlUi {
   getUIType(col: ColumnType): string {
     return OracleUi.getUIType(col);
   }
+  getMetaUIDataType(col: ColumnType): UITypes {
+    return OracleUi.getMetaUIDataType(col);
+  }
   getDataTypeForUiType(col: { uidt: UITypes }, idType?: IDType) {
     return OracleUi.getDataTypeForUiType(col, idType);
   }
-
-  getDataTypeListForUiType(
-    _col: { uidt: UITypes },
-    _idType?: IDType
-  ): string[] {
-    throw new Error('Not implemented');
+  getDataTypeListForUiType(col: { uidt: UITypes }, idType?: IDType): string[] {
+    return OracleUi.getDataTypeListForUiType(col, idType);
   }
   getUnsupportedFnList(): string[] {
     return OracleUi.getUnsupportedFnList();
+  }
+  // CLOB-backed types can never be a UNIQUE/index key. The varchar2(4000)
+  // text types fit inside Oracle's index-key limit (~6398 bytes on 8K
+  // blocks with byte-length semantics), so they stay uniquely-indexable.
+  static isUniqueSupportedField(uidt: UITypes): boolean {
+    return ![UITypes.LongText, UITypes.Attachment, UITypes.JSON].includes(uidt);
+  }
+  isUniqueSupportedField(uidt: UITypes): boolean {
+    return OracleUi.isUniqueSupportedField(uidt);
   }
   getCurrentDateDefault(_col: Partial<ColumnType>) {
     return OracleUi.getCurrentDateDefault(_col);
@@ -1097,14 +968,12 @@ export class OracleUi implements SqlUi {
     _newColumn: Partial<ColumnType>,
     _oldColumn?: ColumnType
   ) {}
-
-  isParsedJsonReturnType(_col: ColumnType): boolean {
-    return false;
+  isParsedJsonReturnType(col: ColumnType): boolean {
+    return ['json'].includes(col.dt?.toLowerCase());
   }
   get tableNameLengthLimit(): number {
-    return 255;
+    // 12.2+ identifier limit (128) less the `PK_` constraint prefix.
+    return 125;
   }
   //#endregion methods
 }
-
-// module.exports = PgUiHelp;

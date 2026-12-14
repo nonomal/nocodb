@@ -6,6 +6,7 @@ import NocoCache from '~/cache/NocoCache';
 export default async function (force = false, ncMeta = Noco.ncMeta) {
   try {
     let res = await NocoCache.get(
+      'root',
       CacheScope.INSTANCE_META,
       CacheGetType.TYPE_OBJECT,
     );
@@ -26,6 +27,9 @@ export default async function (force = false, ncMeta = Noco.ncMeta) {
         .then((c) => c.count);
       const impacted = await ncMeta
         .knex(MetaTable.USERS)
+        .where(function () {
+          this.where('is_deleted', false).orWhereNull('is_deleted');
+        })
         .count('id as count')
         .first()
         .then((c) => c.count);
@@ -43,11 +47,13 @@ export default async function (force = false, ncMeta = Noco.ncMeta) {
       const tables = await ncMeta
         .knex(MetaTable.MODELS)
         .whereIn('type', [ModelTypes.TABLE, ModelTypes.VIEW])
+        .where((qb) => qb.where('deleted', false).orWhereNull('deleted'))
         .count('id as count')
         .first()
         .then((c) => c.count);
       const views = await ncMeta
         .knex(MetaTable.VIEWS)
+        .where((qb) => qb.where('deleted', false).orWhereNull('deleted'))
         .count('id as count')
         .first()
         .then((c) => c.count);
@@ -64,7 +70,7 @@ export default async function (force = false, ncMeta = Noco.ncMeta) {
         tables,
         views,
       };
-      await NocoCache.set(CacheScope.INSTANCE_META, res);
+      await NocoCache.set('root', CacheScope.INSTANCE_META, res);
     }
     return res;
   } catch {

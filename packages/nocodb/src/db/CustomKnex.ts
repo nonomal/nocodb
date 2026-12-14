@@ -1,11 +1,15 @@
 import { Knex, knex } from 'knex';
 import { defaults, types } from 'pg';
 import dayjs from 'dayjs';
-import type { FilterType } from 'nocodb-sdk';
+import { CTEGenerator } from './cte-generator';
+import { buildPgLikeRaw } from './conditionV1/pgLikeRaw';
+import type { FilterType, NcContext } from 'nocodb-sdk';
 import type { BaseModelSqlv2 } from '~/db/BaseModelSqlv2';
 import Filter from '~/models/Filter';
 import { NcError } from '~/helpers/catchError';
 import { isMuxEnabled } from '~/utils/envs';
+import { instrumentKnex } from '~/helpers/perf/perfTripwires';
+import { noteTransactionEnd } from '~/helpers/writeOutcome';
 
 // refer : https://github.com/brianc/node-pg-types/blob/master/lib/builtins.js
 const pgTypes = {
@@ -20,12 +24,16 @@ const pgTypes = {
 // override parsing date column to Date()
 types.setTypeParser(pgTypes.DATE, (val) => val);
 // override timestamp
+// pg trims trailing zeros of the fraction (`.7`) and sends no offset, which
+// dayjs's regex parser reads as 7ms; an explicit `Z` routes it through Date.
 types.setTypeParser(pgTypes.TIMESTAMP, (val) => {
-  return dayjs.utc(val).format('YYYY-MM-DD HH:mm:ssZ');
+  return dayjs
+    .utc(`${val.replace(' ', 'T')}Z`)
+    .format('YYYY-MM-DD HH:mm:ss.SSSZ');
 });
 // override timestampz
 types.setTypeParser(pgTypes.TIMESTAMPTZ, (val) => {
-  return dayjs(val).utc().format('YYYY-MM-DD HH:mm:ssZ');
+  return dayjs(val).utc().format('YYYY-MM-DD HH:mm:ss.SSSZ');
 });
 
 const parseFloatVal = (val: string) => {
@@ -470,11 +478,10 @@ const appendWhereCondition = function (
                 const operator = opMapping[matches[3]];
                 const target = matches[4];
                 if (matches[3] == 'like' && clientType === 'pg') {
-                  // handle uuid case
+                  // handle uuid case — `target` (user input) is bound as a `?`
+                  // parameter; only the fixed `operator` is interpolated.
                   knexRef[`${key}`](
-                    knexRef?.client.raw(`??::TEXT ${operator} '${target}'`, [
-                      column,
-                    ]),
+                    buildPgLikeRaw(knexRef?.client, column, operator, target),
                   );
                 } else {
                   knexRef[`${key}`](column, operator, target);
@@ -549,6 +556,7 @@ declare module 'knex' {
 
       concat<TRecord, TResult>(
         cn: string | any,
+        orderBy?: string | any,
       ): Knex.QueryBuilder<TRecord, TResult>;
 
       conditionGraph<TRecord, TResult>(condition: {
@@ -586,11 +594,22 @@ knex.QueryBuilder.extend(
 /**
  * Append concat to knex query builder
  */
-knex.QueryBuilder.extend('concat', function (cn: any) {
-  switch (this?.client?.config?.client) {
+knex.QueryBuilder.extend('concat', function (cn: any, orderBy?: any) {
+  const clientName =
+    typeof this?.client?.config?.client === 'string'
+      ? this.client.config.client
+      : this?.client?.driverName ?? this?.client?.dialect;
+  switch (clientName) {
     case 'pg':
+      // `orderBy` (opt-in) is only wired for per-link ordering on PG; every
+      // existing caller passes no orderBy and gets the exact prior SQL.
       this.select(
-        this.client.raw(`STRING_AGG(??::character varying , ',')`, [cn]),
+        orderBy
+          ? this.client.raw(
+              `STRING_AGG(??::character varying , ',' ORDER BY ??)`,
+              [cn, orderBy],
+            )
+          : this.client.raw(`STRING_AGG(??::character varying , ',')`, [cn]),
       );
       break;
     case 'mysql':
@@ -599,6 +618,38 @@ knex.QueryBuilder.extend('concat', function (cn: any) {
       break;
     case 'sqlite3':
       this.select(this.client.raw(`GROUP_CONCAT(?? , ',')`, [cn]));
+      break;
+    case 'mssql': {
+      // An aggregate cannot take a subquery (error 130, e.g. a looked-up
+      // rollup): select a computed value through an APPLY first.
+      let ref = cn;
+      if (typeof cn !== 'string') {
+        this.joinRaw('CROSS APPLY (SELECT ? AS ??) AS ??', [
+          cn,
+          '__nc_cv',
+          '__nc_ca',
+        ]);
+        ref = '__nc_ca.__nc_cv';
+      }
+      // STRING_AGG (SQL Server 2017+); cast so non-text lookup values
+      // aggregate. RTRIM strips trailing-space padding T-SQL preserves on
+      // fixed-length char/nchar columns (no-op for varchar/numeric).
+      this.select(
+        this.client.raw(`STRING_AGG(RTRIM(CAST(?? AS NVARCHAR(MAX))), ',')`, [
+          ref,
+        ]),
+      );
+      break;
+    }
+    case 'oracledb':
+      // LISTAGG requires a WITHIN GROUP clause; ORDER BY NULL keeps the
+      // subquery's input order. TO_CHAR so non-text lookup values aggregate.
+      this.select(
+        this.client.raw(
+          `LISTAGG(TO_CHAR(??), ',') WITHIN GROUP (ORDER BY NULL)`,
+          [cn],
+        ),
+      );
       break;
   }
   return this;
@@ -1045,9 +1096,23 @@ function parseNestedCondition(obj, qb, pKey?, table?, tableAlias?) {
   return qb;
 }
 
+interface ExtDbConfig {
+  dbMux?: string;
+  sourceId?: string;
+  client?: string;
+  upgrader?: boolean;
+  source?: { upgraderQueries?: string[] };
+  [key: string]: any;
+}
+
 type CustomKnex = Knex & {
   attachToTransaction?: (fn: () => void) => void;
   ops?: (() => void)[];
+  _cteGenerator?: CTEGenerator;
+  cteGenerator?: (context?: NcContext) => CTEGenerator;
+  applyCte?: (qb: Knex.QueryInterface) => void;
+  extDb?: ExtDbConfig;
+  isExternal?: boolean;
 };
 
 type CustomTransaction = Knex.Transaction & {
@@ -1059,13 +1124,14 @@ type CustomTransaction = Knex.Transaction & {
 
 function CustomKnex(
   arg: string | Knex.Config<any> | any,
-  extDb?: any,
+  extDb?: ExtDbConfig,
 ): CustomKnex {
   if (arg?.client === 'sqlite3') {
     arg.useNullAsDefault = true;
   }
 
   const kn: CustomKnex = knex(arg);
+  instrumentKnex(kn);
 
   const knexRaw = kn.raw.bind(kn);
   const knexTransaction = kn.transaction.bind(kn);
@@ -1102,7 +1168,30 @@ function CustomKnex(
     transaction: {
       enumerable: true,
       value: async (...args: any[]) => {
-        const trx: CustomTransaction = await knexTransaction(...args);
+        // if transaction using callback, return directly without decorating
+        // TODO: handle nested callback transactions
+        // A callback transaction counts as a commit for write tracking, reads included;
+        // wrap a read-only one in untrackedWriteOutcome.
+        if (typeof args[0] === 'function') {
+          return knexTransaction(...args).then(
+            (r) => {
+              noteTransactionEnd('committed');
+              return r;
+            },
+            (e) => {
+              noteTransactionEnd('unknown');
+              throw e;
+            },
+          );
+        }
+
+        let trx: CustomTransaction;
+        try {
+          trx = await knexTransaction(...args);
+        } catch (e) {
+          noteTransactionEnd('discarded');
+          throw e;
+        }
 
         const trxRaw = trx.raw.bind(trx);
         const trxCommit = trx.commit.bind(trx);
@@ -1177,8 +1266,11 @@ function CustomKnex(
             },
           },
 
+          // `configurable: true` is required so that BatchableExtBaseModelSqlv2 can reconfigure or delete
+          // the `attachToTransaction` property for batching functionality. See BatchableExtBaseModelSqlv2 for details.
           attachToTransaction: {
             enumerable: true,
+            configurable: true,
             value: (fn: () => void) => {
               if (!trx.isTransaction) {
                 return fn();
@@ -1209,10 +1301,19 @@ function CustomKnex(
                 return;
               }
 
-              const result = await trxCommit(...cArgs);
+              let result;
+              try {
+                result = await trxCommit(...cArgs);
+              } catch (e) {
+                noteTransactionEnd('unknown');
+                throw e;
+              }
+              noteTransactionEnd('committed');
 
               try {
-                await Promise.all((trx.ops || []).map((op) => op()));
+                for (const op of trx.ops || []) {
+                  await op();
+                }
               } finally {
                 trx.ops = [];
               }
@@ -1231,6 +1332,7 @@ function CustomKnex(
               trx.ops = [];
 
               const result = await trxRollback(...rArgs);
+              noteTransactionEnd('discarded');
 
               // Mark aborted so future commits from outer scopes no-op
               trx._aborted = true;
@@ -1243,6 +1345,40 @@ function CustomKnex(
 
           _nested: { enumerable: true, writable: true, value: 0 },
           _aborted: { enumerable: true, writable: true, value: false },
+
+          // Mirror the parent connection's CTE helpers onto the transaction.
+          // Callers that pass `dbDriver: baseModel.dbDriver` propagate the trx
+          // as the inner BaseModel's `_dbDriver`, so `this.knex.applyCte(qb)`
+          // resolves to these. Without them, link writes (v3 dataUpdate ->
+          // updateLTARCols -> mmList -> execAndParse) crashed with
+          // "applyCte is not a function". Delegate to `kn._cteGenerator`
+          // so queued blocks are applied against the same generator.
+          cteGenerator: {
+            enumerable: true,
+            value: (context?: NcContext) => {
+              if (!kn._cteGenerator && context) {
+                kn._cteGenerator = new CTEGenerator({ context, knex: kn });
+              }
+              return kn._cteGenerator;
+            },
+          },
+          applyCte: {
+            enumerable: true,
+            value: (qb: Knex.QueryInterface) => {
+              if (kn._cteGenerator) {
+                kn._cteGenerator.applyCte(qb);
+                kn._cteGenerator.clear();
+              }
+            },
+          },
+          clearCte: {
+            enumerable: true,
+            value: () => {
+              if (kn._cteGenerator) {
+                kn._cteGenerator.clear();
+              }
+            },
+          },
         });
 
         return trx;
@@ -1256,6 +1392,7 @@ function CustomKnex(
     },
     attachToTransaction: {
       enumerable: true,
+      configurable: true,
       value: (fn: () => void) => {
         if (!kn.isTransaction) {
           return fn();
@@ -1270,6 +1407,38 @@ function CustomKnex(
             );
           }
         });
+      },
+    },
+
+    _cteGenerator: {
+      enumerable: true,
+      writable: true,
+      value: undefined,
+    },
+    cteGenerator: {
+      enumerable: true,
+      value: (context?: NcContext) => {
+        if (!kn._cteGenerator && context) {
+          kn._cteGenerator = new CTEGenerator({ context, knex: kn });
+        }
+        return kn._cteGenerator;
+      },
+    },
+    applyCte: {
+      enumerable: true,
+      value: (qb: Knex.QueryInterface) => {
+        if (kn._cteGenerator) {
+          kn._cteGenerator.applyCte(qb);
+          kn._cteGenerator.clear();
+        }
+      },
+    },
+    clearCte: {
+      enumerable: true,
+      value: () => {
+        if (kn._cteGenerator) {
+          kn._cteGenerator.clear();
+        }
       },
     },
   };
@@ -1556,3 +1725,4 @@ const parseConditionv2 = (_obj: Filter | FilterType, qb: Knex.QueryBuilder) => {
 
 export default CustomKnex;
 export { Knex, CustomKnex as XKnex };
+export type { ExtDbConfig };

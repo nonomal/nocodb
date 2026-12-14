@@ -61,6 +61,38 @@ export const useGlobal = createGlobalState((): UseGlobalReturn => {
     { immediate: true },
   )
 
+  watch(
+    () => parseProp(state.user.value?.meta)?.[COLORBLIND_PALETTE_META_KEY] === true,
+    (isOn) => {
+      isColorblindPaletteOn.value = isOn
+    },
+    { immediate: true },
+  )
+
+  // Sync auth cookie with token for browser-initiated requests (<img src>, open-in-new-tab).
+  // The cookie enables native <img src> loading without fetch+blob.
+  // In production (same-origin), the backend also sets an HttpOnly version via Set-Cookie
+  // on auth endpoints — the server CAN overwrite a JS-set cookie with HttpOnly (RFC 6265),
+  // upgrading security automatically on next signin/refresh.
+  watch(
+    state.token,
+    (newToken) => {
+      // Never let the session token go out over plaintext http. `location` is
+      // the only source of truth here — the backend's own Set-Cookie can't
+      // retro-fit `Secure` onto a cookie JS already wrote.
+      const secure = window.location.protocol === 'https:' ? '; secure' : ''
+
+      if (newToken) {
+        document.cookie = `nc_token=${newToken}; path=/api; max-age=${10 * 60 * 60}; samesite=lax${secure}`
+      } else {
+        // Always send the Secure deletion so a Secure cookie is cleared; plain http drops that write, so repeat it without.
+        document.cookie = 'nc_token=; path=/api; max-age=0; samesite=lax; secure'
+        if (!secure) document.cookie = 'nc_token=; path=/api; max-age=0; samesite=lax'
+      }
+    },
+    { immediate: true },
+  )
+
   const globalState = { ...state, ...getters, ...actions } as UseGlobalReturn
 
   /** provide a fresh state instance into nuxt app */

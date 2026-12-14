@@ -1,3 +1,4 @@
+import dayjs from 'dayjs';
 import type { HookLogType } from 'nocodb-sdk';
 import type { NcContext } from '~/interface/config';
 import Hook from '~/models/Hook';
@@ -25,6 +26,7 @@ export default class HookLog implements HookLogType {
   execution_time?: string;
   response?: string;
   triggered_by?: string;
+  error_notified_at?: string;
 
   constructor(hookLog: Partial<HookLog>) {
     Object.assign(this, hookLog);
@@ -46,6 +48,18 @@ export default class HookLog implements HookLogType {
     },
     ncMeta = Noco.ncMeta,
   ) {
+    const xcCondition: Record<string, any> = {};
+
+    if (process.env.NC_AUTOMATION_LOG_LEVEL === 'ERROR') {
+      xcCondition.error_message = { neq: null };
+    }
+
+    if (!Noco.isEE()) {
+      xcCondition.created_at = {
+        ge: dayjs().subtract(7, 'days').toISOString(),
+      };
+    }
+
     const hookLogs = await ncMeta.metaList2(
       context.workspace_id,
       context.base_id,
@@ -54,13 +68,7 @@ export default class HookLog implements HookLogType {
         condition: {
           fk_hook_id: param.fk_hook_id,
         },
-        ...(process.env.NC_AUTOMATION_LOG_LEVEL === 'ERROR' && {
-          xcCondition: {
-            error_message: {
-              neq: null,
-            },
-          },
-        }),
+        ...(Object.keys(xcCondition).length && { xcCondition }),
         orderBy: {
           created_at: 'desc',
         },
@@ -96,9 +104,10 @@ export default class HookLog implements HookLogType {
       'execution_time',
       'response',
       'triggered_by',
+      'error_notified_at',
     ]);
 
-    const hook = await Hook.get(context, hookLog.fk_hook_id, ncMeta);
+    const hook = await Hook.get(context, hookLog.fk_hook_id, false, ncMeta);
 
     if (!hookLog.source_id) {
       insertObj.source_id = hook.source_id;
@@ -144,6 +153,29 @@ export default class HookLog implements HookLogType {
       qb.whereNotNull(`${MetaTable.HOOK_LOGS}.error_message`);
     }
 
+    if (!Noco.isEE()) {
+      qb.where(
+        `${MetaTable.HOOK_LOGS}.created_at`,
+        '>=',
+        dayjs().subtract(7, 'days').toISOString(),
+      );
+    }
+
     return (await qb.count('id', { as: 'count' }).first())?.count ?? 0;
+  }
+
+  static async deleteByBaseId(
+    context: NcContext,
+    baseId: string,
+    ncMeta = Noco.ncMeta,
+  ) {
+    await ncMeta.metaDelete(
+      context.workspace_id,
+      context.base_id,
+      MetaTable.HOOK_LOGS,
+      {
+        base_id: baseId,
+      },
+    );
   }
 }

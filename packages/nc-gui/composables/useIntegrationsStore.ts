@@ -1,6 +1,7 @@
 import type { FunctionalComponent, SVGAttributes } from 'vue'
 import type { FormDefinition, IntegrationType, PaginatedType } from 'nocodb-sdk'
 import { ClientType, IntegrationsType, SyncDataType } from 'nocodb-sdk'
+import { getI18n } from '~/plugins/a.i18n'
 import GeneralBaseLogo from '~/components/general/BaseLogo.vue'
 import type { IntegrationStoreEvents as IntegrationStoreEventsTypes } from '#imports'
 
@@ -10,12 +11,15 @@ enum IntegrationsPageMode {
   EDIT,
 }
 
-const integrationType: Record<'PostgreSQL' | 'MySQL' | 'SQLITE' | 'OpenAI', ClientType | SyncDataType> = {
-  PostgreSQL: ClientType.PG,
-  MySQL: ClientType.MYSQL,
-  SQLITE: ClientType.SQLITE,
-  OpenAI: SyncDataType.OPENAI,
-}
+const integrationType: Record<'PostgreSQL' | 'MySQL' | 'SQLITE' | 'SQLServer' | 'Oracle' | 'OpenAI', ClientType | SyncDataType> =
+  {
+    PostgreSQL: ClientType.PG,
+    MySQL: ClientType.MYSQL,
+    SQLITE: ClientType.SQLITE,
+    SQLServer: ClientType.MSSQL,
+    Oracle: ClientType.ORACLE,
+    OpenAI: SyncDataType.OPENAI,
+  }
 
 type IntegrationsSubType = (typeof integrationType)[keyof typeof integrationType]
 
@@ -55,6 +59,26 @@ function getStaticInitializor(type: IntegrationsSubType) {
           'class': 'logo',
         }),
       }
+    case integrationType.SQLServer:
+      return {
+        ...genericValues,
+        type: integrationType.SQLServer,
+        title: getI18n().global.t('objects.syncData.mssql'),
+        logo: h(GeneralBaseLogo, {
+          'source-type': 'mssql',
+          'class': 'logo',
+        }),
+      }
+    case integrationType.Oracle:
+      return {
+        ...genericValues,
+        type: integrationType.Oracle,
+        title: 'Oracle',
+        logo: h(GeneralBaseLogo, {
+          'source-type': 'oracledb',
+          'class': 'logo',
+        }),
+      }
   }
 }
 
@@ -83,6 +107,8 @@ const [useProvideIntegrationViewStore, _useIntegrationStore] = useInjectionState
   const deleteConfirmText = ref<string | null>()
 
   const isLoadingIntegrations = ref(false)
+
+  const isLoadedIntegrations = ref(false)
 
   const eventBus = useEventBus<IntegrationStoreEventsTypes>(Symbol('integrationStore'))
 
@@ -155,6 +181,8 @@ const [useProvideIntegrationViewStore, _useIntegrationStore] = useInjectionState
       if (!databaseOnly) {
         integrationPaginationData.value.totalRows = pageInfo.totalRows ?? 0
       }
+
+      isLoadedIntegrations.value = true
     } catch (e) {
       await message.error(await extractSdkResponseErrorMsg(e))
       integrations.value = []
@@ -201,13 +229,13 @@ const [useProvideIntegrationViewStore, _useIntegrationStore] = useInjectionState
 
       await loadIntegrations()
 
-      // await message.success(`Connection ${integration.title} deleted successfully`)
+      // await message.toast(`Connection ${integration.title} deleted successfully`)
 
       return true
     } catch (e) {
       const error = await extractSdkResponseErrorMsgv2(e)
 
-      if (error.error === NcErrorType.INTEGRATION_NOT_FOUND) {
+      if (error.error === NcErrorType.ERR_INTEGRATION_NOT_FOUND) {
         await message.error(error.message?.replace(integration.id, integration.title!))
         window.location.reload()
         return
@@ -224,6 +252,11 @@ const [useProvideIntegrationViewStore, _useIntegrationStore] = useInjectionState
     $e('a:integration:update')
 
     try {
+      // trim title before saving
+      if (integration.title) {
+        integration.title = integration.title.trim()
+      }
+
       await api.integration.update(integration.id, integration)
 
       if (integration.type === IntegrationsType.Ai) {
@@ -241,7 +274,7 @@ const [useProvideIntegrationViewStore, _useIntegrationStore] = useInjectionState
       pageMode.value = null
       activeIntegration.value = null
 
-      await message.success(`Connection "${integration.title}" updated successfully`)
+      await message.toast(`Connection "${integration.title}" updated successfully`)
     } catch (e) {
       await message.error(await extractSdkResponseErrorMsg(e))
     }
@@ -272,7 +305,7 @@ const [useProvideIntegrationViewStore, _useIntegrationStore] = useInjectionState
       pageMode.value = null
       activeIntegration.value = null
 
-      await message.success(`Connection "${integration.title}" set as default successfully`)
+      await message.toast(`Connection "${integration.title}" set as default successfully`)
     } catch (e) {
       await message.error(await extractSdkResponseErrorMsg(e))
     }
@@ -291,7 +324,12 @@ const [useProvideIntegrationViewStore, _useIntegrationStore] = useInjectionState
     }
 
     try {
-      const response = await api.integration.create(integration)
+      // trim title before saving
+      if (integration.title) {
+        integration.title = integration.title.trim()
+      }
+
+      const response = await api.integration.create(activeWorkspaceId.value, integration)
 
       if (response && response?.id) {
         if (!loadDatasourceInfo) {
@@ -327,7 +365,7 @@ const [useProvideIntegrationViewStore, _useIntegrationStore] = useInjectionState
             successConfirmModal.value.isOpen = true
           }
         } else {
-          await message.success(`Connection "${response.title}" created successfully`)
+          await message.toast(`Connection "${response.title}" created successfully`)
         }
       }
     } catch (e) {
@@ -341,7 +379,7 @@ const [useProvideIntegrationViewStore, _useIntegrationStore] = useInjectionState
     try {
       isLoadingIntegrations.value = true
 
-      saveIntegration(
+      await saveIntegration(
         {
           title: integration.title,
           config: {},
@@ -374,7 +412,7 @@ const [useProvideIntegrationViewStore, _useIntegrationStore] = useInjectionState
     } catch (e) {
       const error = await extractSdkResponseErrorMsgv2(e)
 
-      if (error.error === NcErrorType.INTEGRATION_NOT_FOUND) {
+      if (error.error === NcErrorType.ERR_INTEGRATION_NOT_FOUND) {
         await message.error(error.message?.replace(integration.id!, integration.title!))
         window.location.reload()
         return
@@ -388,6 +426,9 @@ const [useProvideIntegrationViewStore, _useIntegrationStore] = useInjectionState
 
     try {
       const integrationWithConfig = await getIntegration(integration, { includeConfig: true })
+      // getIntegration already toasted the failure
+      if (!integrationWithConfig) return
+
       activeIntegration.value = integrationWithConfig
 
       const integrationItem = allIntegrations.find(
@@ -411,7 +452,9 @@ const [useProvideIntegrationViewStore, _useIntegrationStore] = useInjectionState
       pageMode.value = IntegrationsPageMode.EDIT
 
       $e('c:integration:edit')
-    } catch {}
+    } catch (e) {
+      await message.error(await extractSdkResponseErrorMsg(e))
+    }
   }
 
   const saveIntegrationRequest = async (msg: string) => {
@@ -427,7 +470,7 @@ const [useProvideIntegrationViewStore, _useIntegrationStore] = useInjectionState
       requestIntegration.value.isOpen = false
       requestIntegration.value.msg = ''
 
-      await message.success('Your request has been successfully submitted')
+      await message.toast('Your request has been successfully submitted')
     } catch (e) {
       requestIntegration.value.isLoading = false
       await message.error(await extractSdkResponseErrorMsg(e))
@@ -437,7 +480,7 @@ const [useProvideIntegrationViewStore, _useIntegrationStore] = useInjectionState
   const listIntegrationByType = async (type: IntegrationsType) => {
     if (!activeWorkspaceId.value) return
 
-    const { list } = await api.integration.list({
+    const { list } = await api.integration.list(activeWorkspaceId.value, {
       type,
     })
 
@@ -483,6 +526,7 @@ const [useProvideIntegrationViewStore, _useIntegrationStore] = useInjectionState
 
       const integration: IntegrationItemType = {
         title: di.manifest.title || di.sub_type,
+        subtitle: di.manifest.description,
         sub_type: di.sub_type,
         icon,
         type: di.type,
@@ -519,6 +563,7 @@ const [useProvideIntegrationViewStore, _useIntegrationStore] = useInjectionState
     integrationsRefreshKey,
     integrations,
     isLoadingIntegrations,
+    isLoadedIntegrations,
     deleteConfirmText,
     eventBus,
     requestIntegration,

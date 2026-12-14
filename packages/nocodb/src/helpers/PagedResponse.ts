@@ -56,6 +56,8 @@ export class PagedResponseImpl<T> {
       o?: number;
       limitOverride?: number;
       page?: number;
+      /** Return an empty page past the end instead of throwing. */
+      allowPastEnd?: boolean;
     } = {},
     additionalProps?: Record<string, any>,
   ) {
@@ -82,8 +84,11 @@ export class PagedResponseImpl<T> {
         delete this.pageInfo.page;
       }
 
-      if (offset && offset >= +count) {
-        NcError.invalidOffsetValue(offset);
+      if (offset && offset >= +count && !args.allowPastEnd) {
+        // `details` lets a caller rebuild this page (see `allowPastEnd`).
+        NcError.invalidOffsetValue(offset, {
+          details: { offset, limit, totalRows: +count },
+        });
       }
     }
 
@@ -93,6 +98,26 @@ export class PagedResponseImpl<T> {
   list: Array<T>;
   pageInfo: PaginatedType;
   errors?: any[];
+}
+
+// With `excludeCount` the list carries no pageInfo: take the page from the
+// request, and assume a next page only when a full page came back.
+function countlessPageInfo(
+  list: unknown[],
+  queryParams: Record<string, any> = {},
+): PaginatedType {
+  const { limit, offset } = extractLimitAndOffset({
+    limit: +queryParams.limit || +queryParams.pageSize,
+    offset: queryParams.offset,
+    page: queryParams.page,
+  });
+  const page = offset / limit + 1;
+  return {
+    page: page % 1 === 0 ? page : undefined,
+    pageSize: limit,
+    isFirstPage: offset === 0,
+    isLastPage: (list?.length ?? 0) < limit,
+  };
 }
 
 export class PagedResponseV3Impl<T> {
@@ -107,6 +132,7 @@ export class PagedResponseV3Impl<T> {
       context,
       baseUrl = '',
       tableId,
+      path,
       nestedNextPageAvail,
       nestedPrevPageAvail,
       queryParams = {},
@@ -114,6 +140,12 @@ export class PagedResponseV3Impl<T> {
       context: NcContext;
       baseUrl?: string;
       tableId: string;
+      /**
+       * Path the next/prev URLs are built on. Defaults to the table records
+       * path; the linked-records list passes its own `/links/...` path so the
+       * URLs page the link list and not the parent table.
+       */
+      path?: string;
       nestedNextPageAvail?: boolean;
       nestedPrevPageAvail?: boolean;
       queryParams?: Record<string, any>;
@@ -121,33 +153,61 @@ export class PagedResponseV3Impl<T> {
   ) {
     this.list = pagedResponse.list;
     const pageInfo: PaginatedV3Type = {};
+    const info =
+      pagedResponse.pageInfo ??
+      countlessPageInfo(pagedResponse.list, queryParams);
 
     const commonProps = {
       baseUrl,
-      path: `/api/v3/data/${context.base_id}/${tableId}/records`,
+      path: path ?? `/api/v3/data/${context.base_id}/${tableId}/records`,
     };
 
     const commonQueryParams = extractProps(queryParams || {}, [
       'sort',
       'where',
       'viewId',
-      'pageSize',
+      'nestedLimit',
       'fieldIdOnResult',
       'fields',
       'nestedPage',
+      'linksAsLtar',
+      'excludeCount',
     ]);
 
-    if (!pagedResponse.pageInfo.isFirstPage && pagedResponse.pageInfo.page) {
+    // The page numbers below are derived from the page size the request
+    // actually used, so the URL has to carry that size — without it the next
+    // page is read at the default size from an offset computed at the
+    // caller's, and rows repeat. `limit` and `pageSize` are both accepted on
+    // the way in and `limit` wins, so emit the single resolved size instead of
+    // echoing back whichever name the caller happened to use.
+    const resolvedPageSize =
+      info.pageSize ??
+      (+queryParams?.limit || +queryParams?.pageSize || undefined);
+
+    if (!info.isFirstPage && info.page) {
+      // Past the end, `prev` is the last page that has records (1 if none).
+      const lastPage =
+        info.totalRows !== undefined && info.pageSize
+          ? Math.max(Math.ceil(info.totalRows / info.pageSize), 1)
+          : Infinity;
       pageInfo.prev = constructUrl({
         ...commonProps,
-        query: { ...commonQueryParams, page: pagedResponse.pageInfo.page - 1 },
+        query: {
+          ...commonQueryParams,
+          page: Math.min(info.page - 1, lastPage),
+          pageSize: resolvedPageSize,
+        },
       });
     }
 
-    if (!pagedResponse.pageInfo.isLastPage && pagedResponse.pageInfo.page) {
+    if (!info.isLastPage && info.page) {
       pageInfo.next = constructUrl({
         ...commonProps,
-        query: { ...commonQueryParams, page: pagedResponse.pageInfo.page + 1 },
+        query: {
+          ...commonQueryParams,
+          page: info.page + 1,
+          pageSize: resolvedPageSize,
+        },
       });
     }
 
@@ -158,7 +218,8 @@ export class PagedResponseV3Impl<T> {
         ...commonProps,
         query: {
           ...commonQueryParams,
-          page: pagedResponse.pageInfo.page,
+          page: info.page,
+          pageSize: resolvedPageSize,
           nestedPage: nestedPage + 1,
         },
       });
@@ -169,7 +230,8 @@ export class PagedResponseV3Impl<T> {
         ...commonProps,
         query: {
           ...commonQueryParams,
-          page: pagedResponse.pageInfo.page,
+          page: info.page,
+          pageSize: resolvedPageSize,
           nestedPage: nestedPage - 1,
         },
       });

@@ -5,6 +5,7 @@ import { CronExpressionParser } from 'cron-parser';
 import { JobsEventService } from '~/modules/jobs/jobs-event.service';
 import { JobStatus } from '~/interface/Jobs';
 import { JobsMap } from '~/modules/jobs/jobs-map.service';
+import { ncTrace } from '~/helpers/ncTrace';
 
 export interface Job {
   id: string;
@@ -13,6 +14,15 @@ export interface Job {
   data: any;
   repeat?: { cron: string };
   delay?: number;
+  timestamp?: number;
+  // Handle of the pending setTimeout for a delayed job. Tracked on the job so
+  // reset() can cancel still-pending delayed jobs (otherwise the timer fires
+  // after test cleanup, running against a torn-down DB and leaking a queue slot).
+  timeoutRef?: ReturnType<typeof setTimeout>;
+  remove?: () => Promise<void>;
+  getState?: () => Promise<string>;
+  moveToCompleted?: (returnValue?: string, ignoreLock?: boolean) => void;
+  moveToFailed?: (error?: Error, ignoreLock?: boolean) => void;
 }
 
 @Injectable()
@@ -27,15 +37,30 @@ export class QueueService {
     protected readonly jobsEventService: JobsEventService,
     @Inject(forwardRef(() => JobsMap)) protected readonly jobsMap: JobsMap,
   ) {
+    // Concurrency defaults to 2 (production fallback). Overridable via
+    // NC_FALLBACK_QUEUE_CONCURRENCY — set higher under test so a single
+    // process-global queue shared by every suite doesn't starve the jobs
+    // that flip state (e.g. table-sync status → active). Read here (runtime,
+    // post-dotenv) rather than at the static field initializer (module load,
+    // pre-dotenv) so the test env actually applies.
+    const concurrencyOverride = Number(
+      process.env.NC_FALLBACK_QUEUE_CONCURRENCY,
+    );
+    if (Number.isFinite(concurrencyOverride) && concurrencyOverride > 0) {
+      QueueService.queue.concurrency = concurrencyOverride;
+    }
+
     this.emitter.on(JobStatus.ACTIVE, (data: { job: Job }) => {
-      const job = this.queueMemory.find((job) => job.id === data.job.id);
+      const job = this.queueMemory.find((j) => j.id === data.job.id);
+      if (!job) return;
       job.status = JobStatus.ACTIVE;
       this.jobsEventService.onActive.apply(this.jobsEventService, [job as any]);
     });
     this.emitter.on(
       JobStatus.COMPLETED,
       (data: { job: Job; result: any; skipEvent?: boolean }) => {
-        const job = this.queueMemory.find((job) => job.id === data.job.id);
+        const job = this.queueMemory.find((j) => j.id === data.job.id);
+        if (!job) return;
         job.status = JobStatus.COMPLETED;
 
         if (!data.skipEvent) {
@@ -52,7 +77,8 @@ export class QueueService {
     this.emitter.on(
       JobStatus.FAILED,
       (data: { job: Job; error: Error; skipEvent?: boolean }) => {
-        const job = this.queueMemory.find((job) => job.id === data.job.id);
+        const job = this.queueMemory.find((j) => j.id === data.job.id);
+        if (!job) return;
         job.status = JobStatus.FAILED;
 
         if (!data.skipEvent) {
@@ -78,7 +104,12 @@ export class QueueService {
       }
 
       const { this: processor, fn = 'job' } = this.jobsMap.jobs[job.name];
-      const result = await processor[fn](job);
+      const result = await ncTrace.span(
+        `job ${job.name}`,
+        { 'job.name': job.name },
+        () => processor[fn](job),
+        { root: true, linkFrom: job.data?.ncTraceParent },
+      );
       this.emitter.emit(JobStatus.COMPLETED, { job, result });
     } catch (error) {
       this.emitter.emit(JobStatus.FAILED, { job, error });
@@ -106,10 +137,20 @@ export class QueueService {
   }
 
   add(
-    name: string,
+    name: string | Record<string, any>,
     data: any,
     opts?: { jobId?: string; delay?: number; repeat?: { cron: string } },
   ) {
+    // Bull's Queue#add supports the two-arg form add(data, opts), and the
+    // repeat-job registrations (workflow + agent pollers) use it. On this
+    // fallback the payload then lands in `name` and the options in `data`,
+    // silently dropping `repeat` — normalize instead of dropping.
+    if (typeof name === 'object' && name !== null) {
+      opts = data;
+      data = name;
+      name = (data as any)?.jobName;
+    }
+
     const id = opts?.jobId || `${this.queueIndex++}`;
     const existingJob = this.queueMemory.find((q) => q.id === id);
 
@@ -134,6 +175,12 @@ export class QueueService {
           }
           this.emitter.emit(JobStatus.FAILED, { job, error, skipEvent: true });
         },
+        remove: async () => {
+          if (timeoutRef) {
+            clearTimeout(timeoutRef);
+          }
+          this.removeJob(job);
+        },
       };
     };
 
@@ -153,6 +200,7 @@ export class QueueService {
         name,
         status: JobStatus.WAITING,
         data,
+        timestamp: Date.now(),
         repeat: opts?.repeat,
         delay: opts?.delay,
         ...helperFns(),
@@ -202,9 +250,11 @@ export class QueueService {
         this.queueMemory.push(job);
       }
       const jobTimeout = setTimeout(() => {
+        job.timeoutRef = undefined;
         this.queue.add(() => this.jobWrapper(job));
       }, opts.delay).unref();
 
+      job.timeoutRef = jobTimeout;
       Object.assign(job, helperFns(jobTimeout));
     } else {
       if (!existingJob) {
@@ -215,6 +265,12 @@ export class QueueService {
 
     return job;
   }
+
+  // Signature-compat stub for Bull Queue#removeRepeatable. The in-memory queue
+  // doesn't persist across restarts, and add() with the same jobId+repeat is
+  // idempotent, so there's nothing to clean up — but callers shouldn't have to
+  // branch on queue type.
+  async removeRepeatable(_opts: { jobId: string; cron?: string }) {}
 
   getJobs(types: string[] | string) {
     types = Array.isArray(types) ? types : [types];
@@ -228,8 +284,27 @@ export class QueueService {
   // remove job from memory
   private removeJob(job: Job) {
     const fIndex = this.queueMemory.findIndex((q) => q.id === job.id);
-    if (fIndex) {
+    if (fIndex !== -1) {
       this.queueMemory.splice(fIndex, 1);
     }
+  }
+
+  // Reset queue state — used by test cleanup to prevent memory leaks.
+  // Does NOT clear emitter listeners — they are registered once in the
+  // constructor and must survive across test runs.
+  static reset() {
+    QueueService.queue.clear();
+    // Cancel pending delayed-job timers before dropping the memory refs —
+    // otherwise their setTimeout fires after cleanup, executing a stale job
+    // (e.g. a debounced table-sync resync) against a torn-down base.
+    for (const job of QueueService.queueMemory) {
+      if (job.timeoutRef) {
+        clearTimeout(job.timeoutRef);
+        job.timeoutRef = undefined;
+      }
+    }
+    QueueService.queueMemory.length = 0;
+    QueueService.queueIdCounter = 1;
+    QueueService.processed = 0;
   }
 }

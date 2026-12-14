@@ -1,6 +1,13 @@
 <script setup lang="ts">
 import { HTTPSnippet } from '@readme/httpsnippet'
-import { LoadingOutlined } from '@ant-design/icons-vue'
+import { defineAsyncComponent } from 'vue'
+
+// When rendered inside a modal (from the view 3-dot menu) we fill the modal body
+// instead of the full viewport.
+defineProps<{ inModal?: boolean }>()
+
+// Define Monaco Editor as an async component
+const MonacoEditor = defineAsyncComponent(() => import('~/components/monaco/Editor.vue'))
 
 const { t } = useI18n()
 
@@ -16,13 +23,6 @@ const view = inject(ActiveViewInj, ref())
 const { xWhere } = useSmartsheetStoreOrThrow()
 
 const { queryParams } = useViewData(meta, view, xWhere)
-
-const indicator = h(LoadingOutlined, {
-  style: {
-    fontSize: '2rem',
-  },
-  spin: true,
-})
 
 const { copy } = useCopy()
 
@@ -76,9 +76,27 @@ const selectedClient = ref<string | undefined>(langs[0].clients && langs[0].clie
 
 const selectedLangName = ref(langs[0].name)
 
-const apiUrl = computed(
-  () => new URL(`/api/v2/tables/${meta.value?.id}/records`, (appInfo.value && appInfo.value.ncSiteUrl) || '/').href,
-)
+const apiUrl = computed(() => {
+  try {
+    return new URL(`/api/v3/data/${base.value?.id}/${meta.value?.id}/records`, (appInfo.value && appInfo.value.ncSiteUrl) || '/')
+      .href
+  } catch (e: any) {
+    console.log('Failed to construct API URL', e)
+    return ''
+  }
+})
+
+const v3QueryParams = computed(() => {
+  const params = queryParams.value || {}
+  const page = params.offset != null && params.limit ? Math.floor(params.offset / params.limit) + 1 : 1
+  const pageSize = params.limit
+
+  return {
+    ...(page > 1 ? { page } : {}),
+    ...(pageSize ? { pageSize } : {}),
+    ...(params.where ? { where: params.where } : {}),
+  }
+})
 
 const snippet = computed(
   () =>
@@ -87,13 +105,13 @@ const snippet = computed(
       headers: [
         {
           name: 'xc-token',
-          value: `CREATE_YOUR_API_TOKEN_FROM ${location.origin + location.pathname}#/account/tokens`,
+          value: `CREATE_YOUR_API_TOKEN_FROM ${ncAppUrl('/account/tokens')}`,
           comment: 'API token',
         },
       ],
       url: apiUrl.value,
       queryString: [
-        ...Object.entries(queryParams.value || {}).map(([name, value]) => {
+        ...Object.entries(v3QueryParams.value).map(([name, value]) => {
           return {
             name,
             value: String(value),
@@ -113,15 +131,20 @@ const code = computed(() => {
 const api = new Api({
     baseURL: "${(appInfo.value && appInfo.value.ncSiteUrl) || '/'}",
     headers: {
-      "xc-token": "CREATE_YOUR_API_TOKEN_FROM ${location.origin + location.pathname}#/account/tokens"
+      "xc-token": "CREATE_YOUR_API_TOKEN_FROM ${ncAppUrl('/account/tokens')}"
     }
 })
 
-api.dbViewRow.list(
-    "noco",
+api.dbDataTableRow.list(
     ${JSON.stringify(base.value?.id)},
-    ${JSON.stringify(meta.value?.id)},
-    ${JSON.stringify(view.value?.id)}, ${JSON.stringify(queryParams.value, null, 4)}).then(function (data) {
+    ${JSON.stringify(meta.value?.id)}, ${JSON.stringify(
+      {
+        ...v3QueryParams.value,
+        ...(view.value?.id ? { viewId: view.value.id } : {}),
+      },
+      null,
+      4,
+    )}).then(function (data) {
     console.log(data);
 }).catch(function (error) {
     console.error(error);
@@ -161,19 +184,19 @@ watch(activeLang, (newLang) => {
 
 const supportedDocs = [
   {
-    title: 'Data APIs',
-    href: 'https://nocodb.com/apis/v2/data',
+    title: t('labels.dataApis'),
+    href: 'https://nocodb.com/apis/v3/data',
   },
   {
-    title: 'Meta APIs',
-    href: 'https://nocodb.com/apis/v2/meta',
+    title: t('labels.metaApis'),
+    href: 'https://nocodb.com/apis/v3/meta',
   },
   {
-    title: 'Create API Token',
+    title: t('labels.createApiToken'),
     href: 'https://nocodb.com/docs/product-docs/account-settings/api-tokens#create-api-token',
   },
   {
-    title: 'Swagger',
+    title: t('labels.swagger'),
     href: 'https://nocodb.com/docs/product-docs/bases/actions-on-base#rest-apis',
   },
 ] as {
@@ -184,20 +207,19 @@ const supportedDocs = [
 
 <template>
   <div
-    class="p-6"
-    :style="{
-      height: 'calc(100vh - var(--topbar-height) - var(--toolbar-height) - 16px)',
-      maxHeight: 'calc(100vh - var(--topbar-height) - var(--toolbar-height) - 16px)',
-    }"
+    class="py-5"
+    :style="
+      inModal
+        ? { height: '100%', maxHeight: '100%' }
+        : {
+            height: 'calc(100vh - var(--topbar-height) - var(--toolbar-height) - 16px)',
+            maxHeight: 'calc(100vh - var(--topbar-height) - var(--toolbar-height) - 16px)',
+          }
+    "
   >
-    <div class="flex gap-4 max-w-[1000px] mx-auto h-full">
-      <NcMenu class="nc-api-snippets-menu !h-full w-[252px] min-w-[252px] nc-scrollbar-thin !pr-3">
-        <div
-          class="p-2 text-xs text-nc-content-gray-muted uppercase font-semibold"
-          :style="{
-            letterSpacing: '0.3px',
-          }"
-        >
+    <div class="flex gap-4 h-full">
+      <NcMenu class="nc-api-snippets-menu !h-full w-[252px] min-w-[252px] nc-scrollbar-thin !pr-3 rtl:(!pl-3 !pr-0)">
+        <div class="p-2 text-xs text-nc-content-gray-muted uppercase font-semibold tracking-wide">
           {{ $t('general.languages') }}
         </div>
 
@@ -219,17 +241,12 @@ const supportedDocs = [
         <NcDivider class="!my-3" />
 
         <div class="flex flex-col gap-1">
-          <div
-            class="p-2 text-xs text-gray-500 uppercase font-semibold"
-            :style="{
-              letterSpacing: '0.3px',
-            }"
-          >
+          <div class="p-2 text-xs text-nc-content-gray-muted uppercase font-semibold tracking-wide">
             {{ $t('labels.documentation') }}
           </div>
 
           <div v-for="(doc, idx) of supportedDocs" :key="idx" class="flex items-center gap-2 px-2 h-7">
-            <GeneralIcon icon="bookOpen" class="flex-none w-4 h-4 text-gray-600" />
+            <GeneralIcon icon="bookOpen" class="flex-none w-4 h-4 text-nc-content-gray-subtle2" />
 
             <a
               :href="doc.href"
@@ -242,7 +259,7 @@ const supportedDocs = [
           </div>
         </div>
       </NcMenu>
-      <div class="w-[calc(100%_-_264px)] flex flex-col gap-6 h-full max-h-full">
+      <div dir="ltr" class="w-[calc(100%_-_264px)] flex flex-col gap-6 h-full max-h-full">
         <div class="nc-api-clents-tab-wrapper h-[calc(100%_-_56px)] flex flex-col mt-2">
           <NcTabs v-model:active-key="selectedClient" class="nc-api-clents-tab">
             <template #rightExtra>
@@ -258,11 +275,11 @@ const supportedDocs = [
               >
                 <div class="flex items-center gap-2 text-small leading-[18px] min-w-80px justify-center">
                   <GeneralIcon
-                    :icon="isCopied ? 'circleCheck' : 'copy'"
+                    :icon="isCopied ? 'circleCheckSolid' : 'copy'"
                     class="h-4 w-4"
                     :class="{
                       'text-nc-content-gray-subtle': !isCopied,
-                      'text-nc-content-green-dark': isCopied,
+                      'text-green-700': isCopied,
                     }"
                   />
                   {{ isCopied ? $t('general.copied') : $t('general.copy') }}
@@ -280,53 +297,53 @@ const supportedDocs = [
             </a-tab-pane>
           </NcTabs>
           <Suspense>
-            <MonacoEditor
-              class="h-[calc(100%_-_36px)] !bg-nc-bg-gray-extralight pl-2"
-              :model-value="code"
-              :read-only="true"
-              lang="typescript"
-              :validate="false"
-              :disable-deep-compare="true"
-              :monaco-config="{
-                minimap: {
-                  enabled: false,
-                },
-                fontSize: 13,
-                lineHeight: 18,
-                padding: {
-                  top: 12,
-                  bottom: 12,
-                },
-                overviewRulerBorder: false,
-                overviewRulerLanes: 0,
-                hideCursorInOverviewRuler: true,
-                lineDecorationsWidth: 12,
-                lineNumbersMinChars: 0,
-                roundedSelection: false,
-                selectOnLineNumbers: false,
-                scrollBeyondLastLine: false,
-                contextmenu: false,
-                glyphMargin: false,
-                folding: false,
-                bracketPairColorization: { enabled: false },
-                wordWrap: 'on',
-                scrollbar: {
-                  horizontal: 'hidden',
-                  verticalScrollbarSize: 6,
-                },
-                wrappingStrategy: 'advanced',
-                renderLineHighlight: 'none',
-                tabSize: 4,
-                detectIndentation: false,
-                insertSpaces: true,
-                lineNumbers: 'off',
-              }"
-              hide-minimap
-            />
+            <template #default>
+              <MonacoEditor
+                class="h-[calc(100%_-_36px)] !bg-nc-bg-gray-extralight pl-2"
+                :model-value="code"
+                :read-only="true"
+                lang="typescript"
+                :validate="false"
+                :disable-deep-compare="true"
+                :monaco-config="{
+                  minimap: {
+                    enabled: false,
+                  },
+                  fontSize: 13,
+                  lineHeight: 18,
+                  padding: {
+                    top: 12,
+                    bottom: 12,
+                  },
+                  overviewRulerBorder: false,
+                  overviewRulerLanes: 0,
+                  hideCursorInOverviewRuler: true,
+                  lineDecorationsWidth: 12,
+                  lineNumbersMinChars: 0,
+                  roundedSelection: false,
+                  selectOnLineNumbers: false,
+                  scrollBeyondLastLine: false,
+                  contextmenu: false,
+                  glyphMargin: false,
+                  folding: false,
+                  bracketPairColorization: { enabled: false },
+                  wordWrap: 'on',
+                  scrollbar: {
+                    horizontal: 'hidden',
+                    verticalScrollbarSize: 6,
+                  },
+                  wrappingStrategy: 'advanced',
+                  renderLineHighlight: 'none',
+                  tabSize: 4,
+                  detectIndentation: false,
+                  insertSpaces: true,
+                  lineNumbers: 'off',
+                }"
+                hide-minimap
+              />
+            </template>
             <template #fallback>
-              <div class="h-full w-full flex flex-col justify-center items-center mt-28">
-                <a-spin size="large" :indicator="indicator" />
-              </div>
+              <MonacoLoading class="h-[calc(100%_-_36px)] w-full" />
             </template>
           </Suspense>
         </div>
@@ -350,9 +367,9 @@ const supportedDocs = [
     }
 
     &.active-menu {
-      @apply bg-brand-50;
+      @apply bg-nc-bg-brand-inverted;
       .nc-menu-item-inner {
-        @apply text-brand-600 font-semibold;
+        @apply text-nc-content-brand-disabled font-semibold;
       }
     }
   }
@@ -380,6 +397,11 @@ const supportedDocs = [
 </style>
 
 <style lang="scss">
+.rtl .nc-api-snippets-menu {
+  border-right: 0;
+  border-left: 0;
+}
+
 .nc-api-clents-tab-wrapper {
   @apply bg-nc-bg-gray-extralight border-1 border-nc-border-gray-medium rounded-lg flex-1 overflow-hidden;
 

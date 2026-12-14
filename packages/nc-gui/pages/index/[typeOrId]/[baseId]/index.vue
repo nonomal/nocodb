@@ -16,6 +16,10 @@ const baseStore = useBase()
 
 const { loadProject } = baseStore
 
+const { base, isSharedBase } = storeToRefs(baseStore)
+
+provide(ProjectInj, base)
+
 // create a new sidebar state
 const { toggle, toggleHasSidebar } = useSidebar('nc-left-sidebar', { hasSidebar: true, isOpen: true })
 
@@ -39,7 +43,15 @@ onBeforeMount(async () => {
       router.replace('/')
       return
     }
-    message.error(await extractSdkResponseErrorMsg(e))
+
+    const error = await extractSdkResponseErrorMsgv2(e)
+
+    message.error(error.message)
+
+    if (error.error === NcErrorType.ERR_BASE_NOT_FOUND) {
+      navigateTo({ name: 'index-typeOrId', params: { typeOrId: 'nc' } })
+      return
+    }
   }
 
   // if (route.name.toString().includes('baseType-baseId-index-index') && isUIAllowed('teamAndAuth')) {
@@ -92,13 +104,32 @@ useEventListener(document, 'keydown', async (e: KeyboardEvent) => {
     }
   }
 })
+
+/**
+ * `?settings={slug}` is what opens the base settings shell over this route.
+ *
+ * Only a slug the nav actually knows counts — `?settings` is not ours alone
+ * (the agent page drives its own panel off `?settings=true`), so an unknown
+ * value has to mean "not for us" rather than falling back to a pane.
+ */
+const settingsTab = computed(() => {
+  // A shared-base visitor has no settings to reach: every row is gated off and
+  // the shell would open on an empty rail.
+  if (isSharedBase.value) return null
+
+  return resolveBaseSettingsTab(route.query.settings)
+})
 </script>
 
 <template>
-  <div>
-    <div>
+  <div class="h-full">
+    <div class="h-full">
       <NuxtPage />
     </div>
+
+    <!-- Base settings opens over whatever base route is active, so the table or
+         view underneath stays mounted and closing lands you back on it. -->
+    <LazyProjectSettingsShell v-if="settingsTab" :tab="settingsTab" />
   </div>
 </template>
 
@@ -109,7 +140,7 @@ useEventListener(document, 'keydown', async (e: KeyboardEvent) => {
 
 .nc-left-sidebar {
   .nc-sidebar-left-toggle-icon {
-    @apply opacity-0 transition-opacity duration-200 transition-colors text-gray-500/80 hover:text-gray-500/100;
+    @apply opacity-0 transition-opacity duration-200 transition-colors text-nc-content-gray-muted/80 hover:text-nc-content-gray-muted/100;
 
     .nc-left-sidebar {
       @apply !border-r-0;

@@ -1,4 +1,15 @@
 <script setup lang="ts">
+import {
+  SeparatorType,
+  abbreviateNumber,
+  formatNumberWithSeparator,
+  getSeparatorChars,
+  parseIntValue,
+  resolveColumnSeparator,
+  shouldAbbreviateNumber,
+  unsafeIntegerString,
+} from 'nocodb-sdk'
+
 interface Props {
   // when we set a number, then it is number type
   // for sqlite, when we clear a cell or empty the cell, it returns ""
@@ -15,9 +26,28 @@ const displayValue = computed(() => {
 
   if (isNaN(Number(props.modelValue))) return null
 
-  if (parseProp(column.value.meta).isLocaleString) return Number(props.modelValue).toLocaleString()
+  // a BIGINT past 2^53 is a string; Number() would round it
+  if (unsafeIntegerString(props.modelValue) !== null) return parseIntValue(props.modelValue, column.value)
 
-  return Number(props.modelValue)
+  const colMeta = parseProp(column.value.meta)
+
+  if (shouldAbbreviateNumber(colMeta)) {
+    return abbreviateNumber(Number(props.modelValue), colMeta)
+  }
+
+  const separator = resolveColumnSeparator(colMeta)
+
+  if (separator === SeparatorType.Locale) {
+    return Number(props.modelValue).toLocaleString()
+  }
+
+  const { thousandSeparator } = getSeparatorChars(separator)
+
+  if (!thousandSeparator) {
+    return Number(props.modelValue)
+  }
+
+  return formatNumberWithSeparator(Number(props.modelValue), thousandSeparator, '.')
 })
 </script>
 

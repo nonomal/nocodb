@@ -39,12 +39,12 @@ export class BasesV3Controller {
     @Req() req: NcRequest,
     @Param('workspaceId') workspaceId: string,
   ) {
-    const bases = await this.baseV3Service.baseList(context, {
+    return await this.baseV3Service.baseList(context, {
       user: req.user,
       query: queryParams,
       workspaceId,
+      req,
     });
-    return { list: bases };
   }
 
   @Acl('baseGet')
@@ -53,11 +53,13 @@ export class BasesV3Controller {
     @TenantContext() context: NcContext,
     @Param('baseId') baseId: string,
     @Query('include') qsInclude?: string[],
+    @Req() req?: NcRequest,
   ) {
     const base = await this.baseV3Service.getProjectWithInfo(context, {
       baseId: baseId,
       qsInclude,
       includeConfig: false,
+      req,
     });
 
     return base;

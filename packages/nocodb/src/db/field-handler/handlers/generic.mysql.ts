@@ -7,6 +7,7 @@ import type {
 } from '~/db/field-handler/field-handler.interface';
 import type { Column, Filter } from '~/models';
 import { GenericFieldHandler } from '~/db/field-handler/handlers/generic';
+import { ncSplitFilterValue } from '~/db/field-handler/utils/handlerUtils';
 
 export class GenericMysqlFieldHandler
   extends GenericFieldHandler
@@ -30,13 +31,20 @@ export class GenericMysqlFieldHandler
 
     // Condition for filter, without negation
     const condition = (builder: Knex.QueryBuilder) => {
-      let items = val?.split(',');
+      let items = ncSplitFilterValue(val, filter.comparison_op);
       if (['enum', 'set'].includes(column.dt?.toLowerCase())) {
         items = items.map((item) => item.trimEnd());
       }
       for (let i = 0; i < items?.length; i++) {
-        const bindings = [sourceField, `%,${items[i]},%`];
-        const sql = "CONCAT(',', ??, ',') like ?";
+        const bindings = [
+          sourceField,
+          `,${items[i]},`,
+          sourceField,
+          `, ${items[i]},`,
+        ];
+        // Literal, binary match: options differ by case and may contain % or _.
+        const sql =
+          "(INSTR(CAST(CONCAT(',', ??, ',') AS BINARY), CAST(? AS BINARY)) > 0 OR INSTR(CAST(CONCAT(',', ??, ',') AS BINARY), CAST(? AS BINARY)) > 0)";
         if (i === 0) {
           builder = builder.where(knex.raw(sql, bindings));
         } else {

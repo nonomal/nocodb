@@ -1,24 +1,32 @@
-import { Injectable } from '@nestjs/common';
-import { AppEvents, ClientType } from 'nocodb-sdk';
-import { IntegrationsType } from 'nocodb-sdk';
+import { Injectable, Logger } from '@nestjs/common';
+import { AppEvents, ClientType, IntegrationsType } from 'nocodb-sdk';
 import type { IntegrationReqType } from 'nocodb-sdk';
 import type { NcContext, NcRequest } from '~/interface/config';
 import { AppHooksService } from '~/services/app-hooks/app-hooks.service';
 import { validatePayload } from '~/helpers';
-import { Base, Integration } from '~/models';
+import { Base, Integration, IntegrationLink, Source } from '~/models';
 import { NcBaseError, NcError } from '~/helpers/catchError';
-import { Source } from '~/models';
 import { CacheScope, MetaTable, RootScopes } from '~/utils/globals';
 import Noco from '~/Noco';
 import NocoCache from '~/cache/NocoCache';
 import NcConnectionMgrv2 from '~/utils/common/NcConnectionMgrv2';
-import { JobsRedis } from '~/modules/jobs/redis/jobs-redis';
-import { InstanceCommands } from '~/interface/Jobs';
 import { SourcesService } from '~/services/sources.service';
 import { generateUniqueName } from '~/helpers/exportImportHelpers';
+import { validateAndNormalizeSqliteConfig } from '~/helpers/validateSqliteFilename';
+import { assertSqliteConnectionAllowed } from '~/helpers/sqliteConnectionTestAccess';
+import {
+  validateChangedDbConnectionTargets,
+  validateDbConnectionTargets,
+} from '~/helpers/validateDbConnectionHost';
+import {
+  getIntegrationForUse,
+  isPrivateIntegrationForbidden,
+} from '~/helpers/integrationAccess';
+import { parseConfigPayload } from '~/helpers/configPayload';
 
 @Injectable()
 export class IntegrationsService {
+  protected logger = new Logger(IntegrationsService.name);
   constructor(
     protected readonly appHooksService: AppHooksService,
     protected readonly sourcesService: SourcesService,
@@ -26,18 +34,25 @@ export class IntegrationsService {
 
   async integrationGetWithConfig(
     context: NcContext,
-    param: { integrationId: any; includeSources?: boolean },
+    param: { integrationId: any; includeSources?: boolean; req?: NcRequest },
   ) {
     const integration = await Integration.get(context, param.integrationId);
 
-    if (!integration) {
-      NcError.integrationNotFound(param.integrationId);
-    }
+    // A private integration is readable by its creator only, as for writes.
+    this.assertIntegrationWritable(
+      context,
+      integration,
+      param.integrationId,
+      param.req,
+    );
 
     integration.config = await integration.getConnectionConfig();
 
     if (param.includeSources) {
-      await integration.getSources();
+      integration.sources = await Source.listByIntegration(
+        context,
+        param.integrationId,
+      );
     }
 
     return integration;
@@ -57,7 +72,41 @@ export class IntegrationsService {
     );
     const oldIntegration = await Integration.get(context, param.integrationId);
 
+    this.assertIntegrationWritable(
+      context,
+      oldIntegration,
+      param.integrationId,
+      param.req,
+    );
+
     const integrationBody = param.integration;
+    integrationBody.config = parseConfigPayload(
+      context,
+      integrationBody.config,
+    );
+    integrationBody.title = integrationBody.title?.trim();
+
+    validateAndNormalizeSqliteConfig(
+      integrationBody?.config,
+      integrationBody?.sub_type ?? oldIntegration?.sub_type,
+    );
+    assertSqliteConnectionAllowed(
+      context,
+      integrationBody?.config,
+      integrationBody?.sub_type ?? oldIntegration?.sub_type,
+      { config: oldIntegration.getConfig(), subType: oldIntegration.sub_type },
+    );
+    if (
+      (integrationBody?.type ?? oldIntegration.type) ===
+        IntegrationsType.Database &&
+      integrationBody?.config
+    ) {
+      await validateChangedDbConnectionTargets(
+        integrationBody.config,
+        oldIntegration.getConfig(),
+      );
+    }
+
     const integration = await Integration.updateIntegration(
       context,
       param.integrationId,
@@ -94,15 +143,13 @@ export class IntegrationsService {
     offset?: number;
     query?: string;
   }) {
-    const integrations = await Integration.list({
+    return await Integration.list({
       userId: param.req.user?.id,
       includeDatabaseInfo: param.includeDatabaseInfo,
       type: param.type,
       includeSourceCount: true,
       query: param.query,
     });
-
-    return integrations;
   }
 
   async integrationDelete(
@@ -118,9 +165,12 @@ export class IntegrationsService {
         ncMeta,
       );
 
-      if (!integration) {
-        NcError.integrationNotFound(param.integrationId);
-      }
+      this.assertIntegrationWritable(
+        context,
+        integration,
+        param.integrationId,
+        param.req,
+      );
 
       // get linked sources
       const sourceListQb = ncMeta
@@ -142,7 +192,7 @@ export class IntegrationsService {
       if (sources.length > 0 && !param.force) {
         const bases = await Promise.all(
           sources.map(async (source) => {
-            return await Base.get(
+            return Base.get(
               {
                 workspace_id: integration.fk_workspace_id,
                 base_id: source.base_id,
@@ -153,10 +203,20 @@ export class IntegrationsService {
           }),
         );
 
-        NcError.integrationLinkedWithMultiple(bases, sources);
+        NcError.get(context).integrationLinkedWithMultiple(bases, sources);
       }
 
+      // Delete integration links
+      await IntegrationLink.deleteByIntegration(
+        { ...context, base_id: null },
+        param.integrationId,
+        ncMeta,
+      );
+
       await integration.delete(ncMeta);
+      await ncMeta.commit();
+
+      // After commit: the audit hook writes on its own connection.
       this.appHooksService.emit(AppEvents.INTEGRATION_DELETE, {
         integration,
         req: param.req,
@@ -166,12 +226,11 @@ export class IntegrationsService {
           base_id: null,
         },
       });
-
-      await ncMeta.commit();
     } catch (e) {
       await ncMeta.rollback(e);
       if (e instanceof NcError || e instanceof NcBaseError) throw e;
-      NcError.badRequest(e);
+      this.logger.error('Error deleting integeration', e);
+      NcError.get(context).internalServerError('Error deleting integeration');
     }
 
     return true;
@@ -183,9 +242,12 @@ export class IntegrationsService {
   ) {
     try {
       const integration = await Integration.get(context, param.integrationId);
-      if (!integration) {
-        NcError.integrationNotFound(param.integrationId);
-      }
+      this.assertIntegrationWritable(
+        context,
+        integration,
+        param.integrationId,
+        param.req,
+      );
 
       const ncMeta = await Noco.ncMeta.startTransaction();
       try {
@@ -219,6 +281,13 @@ export class IntegrationsService {
           );
         }
 
+        // Delete integration links
+        await IntegrationLink.deleteByIntegration(
+          { ...context, base_id: null },
+          param.integrationId,
+          ncMeta,
+        );
+
         await integration.softDelete(ncMeta);
         this.appHooksService.emit(AppEvents.INTEGRATION_DELETE, {
           integration,
@@ -230,10 +299,13 @@ export class IntegrationsService {
       } catch (e) {
         await ncMeta.rollback(e);
         if (e instanceof NcError || e instanceof NcBaseError) throw e;
-        NcError.badRequest(e);
+        this.logger.error('Error  deleting integeration', e);
+        NcError.get(context).internalServerError('Error deleting integeration');
       }
     } catch (e) {
-      NcError.badRequest(e);
+      if (e instanceof NcError || e instanceof NcBaseError) throw e;
+      this.logger.error('Error  deleting integeration', e);
+      NcError.get(context).internalServerError('Error deleting integeration');
     }
 
     return true;
@@ -242,10 +314,12 @@ export class IntegrationsService {
   async integrationCreate(
     context: NcContext,
     param: {
+      workspaceId?: string;
       integration: IntegrationReqType;
       logger?: (message: string) => void;
       req: any;
     },
+    ncMeta = Noco.ncMeta,
   ) {
     validatePayload(
       'swagger.json#/components/schemas/IntegrationReq',
@@ -258,29 +332,66 @@ export class IntegrationsService {
       integrationBody = await Integration.get(
         context,
         param.integration.copy_from_id,
+        false,
+        ncMeta,
       );
 
       if (!integrationBody?.id) {
-        NcError.integrationNotFound(param.integration.copy_from_id);
+        NcError.get(context).integrationNotFound(
+          param.integration.copy_from_id,
+        );
+      }
+
+      // A private integration's decrypted config may only be cloned by its
+      // owner.
+      if (
+        isPrivateIntegrationForbidden(
+          integrationBody.is_private,
+          integrationBody.created_by,
+          param.req.user?.id,
+        )
+      ) {
+        NcError.get(context).integrationNotFound(
+          param.integration.copy_from_id,
+        );
       }
 
       integrationBody.config = await integrationBody.getConnectionConfig();
     } else {
       integrationBody = param.integration;
+      integrationBody.config = parseConfigPayload(
+        context,
+        integrationBody.config,
+      );
     }
     param.logger?.('Creating the integration');
-
+    integrationBody.title = integrationBody.title?.trim();
+    assertSqliteConnectionAllowed(
+      context,
+      integrationBody.config,
+      integrationBody.sub_type,
+    );
+    validateAndNormalizeSqliteConfig(
+      integrationBody.config,
+      integrationBody.sub_type,
+    );
+    if (integrationBody.type === IntegrationsType.Database) {
+      await validateDbConnectionTargets(integrationBody.config);
+    }
     // for SQLite check for existing integration which refers to the same file
     if (integrationBody.sub_type === 'sqlite3') {
       // get all integrations of type sqlite3
-      const integrations = await Integration.list({
-        userId: param.req.user?.id,
-        includeDatabaseInfo: true,
-        type: IntegrationsType.Database,
-        sub_type: ClientType.SQLITE,
-        includeSourceCount: false,
-        query: '',
-      });
+      const integrations = await Integration.list(
+        {
+          userId: param.req.user?.id,
+          includeDatabaseInfo: true,
+          type: IntegrationsType.Database,
+          sub_type: ClientType.SQLITE,
+          includeSourceCount: false,
+          query: '',
+        },
+        ncMeta,
+      );
 
       if (integrations.list && integrations.list.length > 0) {
         for (const integration of integrations.list) {
@@ -291,7 +402,9 @@ export class IntegrationsService {
             (integrationBody.config?.connection?.filename ||
               integrationBody.config?.connection?.connection?.filename)
           ) {
-            NcError.badRequest('Integration with same file already exists');
+            NcError.get(context).badRequest(
+              'Integration with same file already exists',
+            );
           }
         }
       }
@@ -302,11 +415,14 @@ export class IntegrationsService {
     if (param.integration.copy_from_id) {
       const integrations =
         (
-          await Integration.list({
-            userId: param.req.user?.id,
-            includeSourceCount: false,
-            query: '',
-          })
+          await Integration.list(
+            {
+              userId: param.req.user?.id,
+              includeSourceCount: false,
+              query: '',
+            },
+            ncMeta,
+          )
         ).list || [];
 
       uniqueTitle = generateUniqueName(
@@ -315,11 +431,15 @@ export class IntegrationsService {
       );
     }
 
-    const integration = await Integration.createIntegration({
-      ...integrationBody,
-      ...(param.integration.copy_from_id ? { title: uniqueTitle } : {}),
-      created_by: param.req.user.id,
-    });
+    const integration = await Integration.createIntegration(
+      {
+        ...integrationBody,
+        ...(param.integration.copy_from_id ? { title: uniqueTitle } : {}),
+        workspaceId: context.workspace_id,
+        created_by: param.req.user.id,
+      },
+      ncMeta,
+    );
 
     integration.config = undefined;
 
@@ -407,18 +527,19 @@ export class IntegrationsService {
       const source = new Source(sourceObj);
 
       // update the cache with the new config(encrypted)
-      await NocoCache.update(`${CacheScope.SOURCE}:${source.id}`, {
-        integration_config: integration.config,
-      });
+      await NocoCache.update(
+        {
+          workspace_id: source.fk_workspace_id,
+          base_id: source.base_id,
+        },
+        `${CacheScope.SOURCE}:${source.id}`,
+        {
+          integration_config: integration.config,
+        },
+      );
 
-      // delete the connection ref
-      await NcConnectionMgrv2.deleteAwait(source);
-
-      // release the connections from the worker
-      if (JobsRedis.available) {
-        await JobsRedis.emitWorkerCommand(InstanceCommands.RELEASE, source.id);
-        await JobsRedis.emitPrimaryCommand(InstanceCommands.RELEASE, source.id);
-      }
+      // Destroy local connection + bump Redis version for cross-server invalidation
+      await NcConnectionMgrv2.resetSource(source);
     }
   }
 
@@ -428,16 +549,23 @@ export class IntegrationsService {
       integrationId: string;
       endpoint: string;
       payload?: any;
+      userId?: string;
     },
   ) {
-    const integration = await Integration.get(context, params.integrationId);
+    const integration = await getIntegrationForUse(
+      context,
+      params.integrationId,
+      params.userId,
+    );
+
+    await this.bindIntegrationEndpointUser(context, integration, params.userId);
 
     const integrationMeta = integration.getIntegrationMeta();
 
-    const wrapper = integration.getIntegrationWrapper();
+    const wrapper = await integration.getIntegrationWrapper();
 
     if (!integrationMeta || !wrapper) {
-      NcError.badRequest('Invalid integration');
+      NcError.get(context).badRequest('Invalid integration');
     }
 
     if (
@@ -445,9 +573,38 @@ export class IntegrationsService {
       !(params.endpoint in wrapper) ||
       typeof wrapper[params.endpoint] !== 'function'
     ) {
-      NcError.genericNotFound('Endpoint', params.endpoint);
+      NcError.get(context).genericNotFound('Endpoint', params.endpoint);
     }
 
-    return wrapper[params.endpoint](context, params.payload);
+    return wrapper[params.endpoint](params.payload);
+  }
+
+  // Not-found, not forbidden: the read paths hide a private integration from
+  // non-creators, so a write must not confirm the id exists.
+  protected assertIntegrationWritable(
+    context: Omit<NcContext, 'base_id'>,
+    integration: Integration | null | undefined,
+    integrationId: string,
+    req: NcRequest | undefined,
+  ): asserts integration is Integration {
+    if (
+      !integration ||
+      isPrivateIntegrationForbidden(
+        // `BoolType` (0/1 off SQLite/MySQL), not a plain boolean.
+        !!integration.is_private,
+        integration.created_by,
+        req?.user?.id,
+      )
+    ) {
+      NcError.get(context).integrationNotFound(integrationId);
+    }
+  }
+
+  protected async bindIntegrationEndpointUser(
+    _context: NcContext,
+    _integration: Integration,
+    _userId?: string,
+  ): Promise<void> {
+    // no-op in CE
   }
 }

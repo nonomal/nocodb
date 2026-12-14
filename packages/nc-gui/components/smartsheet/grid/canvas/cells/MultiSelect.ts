@@ -2,94 +2,127 @@ import { defaultOffscreen2DContext, isBoxHovered, renderSingleLineText, renderTa
 import type { getSingleMultiselectColOptions } from '../utils/cell'
 import type { RenderRectangleProps } from '../utils/types'
 
+const tagPadding = 8
+const tagSpacingY = 4
+const tagSpacingX = 8
+const tagHeight = 22
+const topPadding = 4
+
+interface TagLayout extends RenderRectangleProps {
+  text: string
+  truncatedText: string
+  lineY: number
+}
+
+// Single source of tag positions for both drawing and hover hit-testing
+function layoutTags(
+  ctx: Parameters<typeof renderSingleLineText>[0],
+  options: string[],
+  {
+    x: _x,
+    y: _y,
+    width: _width,
+    height,
+    padding,
+    maxLines,
+  }: { x: number; y: number; width: number; height: number; padding: number; maxLines?: number },
+) {
+  const maxWidth = _width - padding * 4 - tagPadding * 2
+  const tags: TagLayout[] = []
+  let x = _x + padding
+  let y = _y
+  let line = 1
+
+  for (const option of options) {
+    const text = option?.trim() ?? ''
+    const { text: truncatedText, width: optionWidth } = renderSingleLineText(ctx, { text, maxWidth, render: false })
+
+    if (x + optionWidth + tagPadding * 2 > _x + _width - padding * 2) {
+      if (
+        y + tagHeight * 2 + tagSpacingY > _y + height ||
+        !tags.length ||
+        line >= (maxLines ?? rowHeightTruncateLines(height, true))
+      ) {
+        return { tags, x, y, overflow: true, maxWidth }
+      }
+
+      x = _x + padding
+      y += tagHeight + tagSpacingY
+      line += 1
+    }
+
+    tags.push({ x, y: y + topPadding, width: optionWidth + tagPadding * 2, height: tagHeight, text, truncatedText, lineY: y })
+    x += optionWidth + tagPadding * 2 + tagSpacingX
+  }
+
+  return { tags, x, y, overflow: false, maxWidth }
+}
+
 export const MultiSelectCellRenderer: CellRenderer = {
   render: (ctx, props) => {
-    const { column, x: _x, y: _y, width: _width, height, pv, padding } = props
-    let x = _x + padding
-    let y = _y
-    let width = _width - padding * 2
-    const tagPadding = 8
-    const tagSpacingY = 4
-    const tagSpacingX = 8
-    const tagHeight = 22
-    const topPadding = 4
+    const { column, x: _x, y: _y, width: _width, height, pv, padding, isDark, getColor } = props
     const defaultColor = '#666'
     const ellipsisWidth = 15
-
-    width = width - padding * 2
 
     const selectedOptions = MultiSelectCellRenderer.getSelectedOptions(props)
 
     if (!selectedOptions.length) return
 
-    const optionsMap = (column.extra as ReturnType<typeof getSingleMultiselectColOptions>)?.optionsMap
-    let count = 0
-    let line = 1
-    for (const option of selectedOptions) {
-      const text = option?.trim() ?? ''
+    const extra = column.extra as ReturnType<typeof getSingleMultiselectColOptions>
+    const optionsMap = extra?.optionsMap
+    const isColorCodeEnabled = extra?.isColorCodeEnabled !== false
 
-      const { text: truncatedText, width: optionWidth } = renderSingleLineText(ctx, {
-        text,
-        maxWidth: width - tagPadding * 2,
-        render: false,
-      })
+    const layout = layoutTags(ctx, selectedOptions, { x: _x, y: _y, width: _width, height, padding, maxLines: props.maxLines })
+    let { x, y } = layout
 
-      // Check if the tag fits in the current row
-      if (x + optionWidth + tagPadding * 2 > _x + _width - padding * 2) {
-        // Check if there is space for `...` on the same line
-
-        if (y + tagHeight * 2 + tagSpacingY > _y + height || count === 0 || line >= rowHeightTruncateLines(height, true)) {
-          // Not enough space for `...` on the current line, so stop rendering
-          renderSingleLineText(ctx, {
-            x: x + padding + tagSpacingX, // Align `...` at the end
-            y,
-            text: '...',
-            maxWidth: ellipsisWidth,
-            textAlign: 'right',
-            verticalAlign: 'middle',
-            fontFamily: '500 13px Inter',
-            fillStyle: defaultColor,
-            height,
-          })
-          x = x + padding + tagSpacingX + ellipsisWidth
-          y = y + tagHeight + tagSpacingY
-          break
-        }
-
-        // Wrap to the next line
-        x = _x + padding // Reset x to start of the row
-        y += tagHeight + tagSpacingY // Move to the next line
-        line += 1
-      }
+    for (const tag of layout.tags) {
+      const opColor = isColorCodeEnabled ? optionsMap?.[tag.text]?.color ?? '#e7e7e9' : undefined
+      const chip = getSelectChipColors(opColor ?? '#e7e7e9', isDark)
+      const opBgColor = isColorCodeEnabled ? chip.bg : getColor('var(--nc-bg-gray-medium)', 'var(--nc-bg-gray-light)')
+      const opTextColor = isColorCodeEnabled ? chip.ink : getColor('var(--nc-content-gray)')
 
       renderTag(ctx, {
-        x,
-        y: y + topPadding,
-        width: optionWidth + tagPadding * 2,
-        height: tagHeight,
+        x: tag.x,
+        y: tag.y,
+        width: tag.width,
+        height: tag.height,
         radius: 12,
-        fillStyle: optionsMap[text]?.color ?? defaultColor,
+        fillStyle: opBgColor,
       })
 
       renderSingleLineText(ctx, {
-        x: x + tagPadding,
-        y,
-        text: truncatedText,
-        maxWidth: width - tagPadding * 2,
+        x: tag.x + tagPadding,
+        y: tag.lineY,
+        text: tag.truncatedText,
+        maxWidth: layout.maxWidth,
         textAlign: 'left',
         verticalAlign: 'middle',
         fontFamily: `${pv ? 600 : 500} 13px Inter`,
-        fillStyle: getSelectTypeOptionTextColor(optionsMap[text]?.color ?? defaultColor),
+        fillStyle: opTextColor,
         height,
       })
-
-      x = x + optionWidth + tagPadding * 2 + tagSpacingX
-      count++
     }
+
+    if (layout.overflow) {
+      renderSingleLineText(ctx, {
+        x: x + padding + tagSpacingX,
+        y,
+        text: '...',
+        maxWidth: ellipsisWidth,
+        textAlign: 'right',
+        verticalAlign: 'middle',
+        fontFamily: '500 13px Inter',
+        fillStyle: defaultColor,
+        height,
+      })
+      x = x + padding + tagSpacingX + ellipsisWidth
+      y = y + tagHeight + tagSpacingY
+    }
+
     return {
       x,
       y,
-      nextLine: count < selectedOptions.length,
+      nextLine: layout.tags.length < selectedOptions.length,
     }
   },
   getSelectedOptions: (props: Partial<CellRendererOptions>): string[] => {
@@ -105,8 +138,8 @@ export const MultiSelectCellRenderer: CellRenderer = {
         .toString()
         .split(',')
         .sort((a, b) => {
-          const opa = optionsMap[a?.trim()]
-          const opb = optionsMap[b?.trim()]
+          const opa = optionsMap?.[a?.trim()]
+          const opb = optionsMap?.[b?.trim()]
           if (opa && opb) {
             return opa.order! - opb.order!
           }
@@ -122,83 +155,31 @@ export const MultiSelectCellRenderer: CellRenderer = {
     hideTooltip()
     if (!row || !column?.id || !mousePosition) return
 
-    const { x: _x, y: _y, width: _width, height } = getCellPosition(column, row.rowMeta.rowIndex!)
-    const padding = 10
-
-    let x = _x + padding
-    let y = _y
-    let width = _width - padding * 2
-    const tagPadding = 8
-    const tagSpacingY = 4
-    const tagSpacingX = 8
-    const tagHeight = 20
-    const topPadding = 6
-
-    width = width - padding * 2
-
+    const cell = getCellPosition(column, row.rowMeta.rowIndex!)
     const selectedOptions = MultiSelectCellRenderer.getSelectedOptions({ column: column.columnObj, value })
 
     if (!selectedOptions.length) return
-    const boxes: (RenderRectangleProps & { text: string })[] = []
-    let count = 0
-    let line = 1
-    const ctx = defaultOffscreen2DContext
-    for (const option of selectedOptions) {
-      const text = option?.trim() ?? ''
 
-      const { text: truncatedText, width: optionWidth } = renderSingleLineText(ctx, {
-        text,
-        maxWidth: width - tagPadding * 2,
-        render: false,
-      })
+    const { tags } = layoutTags(defaultOffscreen2DContext, selectedOptions, { ...cell, padding: 10 })
+    const hoveredTag = tags.find((tag) => tag.text !== tag.truncatedText && isBoxHovered(tag, mousePosition))
+    if (!hoveredTag) return
 
-      // Check if the tag fits in the current row
-      if (x + optionWidth + tagPadding * 2 > _x + _width - padding * 2) {
-        // Check if there is space for `...` on the same line
-
-        if (y + tagHeight * 2 + tagSpacingY > _y + height || count === 0 || line >= rowHeightTruncateLines(height, true)) {
-          // Not enough space for `...` on the current line, so stop rendering
-          break
-        }
-
-        // Wrap to the next line
-        x = _x + padding // Reset x to start of the row
-        y += tagHeight + tagSpacingY // Move to the next line
-        line += 1
-      }
-      if (text !== truncatedText) {
-        boxes.push({
-          x,
-          y: y + topPadding,
-          width: optionWidth + tagPadding * 2,
-          height: tagHeight,
-          text,
-        })
-      }
-
-      x = x + optionWidth + tagPadding * 2 + tagSpacingX
-      count++
-    }
-
-    if (!boxes.length) return
-
-    const hoveredBox = boxes.find((box) => isBoxHovered(box, mousePosition))
-    if (!hoveredBox) return
+    const { x, y, width, height, text } = hoveredTag
     tryShowTooltip({
-      rect: hoveredBox,
+      rect: { x, y, width, height, showAtMousePosition: true },
       mousePosition,
-      text: hoveredBox.text,
+      text,
     })
   },
 
   async handleClick({ row, column, makeCellEditable, selected }) {
-    if (column.columnObj?.readonly || !column?.isCellEditable || !selected) return false
+    if (column.columnObj?.readonly || !column?.isCellEditable || !selected || column.isSyncedColumn) return false
     makeCellEditable(row, column)
     return true
   },
 
   async handleKeyDown({ e, row, column, makeCellEditable }) {
-    if (column.readonly || column.columnObj?.readonly || !column?.isCellEditable) return false
+    if (column.readonly || column.columnObj?.readonly || !column?.isCellEditable || column.isSyncedColumn) return false
     if (e.key.length === 1 || e.key === 'Enter') {
       makeCellEditable(row, column)
       return true

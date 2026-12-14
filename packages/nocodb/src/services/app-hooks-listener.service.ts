@@ -1,7 +1,9 @@
 import { Injectable, Logger } from '@nestjs/common';
-import { AppEvents } from 'nocodb-sdk';
+import { AppEvents, InviteLinkScope } from 'nocodb-sdk';
 import type { OnModuleDestroy, OnModuleInit } from '@nestjs/common';
 import type {
+  InviteLinkAcceptEvent,
+  InviteLinkEvent,
   MetaDiffEvent,
   UserInviteEvent,
   UserSignupEvent,
@@ -64,6 +66,8 @@ export class AppHooksListenerService implements OnModuleInit, OnModuleDestroy {
       case AppEvents.USER_UPDATE:
         break;
       case AppEvents.USER_PASSWORD_CHANGE:
+        break;
+      case AppEvents.USER_SESSIONS_REVOKE:
         break;
       case AppEvents.USER_PASSWORD_FORGOT:
         break;
@@ -165,6 +169,8 @@ export class AppHooksListenerService implements OnModuleInit, OnModuleDestroy {
       case AppEvents.CALENDAR_UPDATE:
       case AppEvents.GALLERY_UPDATE:
       case AppEvents.KANBAN_UPDATE:
+      case AppEvents.LIST_UPDATE:
+      case AppEvents.MAP_UPDATE:
       case AppEvents.VIEW_UPDATE:
         break;
       case AppEvents.FORM_DELETE:
@@ -180,6 +186,14 @@ export class AppHooksListenerService implements OnModuleInit, OnModuleDestroy {
       case AppEvents.CALENDAR_CREATE:
         break;
       case AppEvents.CALENDAR_DELETE:
+        break;
+      case AppEvents.LIST_CREATE:
+        break;
+      case AppEvents.LIST_DELETE:
+        break;
+      case AppEvents.MAP_CREATE:
+        break;
+      case AppEvents.MAP_DELETE:
         break;
 
       case AppEvents.FILTER_CREATE:
@@ -244,6 +258,37 @@ export class AppHooksListenerService implements OnModuleInit, OnModuleDestroy {
         break;
       case AppEvents.SHARED_BASE_DELETE_LINK:
         break;
+      case AppEvents.INVITE_LINK_CREATE:
+        {
+          const param = data as InviteLinkEvent;
+
+          this.telemetryService.sendEvent({
+            evt_type:
+              param.link.scope === InviteLinkScope.WORKSPACE
+                ? 'a:ws:invite:link:create'
+                : 'a:base:invite:link:create',
+            role: param.link.role,
+            restricted: !!param.link.email_domain,
+          });
+        }
+        break;
+      case AppEvents.INVITE_LINK_UPDATE:
+      case AppEvents.INVITE_LINK_REVOKE:
+        break;
+      case AppEvents.INVITE_LINK_ACCEPT:
+        {
+          const param = data as InviteLinkAcceptEvent;
+
+          this.telemetryService.sendEvent({
+            evt_type:
+              param.link.scope === InviteLinkScope.WORKSPACE
+                ? 'a:ws:invite:link:accept'
+                : 'a:base:invite:link:accept',
+            role: param.link.role,
+            already_member: param.already_member,
+          });
+        }
+        break;
       case AppEvents.ATTACHMENT_UPLOAD:
         {
           this.telemetryService.sendEvent({
@@ -273,6 +318,7 @@ export class AppHooksListenerService implements OnModuleInit, OnModuleDestroy {
       case AppEvents.INTEGRATION_UPDATE:
         break;
       case AppEvents.ROW_USER_MENTION:
+      case AppEvents.ROW_USER_ASSIGN:
         break;
 
       case AppEvents.SOURCE_CREATE:
@@ -299,6 +345,11 @@ export class AppHooksListenerService implements OnModuleInit, OnModuleDestroy {
         break;
 
       case AppEvents.UI_ACL:
+        break;
+      case AppEvents.RECORD_TEMPLATE_CREATE:
+      case AppEvents.RECORD_TEMPLATE_UPDATE:
+      case AppEvents.RECORD_TEMPLATE_DELETE:
+      case AppEvents.RECORD_TEMPLATE_USE:
         break;
     }
   }

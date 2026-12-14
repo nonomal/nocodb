@@ -1,15 +1,21 @@
 import { Injectable } from '@nestjs/common';
 import { ModelTypes } from 'nocodb-sdk';
-import DOMPurify from 'isomorphic-dompurify';
 import type { UserType } from 'nocodb-sdk';
 import type { NcContext } from '~/interface/config';
+import { getDOMPurify } from '~/helpers/domPurify';
 import { NcError } from '~/helpers/catchError';
 import getTableNameAlias, { getColumnNameAlias } from '~/helpers/getTableName';
 import ProjectMgrv2 from '~/db/sql-mgr/v2/ProjectMgrv2';
 import mapDefaultDisplayValue from '~/helpers/mapDefaultDisplayValue';
-import getColumnUiType from '~/helpers/getColumnUiType';
+import getColumnUiType, {
+  getIntrospectedColumnMeta,
+} from '~/helpers/getColumnUiType';
 import NcConnectionMgrv2 from '~/utils/common/NcConnectionMgrv2';
 import { Base, Column, Model } from '~/models';
+import {
+  getIdentifierLength,
+  getIdentifierLengthUnit,
+} from '~/helpers/identifierLength';
 
 @Injectable()
 export class SqlViewsService {
@@ -50,7 +56,7 @@ export class SqlViewsService {
       }
     }
 
-    body.view_name = DOMPurify.sanitize(body.view_name);
+    body.view_name = getDOMPurify().sanitize(body.view_name);
 
     // validate table name
     if (/^\s+|\s+$/.test(body.view_name)) {
@@ -93,11 +99,18 @@ export class SqlViewsService {
       tableNameLengthLimit = 64;
     } else if (sqlClientType === 'pg') {
       tableNameLengthLimit = 63;
+    } else if (sqlClientType === 'mssql' || sqlClientType === 'oracledb') {
+      tableNameLengthLimit = 128;
     }
 
-    if (body.view_name.length > tableNameLengthLimit) {
+    if (
+      getIdentifierLength(body.view_name, sqlClientType) > tableNameLengthLimit
+    ) {
       NcError.badRequest(
-        `Table name exceeds ${tableNameLengthLimit} characters`,
+        `Table name exceeds ${tableNameLengthLimit} ${getIdentifierLengthUnit(
+          body.view_name,
+          sqlClientType,
+        )}`,
       );
     }
 
@@ -137,12 +150,14 @@ export class SqlViewsService {
     let colOrder = 1;
 
     for (const column of columns) {
+      const uidt = getColumnUiType(source, column);
       await Column.insert(context, {
         fk_model_id: model.id,
         ...column,
+        meta: getIntrospectedColumnMeta(uidt, column),
         title: getColumnNameAlias(column.cn, source),
         order: colOrder++,
-        uidt: getColumnUiType(source, column),
+        uidt,
       });
     }
 

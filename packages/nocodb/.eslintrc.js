@@ -1,7 +1,7 @@
 module.exports = {
   parser: '@typescript-eslint/parser',
   parserOptions: {
-    project: 'tsconfig.json',
+    project: 'tsconfig.eslint.json',
     tsconfigRootDir: __dirname,
     sourceType: 'module',
   },
@@ -26,6 +26,11 @@ module.exports = {
     'dist',
     'nc',
     '.eslintrc.js',
+    '**/*.spec.ts',
+    'test/',
+    'src/types/nc-plugin/',
+    'src/integrations/index.ts',
+    'src/ee/integrations/index.ts',
   ],
   globals: {
     BigInt: true,
@@ -82,5 +87,18 @@ module.exports = {
     'no-empty': 'off',
     '@typescript-eslint/no-empty-function': 'off',
     '@typescript-eslint/consistent-type-imports': 'warn',
+    '@typescript-eslint/no-restricted-imports': [
+      'error',
+      {
+        paths: [
+          {
+            name: 'isomorphic-dompurify',
+            message:
+              'Loads jsdom at boot; use getDOMPurify() from ~/helpers/domPurify.',
+            allowTypeImports: true,
+          },
+        ],
+      },
+    ],
   },
 };

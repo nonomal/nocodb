@@ -1,13 +1,27 @@
 import { isBoxHovered, renderIconButton, roundedRect } from '../utils/canvas'
 import { pxToRowHeight } from '../../../../../utils/cell'
 import type { RenderRectangleProps } from '../utils/types'
-import { isAudio, isExcel, isPdf, isPresentation, isVideo, isWord, isZip } from '../../../../../utils/fileUtils'
+import {
+  getAttachmentDisplayTitle,
+  isAttachmentDownloadFailed,
+  isAudio,
+  isExcel,
+  isPdf,
+  isPresentation,
+  isVideo,
+  isWord,
+  isZip,
+} from '../../../../../utils/fileUtils'
 import useAttachment from '../../../../../composables/useAttachment'
 
 interface Attachment {
   mimetype?: string
   type?: string
   title?: string
+  url?: string
+  size?: number
+  status?: string
+  error?: string
 }
 
 function getAttachmentIcon(title?: string, mimetype?: string): string {
@@ -71,18 +85,20 @@ function renderFallback(
     itemSize,
     spriteLoader,
     ctx,
+    getColor,
   }: {
     itemX: number
     itemY: number
     itemSize: number
     spriteLoader: any
     ctx: CanvasRenderingContext2D
+    getColor: GetColorType
   },
 ) {
   const icon = getAttachmentIcon(item.title, item.mimetype || item.type)
   ctx.beginPath()
   ctx.roundRect(itemX, itemY, itemSize, itemSize, 4)
-  ctx.strokeStyle = '#D5D5D9'
+  ctx.strokeStyle = getColor(themeV4Colors.gray['300'], themeV4Colors.gray['200'])
   ctx.lineWidth = 1
   ctx.stroke()
 
@@ -91,7 +107,40 @@ function renderFallback(
     x: itemX,
     y: itemY,
     size: itemSize,
-    color: '#6b7280',
+    color: getColor(themeV4Colors.gray['500']),
+  })
+}
+
+function renderFailed({
+  itemX,
+  itemY,
+  itemSize,
+  spriteLoader,
+  ctx,
+  getColor,
+}: {
+  itemX: number
+  itemY: number
+  itemSize: number
+  spriteLoader: any
+  ctx: CanvasRenderingContext2D
+  getColor: GetColorType
+}) {
+  ctx.beginPath()
+  ctx.roundRect(itemX, itemY, itemSize, itemSize, 4)
+  ctx.fillStyle = getColor(themeV4Colors.red['50'])
+  ctx.fill()
+  ctx.strokeStyle = getColor(themeV4Colors.red['500'])
+  ctx.lineWidth = 1
+  ctx.stroke()
+
+  const iconSize = Math.round(itemSize * 0.6)
+  spriteLoader.renderIcon(ctx, {
+    icon: 'alertTriangle',
+    x: itemX + (itemSize - iconSize) / 2,
+    y: itemY + (itemSize - iconSize) / 2,
+    size: iconSize,
+    color: getColor(themeV4Colors.red['500']),
   })
 }
 
@@ -112,20 +161,29 @@ export const AttachmentCellRenderer: CellRenderer = {
       setCursor,
       isUnderLookup,
       textAlign,
+      column,
+      getColor,
     },
   ) => {
     let attachments: Attachment[] = []
 
-    const rowHeight = pxToRowHeight[height]
+    const rowHeight = pxToRowHeight[height] ?? 1
     const verticalPadding = rowHeight === 1 ? 4 : 8
 
     try {
       attachments = (typeof value === 'string' ? JSON.parse(value) : value) || []
+
+      if (!ncIsArray(attachments)) {
+        attachments = []
+      }
     } catch {
       attachments = []
     }
 
-    if (readonly && !attachments.length) {
+    if (readonly && (!ncIsArray(attachments) || !attachments.length)) {
+      if (!ncIsArray(attachments)) {
+        console.warn('Attachment cell value is not an array', column.title, attachments)
+      }
       return
     }
 
@@ -142,8 +200,8 @@ export const AttachmentCellRenderer: CellRenderer = {
       }
 
       roundedRect(ctx, buttonX, buttonY, buttonWidth, buttonHeight, 8, {
-        backgroundColor: isButtonHovered ? '#f4f4f5' : 'white',
-        borderColor: '#E7E7E9',
+        backgroundColor: isButtonHovered ? getColor(themeV4Colors.gray['100']) : getColor(themeV4Colors.base.white),
+        borderColor: getColor(themeV4Colors.gray['200']),
         borderWidth: 2,
       })
 
@@ -152,10 +210,10 @@ export const AttachmentCellRenderer: CellRenderer = {
         x: buttonX + 8,
         y: buttonY + (buttonHeight - 14) / 2,
         size: 14,
-        color: '#6a7184',
+        color: getColor(themeV4Colors.gray['500']),
       })
 
-      ctx.fillStyle = '#374151'
+      ctx.fillStyle = getColor(themeV4Colors.gray['700'])
       ctx.font = '500 11px Inter'
       ctx.textBaseline = 'middle'
       ctx.fillText('Add File(s)', buttonX + 28, buttonY + (buttonHeight + 2) / 2)
@@ -186,15 +244,18 @@ export const AttachmentCellRenderer: CellRenderer = {
       const itemsInCurrentRow = isLastRow ? itemsInLastRow : itemsPerRow
 
       const currentRowWidth = itemsInCurrentRow * itemSize + (itemsInCurrentRow - 1) * gap
+      // An explicit `textAlign: 'left'` anchors the tiles at the left padding —
+      // opt-in for hosts like interface list pages; nothing passes it by default.
       const rowStartX =
-        isUnderLookup && textAlign !== 'center'
+        textAlign === 'left' || (isUnderLookup && textAlign !== 'center')
           ? x + horizontalPadding
           : x + horizontalPadding + Math.max(0, (width - horizontalPadding * 2 - currentRowWidth) / 2)
       const itemX = rowStartX + col * (itemSize + gap)
       const itemY = y + verticalPadding + row * (itemSize + gap)
 
       const size = getAttachmentSize(rowHeight!)
-      const thumbnailUrls = getPossibleAttachmentSrc(item, size)
+      const isFailed = isAttachmentDownloadFailed(item)
+      const thumbnailUrls = isFailed ? [] : getPossibleAttachmentSrc(item, size)
 
       let thumbnailLoaded = false
 
@@ -202,7 +263,7 @@ export const AttachmentCellRenderer: CellRenderer = {
       if (thumbnailUrls?.length && thumbnailUrls[0]) {
         const img = imageLoader.loadOrGetImage(thumbnailUrls[0])
         if (img) {
-          ctx.strokeStyle = '#D5D5D9'
+          ctx.strokeStyle = getColor(themeV4Colors.gray['300'], themeV4Colors.gray['200'])
           ctx.lineWidth = 1
           imageLoader.renderImage(
             ctx,
@@ -214,7 +275,7 @@ export const AttachmentCellRenderer: CellRenderer = {
             4,
             {
               border: true,
-              borderColor: '#D5D5D9',
+              borderColor: getColor(themeV4Colors.gray['300'], themeV4Colors.gray['200']),
               borderWidth: 1,
             },
             'contain',
@@ -224,8 +285,10 @@ export const AttachmentCellRenderer: CellRenderer = {
       }
 
       // If no thumbnail loaded, show appropriate file type icon
-      if (!thumbnailLoaded) {
-        renderFallback(item, { itemX, itemY, itemSize, spriteLoader, ctx })
+      if (isFailed) {
+        renderFailed({ itemX, itemY, itemSize, spriteLoader, ctx, getColor })
+      } else if (!thumbnailLoaded) {
+        renderFallback(item, { itemX, itemY, itemSize, spriteLoader, ctx, getColor })
       }
 
       lastX = itemX + itemSize
@@ -254,10 +317,14 @@ export const AttachmentCellRenderer: CellRenderer = {
           size: 12,
           xOffset: 4,
           yOffset: 4,
+          color: getColor(themeV4Colors.gray['700']),
         },
         mousePosition,
         spriteLoader,
         icon: 'maximize',
+        background: getColor(themeV4Colors.base.white),
+        borderColor: getColor(themeV4Colors.gray['200']),
+        hoveredBackground: getColor(themeV4Colors.gray['100']),
         setCursor,
       })
 
@@ -272,10 +339,14 @@ export const AttachmentCellRenderer: CellRenderer = {
           size: 12,
           xOffset: 4,
           yOffset: 4,
+          color: getColor(themeV4Colors.gray['700']),
         },
         mousePosition,
         spriteLoader,
         icon: 'ncPaperclip',
+        background: getColor(themeV4Colors.base.white),
+        borderColor: getColor(themeV4Colors.gray['200']),
+        hoveredBackground: getColor(themeV4Colors.gray['100']),
         setCursor,
       })
     }
@@ -293,7 +364,7 @@ export const AttachmentCellRenderer: CellRenderer = {
     } catch {
       attachments = []
     }
-    if (selected && attachments.length === 0) {
+    if (selected && (!ncIsArray(attachments) || !attachments.length)) {
       /* const buttonWidth = 84
       const buttonHeight = 24
       const buttonX = x + (width - buttonWidth) / 2
@@ -356,7 +427,7 @@ export const AttachmentCellRenderer: CellRenderer = {
     const maxRows = Math.floor((height - verticalPadding * 2 + gap) / (itemSize + gap))
     const maxVisibleItems = maxRows * itemsPerRow
 
-    const imageBoxes: (RenderRectangleProps & { title: string; size?: number; mimetype?: string })[] = []
+    const imageBoxes: (RenderRectangleProps & { title: string; size?: number; mimetype?: string; failed?: boolean })[] = []
 
     attachments.slice(0, maxVisibleItems).forEach((item, index) => {
       if (!item) return
@@ -373,7 +444,16 @@ export const AttachmentCellRenderer: CellRenderer = {
       const itemX = rowStartX + col * (itemSize + gap)
       const itemY = y + verticalPadding + row * (itemSize + gap)
 
-      if (isImage(item.title, item.mimetype || item.type)) {
+      if (isAttachmentDownloadFailed(item)) {
+        imageBoxes.push({
+          x: itemX,
+          y: itemY,
+          width: itemSize,
+          height: itemSize,
+          title: getAttachmentDisplayTitle(item),
+          failed: true,
+        })
+      } else if (isImage(item.title, item.mimetype || item.type)) {
         const size = getAttachmentSize(rowHeight)
         const url = getPossibleAttachmentSrc(item, size)?.[0]
 
@@ -412,10 +492,12 @@ export const AttachmentCellRenderer: CellRenderer = {
       rect: hoveredPreview,
       text: h('div', [
         hoveredPreview?.title ?? '',
-        h('div', { class: 'flex items-center justify-between mt-2 text-tiny text-gray-200' }, [
-          h('div', getReadableFileType(hoveredPreview?.mimetype)),
-          h('div', formatFileSize(hoveredPreview?.size)),
-        ]),
+        hoveredPreview?.failed
+          ? h('div', { class: 'mt-2 text-tiny text-gray-200' }, t('msg.error.attachmentUrlDownloadFailed'))
+          : h('div', { class: 'flex items-center justify-between mt-2 text-tiny text-gray-200' }, [
+              h('div', getReadableFileType(hoveredPreview?.mimetype)),
+              h('div', formatFileSize(hoveredPreview?.size)),
+            ]),
       ]),
       mousePosition,
     })
@@ -444,7 +526,11 @@ export const AttachmentCellRenderer: CellRenderer = {
     } catch {
       attachments = []
     }
-    if (selected && attachments.length === 0) {
+    if (selected && (!ncIsArray(attachments) || !attachments.length)) {
+      if (!ncIsArray(attachments)) {
+        return true
+      }
+
       const buttonWidth = 84
       const buttonHeight = 24
       const buttonX = x + (width - buttonWidth) / 2
@@ -487,7 +573,15 @@ export const AttachmentCellRenderer: CellRenderer = {
       const itemX = rowStartX + col * (itemSize + gap)
       const itemY = y + verticalPadding + row * (itemSize + gap)
 
-      if (isImage(item.title, item.mimetype || item.type)) {
+      if (isAttachmentDownloadFailed(item)) {
+        imageBoxes.push({
+          x: itemX,
+          y: itemY,
+          width: itemSize,
+          height: itemSize,
+          title: getAttachmentDisplayTitle(item),
+        })
+      } else if (isImage(item.title, item.mimetype || item.type)) {
         const size = getAttachmentSize(rowHeight)
         const url = getPossibleAttachmentSrc(item, size)?.[0]
 

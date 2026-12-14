@@ -20,7 +20,7 @@ const vModel = useVModel(props, 'modelValue', emits)
 
 const isExpandedFormOpen = inject(IsExpandedFormOpenInj, ref(false))!
 
-const isForm = inject(IsFormInj)!
+const isForm = inject(IsFormInj, ref(false))
 
 const inputRef = ref<HTMLInputElement | HTMLTextAreaElement>()
 
@@ -33,7 +33,8 @@ const focus: VNodeRef = (el) => {
 
 const textareaValue = computed({
   get: () => vModel.value ?? '',
-  set: (val) => (vModel.value = val),
+  // Store an empty SingleLineText value as null rather than '' to keep cleared cells null
+  set: (val) => (vModel.value = val || null),
 })
 
 onMounted(() => {
@@ -42,11 +43,16 @@ onMounted(() => {
   }
 })
 
+const formFieldAutocomplete = inject(FormFieldAutocompleteInj, ref(undefined))
+
+const cellAriaLabel = useCellAriaLabel()
+
 // This way special characters are updated immediately
 // which does not occur in vanilla v-model
 // See https://github.com/vuejs/vue/issues/9777
 function updateInput(e: any) {
-  vModel.value = (e.target as HTMLInputElement)?.value ?? ''
+  // Store an empty SingleLineText value as null rather than '' to keep cleared cells null
+  vModel.value = (e.target as HTMLInputElement)?.value || null
 }
 </script>
 
@@ -55,7 +61,9 @@ function updateInput(e: any) {
   <input
     v-if="!isExpandedFormOpen"
     :ref="focus"
+    :aria-label="cellAriaLabel"
     :value="vModel"
+    :autocomplete="formFieldAutocomplete"
     class="nc-cell-field h-full w-full outline-none py-1 bg-transparent"
     @input="updateInput"
     @blur="editEnabled = false"
@@ -68,13 +76,15 @@ function updateInput(e: any) {
     @selectstart.capture.stop
     @mousedown.stop
   />
-  <a-textarea
+  <NcAutoSizeTextarea
     v-else
     :ref="focus"
-    v-model:value="textareaValue"
-    :auto-size="{ minRows: 1, maxRows: 6 }"
-    class="!border-0 !border-none !outline-0 !ring-0 focus:!border-0 focus:!outline-0 focus:!ring-0 !px-2 !py-1 nc-scrollbar-thin"
-    style="color: inherit; resize: auto !important; min-height: 32px !important; height: 32px !important"
+    v-model:model-value="textareaValue"
+    :hide-scrollbar="false"
+    :bordered="false"
+    class="!px-2 !py-1 !min-h-7 !max-h-7.5rem resize-none nc-scrollbar-thin"
+    :aria-label="cellAriaLabel"
+    style="color: inherit"
     @keydown.enter.prevent
   />
 </template>

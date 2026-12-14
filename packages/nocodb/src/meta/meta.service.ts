@@ -1,18 +1,30 @@
 import { Injectable, Optional } from '@nestjs/common';
 import { customAlphabet } from 'nanoid';
 import { v7 as uuidv7 } from 'uuid';
-import CryptoJS from 'crypto-js';
+import { BaseVersion } from 'nocodb-sdk';
 import dayjs from 'dayjs';
 import utc from 'dayjs/plugin/utc';
 import timezone from 'dayjs/plugin/timezone';
 import type * as knex from 'knex';
 import type { Knex } from 'knex';
 import type { Condition } from '~/db/CustomKnex';
+import XcMigrationSourcev0 from '~/meta/migrations/XcMigrationSourcev0';
 import XcMigrationSource from '~/meta/migrations/XcMigrationSource';
 import XcMigrationSourcev2 from '~/meta/migrations/XcMigrationSourcev2';
 import { XKnex } from '~/db/CustomKnex';
+import { markMetaKnex } from '~/helpers/perf/perfTripwires';
+import {
+  applyMysqlConnectionDefaults,
+  applyMysqlTypeCast,
+} from '~/helpers/mysqlConnectionDefaults';
 import { NcConfig } from '~/utils/nc-config';
-import { MetaTable, RootScopes, RootScopeTables } from '~/utils/globals';
+import Noco from '~/Noco';
+import {
+  BaseRelatedMetaTables,
+  MetaTable,
+  RootScopes,
+  RootScopeTables,
+} from '~/utils/globals';
 import { NcError } from '~/helpers/catchError';
 import { isWorker } from '~/utils';
 
@@ -21,6 +33,10 @@ dayjs.extend(timezone);
 
 const nanoid = customAlphabet('1234567890abcdefghijklmnopqrstuvwxyz_', 4);
 const nanoidv2 = customAlphabet('1234567890abcdefghijklmnopqrstuvwxyz', 14);
+const nanoidWorkspace = customAlphabet(
+  '1234567890abcdefghijklmnopqrstuvwxyz',
+  7,
+);
 
 @Injectable()
 export class MetaService {
@@ -31,12 +47,30 @@ export class MetaService {
     config: NcConfig,
     @Optional() trx = null,
     @Optional() nested = 0,
+    @Optional() sharedKnex: knex.Knex | null = null,
   ) {
     this._config = config;
-    this._knex = XKnex({
-      ...this._config.meta.db,
-      useNullAsDefault: true,
-    });
+    // CRITICAL: when running as a transaction wrapper (`startTransaction`
+    // constructs a new MetaService bound to an existing trx), we must NOT
+    // call XKnex() again — that would build a fresh pg pool whose min
+    // connections are held forever (the wrapper never uses _knex; trx is
+    // already bound to the originating pool). Each leaked pool holds
+    // `pool.min` pg connections until `pool.destroy()`, and nobody has a
+    // reference to destroy it. Reuse the originating knex when one is
+    // passed in; only build a new pool for the root MetaService.
+    if (sharedKnex) {
+      this._knex = sharedKnex;
+    } else {
+      const metaDbConfig = {
+        ...this._config.meta.db,
+        useNullAsDefault: true,
+      };
+      applyMysqlConnectionDefaults(metaDbConfig);
+      // CE reads its default data source through this knex
+      applyMysqlTypeCast(metaDbConfig, { decimalsOnly: true });
+      this._knex = XKnex(metaDbConfig);
+      markMetaKnex(this._knex);
+    }
     this.trx = trx;
     this.nested = nested;
   }
@@ -61,13 +95,251 @@ export class MetaService {
     return this.knexConnection;
   }
 
+  /**
+   * Guardrail against mixing a meta-DB transaction with a satellite table.
+   *
+   * A transaction started on the meta service is bound to the meta connection
+   * pool. Satellite tables (NC_AUDIT_DB / NC_CHAT_DB / NC_DOCS_DB /
+   * NC_OP_LOG_DB) live on a separate connection once their env var is set, so
+   * they can never take part in a meta-DB transaction. Forwarding the meta
+   * transaction to a satellite table silently "works" in single-DB deployments
+   * (where the satellite falls back to the meta DB) but writes to the wrong DB
+   * — or fails outright — once a satellite DB is configured. Fail loudly here
+   * rather than ship that latent, deployment-dependent bug.
+   *
+   * Only fires when (a) a transaction is active on this service, (b) the target
+   * is a satellite table, and (c) that satellite has its own connection whose
+   * pool differs from this service's pool. A satellite service operating on its
+   * own connection, and single-DB deployments (no separate satellite), are
+   * unaffected. Note: this only covers the metaXxx query path — raw
+   * `knexConnection(table)` access bypasses it.
+   */
+  protected assertSatelliteNotInMetaTrx(target: string) {
+    if (!this.trx) return;
+
+    const satelliteKnex = this.satelliteKnexForTable(target);
+    if (satelliteKnex && satelliteKnex !== this.knexInstance) {
+      NcError.metaError({
+        message: `Cannot access satellite table "${target}" inside a meta transaction: it lives on a separate connection (NC_AUDIT_DB / NC_CHAT_DB / NC_DOCS_DB / NC_OP_LOG_DB) and cannot share the meta-DB transaction. Use the dedicated satellite service (Noco.ncAudit / ncChatMessages / ncDocsContent / ncOperationLogs) without forwarding the transaction.`,
+        sql: '',
+      });
+    }
+  }
+
+  /**
+   * Returns the dedicated knex pool for a satellite table when that satellite
+   * runs on its own connection, else undefined. Canonical list of satellite
+   * tables — keep in sync with the satellite services wired in
+   * Noco.prepare*Service().
+   */
+  private satelliteKnexForTable(target: string): Knex | undefined {
+    switch (target) {
+      case MetaTable.AUDIT:
+        return Noco._ncAudit?.knexInstance;
+      case MetaTable.CHAT_MESSAGES:
+      case MetaTable.CHAT_ARTIFACTS:
+      case MetaTable.AGENT_MESSAGES:
+        return Noco._ncChatMessages?.knexInstance;
+      case MetaTable.DOC_CONTENT:
+      case MetaTable.DOC_REVISIONS:
+        return Noco._ncDocsContent?.knexInstance;
+      case MetaTable.OPERATION_LOGS:
+        return Noco._ncOperationLogs?.knexInstance;
+      default:
+        return undefined;
+    }
+  }
+
+  /***
+   * Generate nanoid for the given target
+   * @param target - Table name
+   * @returns {string} - Generated nanoid
+   * */
+  public async genNanoid(target: string) {
+    if (target === MetaTable.AUDIT) {
+      return uuidv7();
+    }
+
+    const prefixMap: { [key: string]: string } = {
+      [MetaTable.PROJECT]: 'p',
+      [MetaTable.SOURCES]: 'b',
+      [MetaTable.MODELS]: 'm',
+      [MetaTable.COLUMNS]: 'c',
+      [MetaTable.COL_RELATIONS]: 'l',
+      [MetaTable.COL_SELECT_OPTIONS]: 's',
+      [MetaTable.COL_LOOKUP]: 'lk',
+      [MetaTable.COL_ROLLUP]: 'rl',
+      [MetaTable.COL_FORMULA]: 'f',
+      [MetaTable.FILTER_EXP]: 'fi',
+      [MetaTable.SORT]: 'so',
+      [MetaTable.SHARED_VIEWS]: 'sv',
+      [MetaTable.ACL]: 'ac',
+      [MetaTable.FORM_VIEW]: 'fv',
+      [MetaTable.FORM_VIEW_COLUMNS]: 'fvc',
+      [MetaTable.GALLERY_VIEW]: 'gv',
+      [MetaTable.GALLERY_VIEW_COLUMNS]: 'gvc',
+      [MetaTable.KANBAN_VIEW]: 'kv',
+      [MetaTable.KANBAN_VIEW_COLUMNS]: 'kvc',
+      [MetaTable.CALENDAR_VIEW]: 'cv',
+      [MetaTable.CALENDAR_VIEW_COLUMNS]: 'cvc',
+      [MetaTable.CALENDAR_VIEW_RANGE]: 'cvr',
+      [MetaTable.TIMELINE_VIEW]: 'tv',
+      [MetaTable.TIMELINE_VIEW_COLUMNS]: 'tvc',
+      [MetaTable.TIMELINE_VIEW_RANGE]: 'tvr',
+      [MetaTable.GANTT_VIEW]: 'gtv',
+      [MetaTable.GANTT_VIEW_COLUMNS]: 'gtvc',
+      [MetaTable.USERS]: 'us',
+      [MetaTable.ORGS_OLD]: 'org',
+      [MetaTable.TEAMS]: 'tm',
+      [MetaTable.VIEWS]: 'vw',
+      [MetaTable.HOOKS]: 'hk',
+      [MetaTable.HOOK_LOGS]: 'hkl',
+      [MetaTable.API_TOKENS]: 'tkn',
+      [MetaTable.INVITE_LINKS]: 'invl',
+      [MetaTable.ABUSE_REPORTS]: 'abr',
+      [MetaTable.AUTOMATION_EMAIL_SENDS]: 'aes',
+      [MetaTable.IDEMPOTENCY_KEYS]: 'idk',
+      [MetaTable.EXTENSIONS]: 'ext',
+      [MetaTable.BASE_VARIABLES]: 'bv',
+      [MetaTable.BASE_VARIABLE_ENV_VALUES]: 'bvv',
+      [MetaTable.COMMENTS]: 'com',
+      [MetaTable.COMMENTS_REACTIONS]: 'cre',
+      [MetaTable.USER_COMMENTS_NOTIFICATIONS_PREFERENCE]: 'cnp',
+      [MetaTable.JOBS]: 'job',
+      [MetaTable.INTEGRATIONS]: 'int',
+      [MetaTable.INTEGRATION_LINKS]: 'il',
+      [MetaTable.ENVIRONMENTS]: 'env',
+      [MetaTable.INTEGRATION_ENV_CONFIGS]: 'iec',
+      [MetaTable.INTEGRATION_USER_CONFIGS]: 'iuc',
+      [MetaTable.VAULTS]: 'vlt',
+      [MetaTable.VAULT_PERMISSIONS]: 'vpm',
+      [MetaTable.FILE_REFERENCES]: 'at',
+      [MetaTable.COL_BUTTON]: 'btn',
+      [MetaTable.SNAPSHOT]: 'snap',
+      [MetaTable.SNAPSHOT_SCHEDULE]: 'snsc',
+      [MetaTable.SYNC_CONFIGS]: 'sync',
+      [MetaTable.TABLE_SYNCS]: 'tss',
+      [MetaTable.TABLE_SYNC_MAPPINGS]: 'tsm',
+      [MetaTable.TABLE_SYNC_COLUMN_MAPPINGS]: 'tscm',
+      [MetaTable.PERMISSIONS]: 'perm',
+      [MetaTable.PERMISSION_SUBJECTS]: 'pers',
+      [MetaTable.DASHBOARDS]: 'dash',
+      [MetaTable.BASE_SECTIONS]: 'sec',
+      [MetaTable.AUTOMATION_SECTIONS]: 'asec',
+      [MetaTable.AGENT_SECTIONS]: 'agsec',
+      [MetaTable.WIDGETS]: 'wgt',
+      [MetaTable.APPS]: 'app',
+      [MetaTable.APP_VERSIONS]: 'apv',
+      [MetaTable.INTERFACES]: 'itf',
+      [MetaTable.INTERFACE_PAGES]: 'pag',
+      [MetaTable.WORKSPACE]: 'w',
+      [MetaTable.LIST_VIEW]: 'lv',
+      [MetaTable.LIST_VIEW_COLUMNS]: 'lvc',
+      [MetaTable.LIST_VIEW_LEVELS]: 'lvl',
+      [MetaTable.DEPENDENCY_TRACKER]: 'dt',
+      [MetaTable.INSTALLATIONS]: 'inst',
+      [MetaTable.GCP_MARKETPLACE_ACCOUNTS]: 'gcpa',
+      [MetaTable.GCP_MARKETPLACE_ENTITLEMENTS]: 'gcpe',
+      [MetaTable.AUTOMATIONS]: 'aut',
+      [MetaTable.AUTOMATION_EXECUTIONS]: 'auex',
+      [MetaTable.MANAGED_APPS]: 'ma',
+      [MetaTable.MANAGED_APP_VERSIONS]: 'mav',
+      [MetaTable.MANAGED_APP_DEPLOYMENT_LOGS]: 'madl',
+      [MetaTable.MANAGED_APP_TEAMS]: 'mat',
+      [MetaTable.MARKETPLACE_PUBLISHERS]: 'mpub',
+      [MetaTable.MARKETPLACE_CURATIONS]: 'mcur',
+      [MetaTable.MARKETPLACE_REPORTS]: 'mrep',
+      [MetaTable.HQ_ROADMAP_ITEMS]: 'rmi',
+      [MetaTable.HQ_ROADMAP_LABELS]: 'rml',
+      [MetaTable.HQ_ROADMAP_ITEM_LABELS]: 'rmil',
+      [MetaTable.HQ_ROADMAP_VOTES]: 'rmv',
+      [MetaTable.HQ_ROADMAP_SUBSCRIBERS]: 'rms',
+      [MetaTable.HQ_ROADMAP_COMMENTS]: 'rmcm',
+      [MetaTable.HQ_ROADMAP_COMMENT_LIKES]: 'rmcl',
+      [MetaTable.HQ_ROADMAP_PROFILES]: 'rmp',
+      [MetaTable.HQ_ROADMAP_ACTIVITY]: 'rma',
+      [MetaTable.HQ_ROADMAP_IMPACT]: 'rmim',
+      [MetaTable.HQ_ROADMAP_RELATIONS]: 'rmr',
+      [MetaTable.HQ_ROADMAP_LINKS]: 'rmlk',
+      [MetaTable.APP_TEAMS]: 'apg',
+      [MetaTable.BASE_ENVIRONMENTS]: 'bev',
+      [MetaTable.ENVIRONMENT_CHANGELOG]: 'ecl',
+      [MetaTable.SCIM_CONFIG]: 'scfg',
+      [MetaTable.RLS_POLICIES]: 'rlp',
+      [MetaTable.RLS_POLICY_SUBJECTS]: 'rlps',
+      [MetaTable.CHAT_SESSIONS]: 'cs',
+      [MetaTable.CHAT_MESSAGES]: 'cm',
+      [MetaTable.CHAT_ARTIFACTS]: 'cha',
+      [MetaTable.FACTORY_REPOS]: 'fr',
+      [MetaTable.APP_REPOS]: 'aprp',
+      [MetaTable.FACTORY_MACHINE_VERSIONS]: 'fmv',
+      [MetaTable.FACTORY_MACHINES]: 'fmac',
+      [MetaTable.COMPUTE_INSTANCES]: 'cpi',
+      [MetaTable.AGENTS]: 'agt',
+      [MetaTable.AGENT_SESSIONS]: 'agss',
+      [MetaTable.AGENT_CHANNELS]: 'agch',
+      [MetaTable.AGENT_CHANNEL_THREADS]: 'agct',
+      [MetaTable.AGENT_MESSAGES]: 'agms',
+      [MetaTable.SKILLS]: 'skl',
+      [MetaTable.SKILL_POLICIES]: 'sklp',
+      [MetaTable.RECORD_TEMPLATES]: 'rt',
+      [MetaTable.AUTOMATION_SUBSCRIBERS]: 'as',
+      [MetaTable.DOCS]: 'doc',
+      [MetaTable.DATE_DEPENDENCY]: 'dd',
+      [MetaTable.API_TOKEN_SCOPES]: 'ats',
+      [MetaTable.TRASH]: 'tr',
+      [MetaTable.BOOKMARK_GROUPS]: 'bmg',
+      [MetaTable.BOOKMARKS]: 'bmk',
+      [MetaTable.MAIL_SENDS]: 'ms',
+      [MetaTable.OPERATION_LOGS]: 'opl',
+      [MetaTable.APP_INTEGRATION_GRANTS]: 'aig',
+      [MetaTable.APP_ARTIFACTS]: 'apar',
+      [MetaTable.APP_CONNECTION_SLOTS]: 'acs',
+      [MetaTable.APP_ACTIONS]: 'act',
+      [MetaTable.APP_ACTION_VERSIONS]: 'acv',
+      [MetaTable.APP_VERSION_ACTIONS]: 'acp',
+      [MetaTable.APP_VERSION_GRANTS]: 'agr',
+      [MetaTable.APP_VERSION_PUBLIC_ROUTES]: 'apr',
+      [MetaTable.APP_AGENT_SESSIONS]: 'ags',
+      [MetaTable.APP_AGENT_MESSAGES]: 'agm',
+    };
+
+    const prefix = prefixMap[target] || 'nc';
+
+    // using nanoid to avoid collision with existing ids when duplicating
+    return `${prefix}${
+      target === MetaTable.WORKSPACE ? nanoidWorkspace() : nanoidv2()
+    }`;
+  }
+
+  public async genNanoids(target: string, count: number): Promise<string[]> {
+    const ids: string[] = [];
+    for (let i = 0; i < count; i++) ids.push(await this.genNanoid(target));
+    return ids;
+  }
+
+  // private connection: XKnex;
+  // todo: need to fix
+  protected trx: Knex.Transaction;
+  protected nested: number;
+
   public contextCondition(
     query: Knex.QueryBuilder,
     workspace_id: string,
     base_id: string,
     target: string,
   ) {
-    if (workspace_id === base_id || base_id === RootScopes.WORKSPACE) {
+    if (workspace_id === base_id) {
+      return;
+    }
+
+    if (target === MetaTable.WORKSPACE) {
+      return;
+    }
+
+    query.where('fk_workspace_id', workspace_id);
+
+    if (base_id === RootScopes.WORKSPACE) {
       return;
     }
 
@@ -79,28 +351,9 @@ export class MetaService {
   }
 
   /***
-   * Get single record from meta data
-   * @param workspace_id - Workspace id
-   * @param base_id - Base alias
-   * @param target - Table name
-   * @param idOrCondition - If string, will get the record with the given id. If object, will get the record with the given condition.
-   * @param fields - Fields to be selected
-   */
-  public async metaGet(
-    workspace_id: string,
-    base_id: string,
-    target: string,
-    idOrCondition: string | { [p: string]: any },
-    fields?: string[],
-    // xcCondition?
-  ): Promise<any> {
-    return this.metaGet2(workspace_id, base_id, target, idOrCondition, fields);
-  }
-
-  /***
    * Insert record into meta data
-   * @param fk_workspace_id - Base id
-   * @param dbAlias - Database alias
+   * @param workspace_id - Workspace id
+   * @param base_id - Base id
    * @param target - Table name
    * @param data - Data to be inserted
    * @param ignoreIdGeneration - If true, will not generate id for the record
@@ -134,7 +387,16 @@ export class MetaService {
         });
       }
     } else {
-      if (!base_id) {
+      if (!workspace_id) {
+        NcError.metaError({
+          message: 'Workspace ID is required',
+          sql: '',
+        });
+      }
+
+      insertObj.fk_workspace_id = workspace_id;
+
+      if (!base_id && base_id !== RootScopes.WORKSPACE) {
         NcError.metaError({
           message: 'Base ID is required',
           sql: '',
@@ -143,11 +405,17 @@ export class MetaService {
       if (base_id !== RootScopes.WORKSPACE) insertObj.base_id = base_id;
     }
 
-    await this.knexConnection(target).insert({
-      ...insertObj,
-      created_at: this.now(),
-      updated_at: this.now(),
-    });
+    const at = this.now();
+    insertObj.created_at = at;
+    insertObj.updated_at = at;
+
+    this.assertSatelliteNotInMetaTrx(target);
+
+    const qb = this.knexConnection(target).insert(insertObj);
+
+    this.logHelper(workspace_id, base_id, target, qb);
+
+    await qb;
 
     return insertObj;
   }
@@ -155,7 +423,7 @@ export class MetaService {
   /***
    * Insert multiple records into meta data
    * @param workspace_id - Workspace id
-   * @param base_id - Source id
+   * @param base_id - Base id
    * @param target - Table name
    * @param data - Data to be inserted
    * @param ignoreIdGeneration - If true, will not generate id for the record
@@ -194,27 +462,50 @@ export class MetaService {
         });
       }
     } else {
+      if (!workspace_id) {
+        NcError.metaError({
+          message: 'Workspace ID is required',
+          sql: '',
+        });
+      }
+
       if (!base_id) {
         NcError.metaError({
           message: 'Base ID is required',
           sql: '',
         });
       }
+
+      commonProps.fk_workspace_id = workspace_id;
       commonProps.base_id = base_id;
     }
 
-    for (const d of Array.isArray(data) ? data : [data]) {
+    const rows = Array.isArray(data) ? data : [data];
+    const newIds = ignoreIdGeneration
+      ? []
+      : await this.genNanoids(target, rows.filter((d) => !d?.id).length);
+    let nextId = 0;
+
+    for (const d of rows) {
+      const id = d?.id || (ignoreIdGeneration ? null : newIds[nextId++]);
       const tempObj = {
         ...d,
-        ...(ignoreIdGeneration
-          ? {}
-          : { id: d?.id || (await this.genNanoid(target)) }),
+        ...(ignoreIdGeneration ? {} : { id }),
         ...commonProps,
       };
       insertObj.push(tempObj);
     }
 
-    await this.knexConnection.batchInsert(target, insertObj);
+    this.assertSatelliteNotInMetaTrx(target);
+
+    const BATCH_SIZE =
+      this.knexConnection.client.config.client === 'sqlite3' ? 200 : 10000;
+    for (let i = 0; i < insertObj.length; i += BATCH_SIZE) {
+      await this.knexConnection.batchInsert(
+        target,
+        insertObj.slice(i, i + BATCH_SIZE),
+      );
+    }
 
     return insertObj;
   }
@@ -239,6 +530,8 @@ export class MetaService {
       return [];
     }
 
+    this.assertSatelliteNotInMetaTrx(target);
+
     const query = this.knexConnection(target);
 
     const at = this.now();
@@ -258,6 +551,13 @@ export class MetaService {
         });
       }
     } else {
+      if (!workspace_id) {
+        NcError.metaError({
+          message: 'Workspace ID is required',
+          sql: '',
+        });
+      }
+
       if (!base_id) {
         NcError.metaError({
           message: 'Base ID is required',
@@ -295,74 +595,6 @@ export class MetaService {
   }
 
   /***
-   * Generate nanoid for the given target
-   * @param target - Table name
-   * @returns {string} - Generated nanoid
-   * */
-  public async genNanoid(target: string) {
-    if (target === MetaTable.AUDIT) {
-      return uuidv7();
-    }
-
-    const prefixMap: { [key: string]: string } = {
-      [MetaTable.PROJECT]: 'p',
-      [MetaTable.SOURCES]: 'b',
-      [MetaTable.MODELS]: 'm',
-      [MetaTable.COLUMNS]: 'c',
-      [MetaTable.COL_RELATIONS]: 'l',
-      [MetaTable.COL_SELECT_OPTIONS]: 's',
-      [MetaTable.COL_LOOKUP]: 'lk',
-      [MetaTable.COL_ROLLUP]: 'rl',
-      [MetaTable.COL_FORMULA]: 'f',
-      [MetaTable.FILTER_EXP]: 'fi',
-      [MetaTable.SORT]: 'so',
-      [MetaTable.SHARED_VIEWS]: 'sv',
-      [MetaTable.ACL]: 'ac',
-      [MetaTable.FORM_VIEW]: 'fv',
-      [MetaTable.FORM_VIEW_COLUMNS]: 'fvc',
-      [MetaTable.GALLERY_VIEW]: 'gv',
-      [MetaTable.GALLERY_VIEW_COLUMNS]: 'gvc',
-      [MetaTable.KANBAN_VIEW]: 'kv',
-      [MetaTable.KANBAN_VIEW_COLUMNS]: 'kvc',
-      [MetaTable.CALENDAR_VIEW]: 'cv',
-      [MetaTable.CALENDAR_VIEW_COLUMNS]: 'cvc',
-      [MetaTable.CALENDAR_VIEW_RANGE]: 'cvr',
-      [MetaTable.USERS]: 'us',
-      [MetaTable.ORGS_OLD]: 'org',
-      [MetaTable.TEAMS]: 'tm',
-      [MetaTable.VIEWS]: 'vw',
-      [MetaTable.HOOKS]: 'hk',
-      [MetaTable.HOOK_LOGS]: 'hkl',
-      [MetaTable.API_TOKENS]: 'tkn',
-      [MetaTable.EXTENSIONS]: 'ext',
-      [MetaTable.COMMENTS]: 'com',
-      [MetaTable.COMMENTS_REACTIONS]: 'cre',
-      [MetaTable.USER_COMMENTS_NOTIFICATIONS_PREFERENCE]: 'cnp',
-      [MetaTable.JOBS]: 'job',
-      [MetaTable.INTEGRATIONS]: 'int',
-      [MetaTable.FILE_REFERENCES]: 'at',
-      [MetaTable.COL_BUTTON]: 'btn',
-      [MetaTable.SNAPSHOT]: 'snap',
-      [MetaTable.SCRIPTS]: 'scr',
-      [MetaTable.SYNC_CONFIGS]: 'sync',
-      [MetaTable.PERMISSIONS]: 'perm',
-      [MetaTable.PERMISSION_SUBJECTS]: 'pers',
-      [MetaTable.DASHBOARDS]: 'dash',
-      [MetaTable.WIDGETS]: 'wgt',
-    };
-
-    const prefix = prefixMap[target] || 'nc';
-
-    // using nanoid to avoid collision with existing ids when duplicating
-    return `${prefix}${nanoidv2()}`;
-  }
-
-  // private connection: XKnex;
-  // todo: need to fix
-  protected trx: Knex.Transaction;
-  protected nested: number;
-
-  /***
    * Delete meta data
    * @param workspace_id - Workspace id
    * @param base_id - Base id
@@ -379,6 +611,8 @@ export class MetaService {
     xcCondition?: Condition,
     force = false,
   ): Promise<void> {
+    this.assertSatelliteNotInMetaTrx(target);
+
     const query = this.knexConnection(target);
 
     if (workspace_id === base_id) {
@@ -396,7 +630,14 @@ export class MetaService {
         });
       }
     } else {
-      if (!base_id) {
+      if (!workspace_id) {
+        NcError.metaError({
+          message: 'Workspace ID is required',
+          sql: '',
+        });
+      }
+
+      if (!base_id && base_id !== RootScopes.WORKSPACE) {
         NcError.metaError({
           message: 'Base ID is required',
           sql: '',
@@ -422,7 +663,28 @@ export class MetaService {
     // Apply context condition
     this.contextCondition(query, workspace_id, base_id, target);
 
+    this.logHelper(workspace_id, base_id, target, query);
+
     return query.del();
+  }
+
+  /***
+   * Get single record from meta data
+   * @param workspace_id - Workspace id
+   * @param base_id - Base alias
+   * @param target - Table name
+   * @param idOrCondition - If string, will get the record with the given id. If object, will get the record with the given condition.
+   * @param fields - Fields to be selected
+   */
+  public async metaGet(
+    workspace_id: string,
+    base_id: string,
+    target: string,
+    idOrCondition: string | { [p: string]: any },
+    fields?: string[],
+    // xcCondition?
+  ): Promise<any> {
+    return this.metaGet2(workspace_id, base_id, target, idOrCondition, fields);
   }
 
   /***
@@ -442,6 +704,8 @@ export class MetaService {
     fields?: string[],
     xcCondition?: Condition,
   ): Promise<any> {
+    this.assertSatelliteNotInMetaTrx(target);
+
     const query = this.knexConnection(target);
 
     if (xcCondition) {
@@ -452,8 +716,24 @@ export class MetaService {
       query.select(...fields);
     }
 
-    if (workspace_id === RootScopes.BYPASS && base_id === RootScopes.BYPASS) {
-      // bypass
+    if (
+      workspace_id === RootScopes.FULL_BYPASS &&
+      base_id === RootScopes.FULL_BYPASS
+    ) {
+      // With full bypass, no context condition is applied
+    } else if (
+      workspace_id === RootScopes.BYPASS &&
+      base_id === RootScopes.BYPASS
+    ) {
+      // bypass is only allowed for v2 bases, so we join the base table to ensure the base is v2
+      if (BaseRelatedMetaTables.includes(target as MetaTable)) {
+        query.whereExists(function () {
+          this.select(1)
+            .from(`${MetaTable.PROJECT} as p`)
+            .whereRaw('p.id = base_id')
+            .andWhere('p.version', BaseVersion.V2);
+        });
+      }
     } else if (workspace_id === base_id) {
       if (!Object.values(RootScopes).includes(workspace_id as RootScopes)) {
         NcError.metaError({
@@ -469,6 +749,13 @@ export class MetaService {
         });
       }
     } else {
+      if (!workspace_id) {
+        NcError.metaError({
+          message: 'Workspace ID is required',
+          sql: '',
+        });
+      }
+
       if (!base_id) {
         NcError.metaError({
           message: 'Base ID is required',
@@ -480,6 +767,8 @@ export class MetaService {
     }
 
     if (!idOrCondition) {
+      this.logHelper(workspace_id, base_id, target, query);
+
       return null;
     }
 
@@ -488,34 +777,10 @@ export class MetaService {
     } else {
       query.where(idOrCondition);
     }
+
+    this.logHelper(workspace_id, base_id, target, query);
+
     return query.first();
-  }
-
-  /***
-   * Get order value for the next record
-   * @param target - Table name
-   * @param condition - Condition to be applied
-   * @param xcCondition - Additional nested or complex condition to be added to the query.
-   * @returns {Promise<number>} - Order value
-   * */
-  public async metaGetNextOrder(
-    target: string,
-    condition: { [key: string]: any },
-    xcCondition?: Condition,
-  ): Promise<number> {
-    const query = this.knexConnection(target);
-
-    if (condition) {
-      query.where(condition);
-    }
-
-    if (xcCondition) {
-      (query as any).condition(xcCondition);
-    }
-
-    query.max('order', { as: 'order' });
-
-    return (+(await query.first())?.order || 0) + 1;
   }
 
   /***
@@ -544,6 +809,8 @@ export class MetaService {
       orderBy?: { [key: string]: 'asc' | 'desc' };
     },
   ): Promise<any[]> {
+    this.assertSatelliteNotInMetaTrx(target);
+
     const query = this.knexConnection(target);
 
     if (workspace_id === base_id) {
@@ -554,6 +821,11 @@ export class MetaService {
         });
       }
 
+      const r = RootScopeTables[workspace_id];
+      if (!r) {
+        console.log('Invalid scope', RootScopeTables);
+      }
+
       if (!RootScopeTables[workspace_id].includes(target)) {
         NcError.metaError({
           message: 'Table not accessible from this scope',
@@ -561,6 +833,13 @@ export class MetaService {
         });
       }
     } else {
+      if (!workspace_id) {
+        NcError.metaError({
+          message: 'Workspace ID is required',
+          sql: '',
+        });
+      }
+
       if (!base_id) {
         NcError.metaError({
           message: 'Base ID is required',
@@ -593,6 +872,8 @@ export class MetaService {
       query.select(...args.fields);
     }
 
+    this.logHelper(workspace_id, base_id, target, query);
+
     return query;
   }
 
@@ -616,6 +897,8 @@ export class MetaService {
       aggField?: string;
     },
   ): Promise<number> {
+    this.assertSatelliteNotInMetaTrx(target);
+
     const query = this.knexConnection(target);
 
     if (workspace_id === RootScopes.BYPASS && base_id === RootScopes.BYPASS) {
@@ -635,6 +918,13 @@ export class MetaService {
         });
       }
     } else {
+      if (!workspace_id) {
+        NcError.metaError({
+          message: 'Workspace ID is required',
+          sql: '',
+        });
+      }
+
       if (!base_id) {
         NcError.metaError({
           message: 'Base ID is required',
@@ -654,6 +944,8 @@ export class MetaService {
     }
 
     query.count(args?.aggField || 'id', { as: 'count' }).first();
+
+    this.logHelper(workspace_id, base_id, target, query);
 
     return +(await query)?.['count'] || 0;
   }
@@ -680,6 +972,8 @@ export class MetaService {
     force = false,
     allowCreatedAt = false,
   ): Promise<any> {
+    this.assertSatelliteNotInMetaTrx(target);
+
     const query = this.knexConnection(target);
 
     if (workspace_id === base_id) {
@@ -697,6 +991,13 @@ export class MetaService {
         });
       }
     } else {
+      if (!workspace_id) {
+        NcError.metaError({
+          message: 'Workspace ID is required',
+          sql: '',
+        });
+      }
+
       if (!base_id) {
         NcError.metaError({
           message: 'Base ID is required',
@@ -712,7 +1013,8 @@ export class MetaService {
     if (!skipUpdatedAt) {
       data.updated_at = this.now();
     }
-    query.update({ ...data });
+
+    query.update(data);
     if (typeof idOrCondition !== 'object') {
       query.where('id', idOrCondition);
     } else if (idOrCondition) {
@@ -730,7 +1032,89 @@ export class MetaService {
     // Apply context condition
     this.contextCondition(query, workspace_id, base_id, target);
 
+    this.logHelper(workspace_id, base_id, target, query);
+
     return await query;
+  }
+
+  /***
+   * Get order value for the next record
+   * @param target - Table name
+   * @param condition - Condition to be applied
+   * @param xcCondition - Additional nested or complex condition to be added to the query.
+   * @returns {Promise<number>} - Order value
+   * */
+  public async metaGetNextOrder(
+    target: string,
+    condition: { [key: string]: any },
+    xcCondition?: Condition,
+  ): Promise<number> {
+    this.assertSatelliteNotInMetaTrx(target);
+
+    const query = this.knexConnection(target);
+
+    if (condition) {
+      query.where(condition);
+    }
+
+    if (xcCondition) {
+      (query as any).condition(xcCondition);
+    }
+
+    query.max('order', { as: 'order' });
+
+    return (+(await query.first())?.order || 0) + 1;
+  }
+
+  // toQuery()/toString() inline and escape every value; a large one (a failed webhook's hook log) exhausted the heap.
+  protected sqlWithPlaceholders(q: Knex.QueryBuilder | Knex.Raw): string {
+    const compiled = q.toSQL();
+    return (Array.isArray(compiled) ? compiled : [compiled])
+      .map((c) => c.sql)
+      .join(';');
+  }
+
+  protected async logHelper(workspace_id, base_id, target, q) {
+    // logHelper is invoked fire-and-forget by metaGet2/metaList2/etc., so any
+    // throw here becomes an unhandledRejection that crashes the process under
+    // --unhandled-rejections=throw. q.toQuery() throws on undefined bindings,
+    // which can happen when an upstream caller passes a malformed condition
+    // (e.g. {table_name: undefined}). The actual query execution will surface
+    // the same error through the normal request error handler — diagnostic
+    // logging must never crash the process.
+    if (
+      (workspace_id === RootScopes.BYPASS && base_id === RootScopes.BYPASS) ||
+      (workspace_id === RootScopes.FULL_BYPASS &&
+        base_id === RootScopes.FULL_BYPASS)
+    ) {
+      return;
+    }
+
+    let qStr: string;
+    try {
+      qStr = this.sqlWithPlaceholders(q);
+    } catch {
+      return;
+    }
+
+    if (target === MetaTable.PROJECT) {
+      if (!qStr.includes('fk_workspace_id') || !qStr.includes('id')) {
+        if (!(workspace_id in RootScopeTables)) {
+          console.log(`Missing tenant isolation (${workspace_id}): ${qStr}`);
+          console.log(new Error().stack);
+        }
+      }
+    } else {
+      if (
+        !qStr.includes('fk_workspace_id') ||
+        (base_id !== RootScopes.WORKSPACE && !qStr.includes('base_id'))
+      ) {
+        if (!(workspace_id in RootScopeTables)) {
+          console.log(`Missing tenant isolation (${workspace_id}): ${qStr}`);
+          console.log(new Error().stack);
+        }
+      }
+    }
   }
 
   async commit() {
@@ -752,50 +1136,26 @@ export class MetaService {
       ? this.connection
       : await this.connection.transaction();
 
-    // todo: tobe done
-    return new MetaService(
+    // Instantiate via this.constructor so subclasses (e.g. EE MetaService)
+    // returned from startTransaction keep their overridden methods.
+    // Hard-coding `new MetaService(...)` here would always return a CE
+    // instance even when called on an EE/EE-Cloud subclass.
+    // Pass the existing _knex through so the wrapper does not spin up a
+    // brand-new pg pool that would leak `pool.min` connections per trx.
+    const Ctor = this.constructor as typeof MetaService;
+    return new Ctor(
       this.config,
       trx,
       // we need to keep track of the nested transaction level
       this.connection.isTransaction ? this.nested + 1 : 0,
+      this._knex,
     );
   }
 
   /***
-   * Update base config
-   * @param baseId - Base id
-   * @param config - Base config
+   * Check if legacy nc_projects table exists (used only to block upgrades from very old versions)
    * */
-  public async baseUpdate(baseId: string, config: any): Promise<any> {
-    if (!baseId) {
-      NcError.metaError({
-        message: 'Base Id is required to update base config',
-        sql: '',
-      });
-    }
-
-    try {
-      const base = {
-        config: CryptoJS.AES.encrypt(
-          JSON.stringify(config, null, 2),
-          'secret', // todo: tobe replaced - this.config?.auth?.jwt?.secret
-        ).toString(),
-      };
-      // todo: check base name used or not
-      await this.knexConnection('nc_projects').update(base).where({
-        id: baseId,
-      });
-    } catch (e) {
-      console.log(e);
-    }
-  }
-
-  /***
-   * Get base list with decrypted config
-   * @returns {Promise<any[]>} - List of bases
-   * */
-  public async baseList(): Promise<any[]> {
-    // check if table exists
+  public async legacyProjectList(): Promise<any[]> {
     const tableExists = await this.knexConnection.schema.hasTable(
       'nc_projects',
     );
@@ -804,13 +1164,7 @@ export class MetaService {
       return [];
     }
 
-    return (await this.knexConnection('nc_projects').select()).map((p) => {
-      p.config = CryptoJS.AES.decrypt(
-        p.config,
-        'secret', // todo: tobe replaced - this.config?.auth?.jwt?.secret
-      ).toString(CryptoJS.enc.Utf8);
-      return p;
-    });
+    return this.knexConnection('nc_projects').select('id');
   }
 
   private getNanoId() {
@@ -827,13 +1181,17 @@ export class MetaService {
   public now(): any {
     return dayjs()
       .utc()
-      .format(this.isMySQL() ? 'YYYY-MM-DD HH:mm:ss' : 'YYYY-MM-DD HH:mm:ssZ');
+      .format(
+        this.isMySQL() ? 'YYYY-MM-DD HH:mm:ss' : 'YYYY-MM-DD HH:mm:ss.SSSZ',
+      );
   }
 
   public formatDateTime(date: string): string {
     return dayjs(date)
       .utc()
-      .format(this.isMySQL() ? 'YYYY-MM-DD HH:mm:ss' : 'YYYY-MM-DD HH:mm:ssZ');
+      .format(
+        this.isMySQL() ? 'YYYY-MM-DD HH:mm:ss' : 'YYYY-MM-DD HH:mm:ss.SSSZ',
+      );
   }
 
   public async init(): Promise<boolean> {
@@ -842,14 +1200,36 @@ export class MetaService {
       return true;
     }
 
+    /*
+      if xc_knex_migrations table exists, then run the migrations (Existing installations)
+      if xc_knex_migrations table does not exist, then run the migrations (Fresh installations)
+
+      Soon we will have a version where we will remove old migrations
+      So users will have to upgrade to specific version first and then to the latest version
+    */
+    if (await this.connection.schema.hasTable('xc_knex_migrations')) {
+      // see if there are records in the v1 migration table
+      const records = await this.connection('xc_knex_migrations')
+        .select('*')
+        .limit(1);
+
+      if (records.length > 0) {
+        await this.connection.migrate.latest({
+          migrationSource: new XcMigrationSource(),
+          tableName: 'xc_knex_migrations',
+        });
+        await this.connection.migrate.latest({
+          migrationSource: new XcMigrationSourcev2(),
+          tableName: 'xc_knex_migrationsv2',
+        });
+      }
+    }
+
     await this.connection.migrate.latest({
-      migrationSource: new XcMigrationSource(),
-      tableName: 'xc_knex_migrations',
+      migrationSource: new XcMigrationSourcev0(),
+      tableName: 'xc_knex_migrationsv0',
     });
-    await this.connection.migrate.latest({
-      migrationSource: new XcMigrationSourcev2(),
-      tableName: 'xc_knex_migrationsv2',
-    });
+
     return true;
   }
 
@@ -863,7 +1243,7 @@ export class MetaService {
     operation: 'delete' | 'update',
   ) {
     // Convert the query builder to a SQL string to inspect the presence of a WHERE clause.
-    const sql = queryBuilder.toString();
+    const sql = this.sqlWithPlaceholders(queryBuilder);
 
     // Ensure that a WHERE condition is present in the query builder.
     // Note: The `hasWhere` method alone is not sufficient since it can indicate an empty nested WHERE group.

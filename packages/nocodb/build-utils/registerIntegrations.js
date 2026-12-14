@@ -70,9 +70,6 @@ async function registerIntegrations(EE = false) {
         continue;
       }
 
-      const packageName = dirent.name;
-      integrationDeps[packageName] = `@noco-local-integrations/${packageName}`;
-
       // check if the dependencies of local integrations are present in the package.json
       const integrationPackageJsonPath = path.join(
         localIntegrationsPath,
@@ -82,6 +79,13 @@ async function registerIntegrations(EE = false) {
       const integrationPackageJson = JSON.parse(
         await fs.readFile(integrationPackageJsonPath, 'utf-8'),
       );
+
+      // A shared library under packages/ default-exports nothing, so registering
+      // it would put `undefined` in the array every integration lookup iterates.
+      if (integrationPackageJson.ncIntegration !== false) {
+        integrationDeps[dirent.name] =
+          `@noco-local-integrations/${dirent.name}`;
+      }
 
       const dependencies = integrationPackageJson.dependencies;
 
@@ -153,9 +157,12 @@ async function registerIntegrations(EE = false) {
   // Import IntegrationEntry type
   indexContent += `import type { IntegrationEntry } from '@noco-local-integrations/core';\n\n`;
 
-  // Add export statement
+  // Add export statement with array flattening
+  // Some packages export an array of entries (e.g., workflow-node packages)
   indexContent += `export default [
-${exportEntries.map((entry) => `  ${entry},`).join('\n')}
+${exportEntries
+  .map((entry) => `  ...(Array.isArray(${entry}) ? ${entry} : [${entry}]),`)
+  .join('\n')}
 ] as IntegrationEntry[];\n`;
 
   // Write the generated content to index.ts

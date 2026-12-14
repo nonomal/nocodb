@@ -37,8 +37,10 @@
     // "experimentalDecorators": true /* Enables experimental support for ES7 decorators. */,
     // "emitDecoratorMetadata": true /* Enables experimental support for emitting type metadata for decorators. */,
 
-    "lib": ["es2017","dom"],
-    "types": ["jest"],
+    "lib": ["es2021","dom"],
+    // `node` for `Buffer` in the tunnel transport types (src/lib/tunnel) — the
+    // contract is backend-only, and no browser consumer imports it.
+    "types": ["jest", "node"],
     "typeRoots": ["node_modules/@types", "src/types"],
     "baseUrl": "./src",
     "paths": {

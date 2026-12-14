@@ -68,31 +68,34 @@ const onLog = (data: { message: string }) => {
 
 const onStatus = async (status: JobStatus, data?: any) => {
   lastProgress.value = { msg: data?.message, status }
+  try {
+    if (status === JobStatus.COMPLETED) {
+      showGoToDashboardButton.value = true
 
-  if (status === JobStatus.COMPLETED) {
-    showGoToDashboardButton.value = true
+      if (syncOptions.value.workspaceMode || syncOptions.value.newBase) {
+        await basesStore.loadProjects()
+      } else {
+        await baseStore.loadProject()
+      }
 
-    if (syncOptions.value.workspaceMode || syncOptions.value.newBase) {
-      await basesStore.loadProjects()
-    } else {
-      await baseStore.loadProject()
+      progressRef.value?.pushProgress('Done!', status)
+      refreshCommandPalette()
+      // TODO: add tab of the first table
+    } else if (status === JobStatus.FAILED) {
+      if (syncOptions.value.workspaceMode || syncOptions.value.newBase) {
+        await basesStore.loadProjects()
+      } else {
+        await baseStore.loadProject()
+      }
+      goBack.value = true
+      progressRef.value?.pushProgress(data?.error?.message, status)
+
+      lastProgress.value = { msg: data?.error?.message, status }
+
+      refreshCommandPalette()
     }
-
-    progressRef.value?.pushProgress('Done!', status)
-    refreshCommandPalette()
-    // TODO: add tab of the first table
-  } else if (status === JobStatus.FAILED) {
-    if (syncOptions.value.workspaceMode || syncOptions.value.newBase) {
-      await basesStore.loadProjects()
-    } else {
-      await baseStore.loadProject()
-    }
-    goBack.value = true
-    progressRef.value?.pushProgress(data?.error?.message, status)
-
-    lastProgress.value = { msg: data?.error?.message, status }
-
-    refreshCommandPalette()
+  } catch (e: any) {
+    console.log('Error while loading project(s)', e)
   }
 }
 
@@ -149,7 +152,7 @@ async function startListening() {
     message.info(t('msg.info.copiedToClipboard'))
   } catch (e: any) {
     console.error(e)
-    message.error('Failed to start listening')
+    message.error(t('msg.error.failedToStartListening'))
     listeningImport.value = false
   }
 
@@ -190,12 +193,29 @@ async function retryImport() {
   listeningImport.value = false
 }
 
+function goToBase() {
+  const workspaceId = activeWorkspace.value?.id ?? 'nc'
+
+  // newBase / workspaceMode create base(s) elsewhere — land on the workspace
+  // dashboard. Otherwise go to the base that received the migration.
+  const path = syncOptions.value.workspaceMode || syncOptions.value.newBase ? `/${workspaceId}` : `/${workspaceId}/${baseId}`
+
+  // Full document load (not a router push) so every per-base store — docs tree,
+  // dashboards, scripts, workflows, … — is rebuilt from the server. A targeted
+  // store refresh would silently miss any newly migratable entity type.
+  window.location.href = path
+}
+
 const isInProgress = computed(() => {
   return !lastProgress.value || ![JobStatus.COMPLETED, JobStatus.FAILED].includes(lastProgress.value?.status)
 })
 
 const detailsIsShown = ref(false)
 const collapseKey = ref('')
+
+onMounted(async () => {
+  await focusModalWrap('nc-modal-nocodb-import')
+})
 
 onUnmounted(() => {
   if (listeningJobId.value) {
@@ -230,11 +250,11 @@ onUnmounted(() => {
       <a
         v-if="step === 1"
         href="https://docs.nocodb.com/bases/import-base-from-nocodb#get-nocodb-credentials"
-        class="!text-gray-500 prose-sm ml-auto"
+        class="!text-nc-content-gray-muted prose-sm ml-auto"
         target="_blank"
         rel="noopener"
       >
-        Docs
+        {{ $t('title.docs') }}
       </a>
       <NcButton v-else-if="step === 2" type="text" size="xs" class="ml-auto" @click="detailsIsShown = !detailsIsShown">
         {{ detailsIsShown ? 'Hide' : 'Show' }} Details
@@ -243,13 +263,17 @@ onUnmounted(() => {
     </div>
 
     <div v-if="step === 1">
-      <div class="text-gray-600 text-sm px-2">
-        <p class="mb-2">Easily migrate your base with the following steps:</p>
+      <div class="text-nc-content-gray-subtle2 text-sm px-2">
+        <p class="mb-2">{{ $t('msg.info.migrateBaseSteps') }}:</p>
         <ol class="list-decimal list-inside mt-2 pl-1">
-          <li>Open <strong>settings</strong> in your NocoDB base</li>
-          <li>Navigate to <strong>Migrate</strong> tab</li>
+          <li>{{ $t('general.open') }} <strong>settings</strong> in your NocoDB project</li>
+          <li>
+            Navigate to <strong>{{ $t('general.migrate') }}</strong> tab
+          </li>
           <li>Paste the <strong>URL</strong></li>
-          <li>Click <strong>Migrate</strong></li>
+          <li>
+            Click <strong>{{ $t('general.migrate') }}</strong>
+          </li>
         </ol>
       </div>
 
@@ -276,11 +300,11 @@ onUnmounted(() => {
         <a-collapse v-if="!listeningImport" v-model:active-key="collapseKey" ghost class="nc-import-collapse">
           <a-collapse-panel key="advanced-settings">
             <div class="mb-2">
-              <a-checkbox v-model:checked="syncOptions.newBase"> New Base </a-checkbox>
+              <a-checkbox v-model:checked="syncOptions.newBase"> {{ $t('title.newProj') }} </a-checkbox>
             </div>
 
             <div class="mt-2">
-              <a-checkbox v-model:checked="syncOptions.workspaceMode"> Workspace Mode </a-checkbox>
+              <a-checkbox v-model:checked="syncOptions.workspaceMode"> {{ $t('labels.workspaceMode') }} </a-checkbox>
             </div>
 
             <!--
@@ -305,16 +329,16 @@ onUnmounted(() => {
           </span>
         </template>
         <template v-else-if="lastProgress?.status === JobStatus.FAILED">
-          <a-alert class="!rounded-lg !bg-transparent !border-gray-200 !p-3 !w-full">
+          <a-alert class="!rounded-lg !bg-transparent !border-nc-border-gray-medium !p-3 !w-full">
             >
             <template #message>
               <div class="flex flex-row items-center gap-2 mb-2">
-                <GeneralIcon icon="ncAlertCircleFilled" class="text-red-500 w-4 h-4" />
-                <span class="font-weight-700 text-[14px]">Import error</span>
+                <GeneralIcon icon="ncAlertCircleFilled" class="text-nc-content-red-medium w-4 h-4" />
+                <span class="font-weight-700 text-[14px]">{{ $t('msg.error.importError') }}</span>
               </div>
             </template>
             <template #description>
-              <div class="text-gray-500 text-[13px] leading-5 ml-6">
+              <div class="text-nc-content-gray-muted text-[13px] leading-5 ml-6">
                 {{ lastProgress?.msg ?? '---' }}
               </div>
             </template>
@@ -327,9 +351,11 @@ onUnmounted(() => {
       </div>
 
       <div v-if="!isInProgress" class="text-right mt-4">
-        <NcButton v-if="lastProgress?.status === JobStatus.FAILED" size="small" @click="retryImport"> Retry import </NcButton>
-        <NcButton v-else size="small" @click="dialogShow = false">
-          {{ syncOptions.workspaceMode || syncOptions.newBase ? 'Go To Dashboard' : 'Go To Base' }}
+        <NcButton v-if="lastProgress?.status === JobStatus.FAILED" size="small" @click="retryImport">
+          {{ $t('labels.retryImport') }}
+        </NcButton>
+        <NcButton v-else size="small" @click="goToBase">
+          {{ syncOptions.workspaceMode || syncOptions.newBase ? 'Go To Dashboard' : 'Go To Project' }}
         </NcButton>
       </div>
     </div>
@@ -341,6 +367,7 @@ onUnmounted(() => {
           key="back"
           type="text"
           size="small"
+          class="-ml-1.75"
           @click="
             () => {
               dialogShow = false
@@ -364,10 +391,10 @@ onUnmounted(() => {
           :loading="listeningImport"
           @click="startListening"
         >
-          Listening
+          {{ $t('labels.listening') }}
         </NcButton>
         <NcButton v-else type="primary" class="nc-btn-nocodb-import" size="small" @click="startListening">
-          Generate & Copy URL
+          {{ $t('labels.generateAndCopyUrl') }}
         </NcButton>
       </div>
     </template>

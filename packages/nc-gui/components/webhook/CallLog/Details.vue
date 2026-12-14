@@ -51,20 +51,20 @@ const hookType = (item: HookLogType) => {
       </div>
 
       <div class="log-details">
-        <div class="log-detail-item">
-          <span class="label">Execution Time</span>
+        <div v-if="item.execution_time" class="log-detail-item">
+          <span class="label">{{ $t('labels.executionTime') }}</span>
           <span class="value">{{ item.execution_time }} ms</span>
         </div>
         <div class="log-detail-item">
-          <span class="label">Trigger type</span>
+          <span class="label">{{ $t('labels.triggerType') }}</span>
           <span class="value">{{ hookType(item) }}</span>
         </div>
         <div class="log-detail-item">
-          <span class="label">Request Time</span>
+          <span class="label">{{ $t('labels.requestTime') }}</span>
           <span class="value">{{ hookLogFormatter(item.created_at) }}</span>
         </div>
         <div class="log-detail-item">
-          <span class="label">Test call</span>
+          <span class="label">{{ $t('labels.testCall') }}</span>
           <span class="value">{{ !!item.test_call }}</span>
         </div>
         <div class="log-detail-item">
@@ -73,16 +73,16 @@ const hookType = (item: HookLogType) => {
         </div>
 
         <div v-if="item.error_code" class="log-detail-item">
-          <span class="label">Error code</span>
+          <span class="label">{{ $t('labels.errorCode') }}</span>
           <span class="value">{{ item.error_code }}</span>
         </div>
 
         <div v-if="item.error_message" class="log-detail-item">
-          <span class="label">Error message</span>
+          <span class="label">{{ $t('labels.webhookLogErrorMessage') }}</span>
           <span class="value">{{ item.error_message }}</span>
         </div>
         <div class="log-detail-item">
-          <span class="label">Triggered By</span>
+          <span class="label">{{ $t('labels.triggeredBy') }}</span>
           <span class="value">{{ item.triggered_by }}</span>
         </div>
       </div>
@@ -90,7 +90,7 @@ const hookType = (item: HookLogType) => {
       <div class="request-response-wrapper">
         <div class="request-wrapper">
           <WebhookCallLogReqResDetailCard
-            title="Request"
+            :title="$t('general.request')"
             :headers="parsedPayload.headers"
             :payload="parsedPayload.data"
             :params="parsedPayload.params"
@@ -98,7 +98,7 @@ const hookType = (item: HookLogType) => {
         </div>
         <div class="response-wrapper">
           <WebhookCallLogReqResDetailCard
-            title="Response"
+            :title="$t('labels.appApi.response')"
             :headers="parsedRespondePayload.headers"
             :payload="parsedRespondePayload.data"
           />
@@ -137,7 +137,7 @@ const hookType = (item: HookLogType) => {
   .log-url-wrapper {
     @apply flex flex-row gap-2 items-center h-20px;
     .log-method {
-      @apply bg-gray-200 rounded-md leading-20px px-1 text-gray-600;
+      @apply bg-nc-bg-gray-medium rounded-md leading-20px px-1 text-nc-content-gray-subtle2;
     }
 
     .log-url {

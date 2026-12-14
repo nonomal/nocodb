@@ -18,8 +18,6 @@ const dialogShow = useVModel(props, 'modelValue', emit)
 
 const { updateView } = useViewsStore()
 
-const { addUndo, defineProjectScope } = useUndoRedo()
-
 const inputEl = ref<ComponentPublicInstance>()
 
 const loading = ref(false)
@@ -62,7 +60,7 @@ watchEffect(
   { flush: 'post' },
 )
 
-const updateDescription = async (undo = false) => {
+const updateDescription = async () => {
   if (!view?.id) return
 
   if (formState.description) {
@@ -76,26 +74,6 @@ const updateDescription = async (undo = false) => {
     })
 
     dialogShow.value = false
-
-    if (!undo) {
-      addUndo({
-        redo: {
-          fn: (t: string) => {
-            formState.description = t
-            updateDescription(true, true)
-          },
-          args: [formState.description],
-        },
-        undo: {
-          fn: (t: string) => {
-            formState.description = t
-            updateDescription(true, true)
-          },
-          args: [view.description],
-        },
-        scope: defineProjectScope({ view }),
-      })
-    }
 
     $e('a:view:description:update')
 
@@ -112,9 +90,9 @@ const updateDescription = async (undo = false) => {
   <NcModal v-model:visible="dialogShow" size="small" :show-separator="false">
     <template #header>
       <div class="flex flex-row items-center gap-x-2">
-        <GeneralViewIcon :meta="view" class="mt-0.5 !text-2xl" />
+        <GeneralViewIcon :meta="view" class="!w-5 !h-5" />
 
-        <span class="text-gray-900 font-semibold">
+        <span class="text-nc-content-gray-emphasis font-semibold">
           {{ view?.title }}
         </span>
       </div>
@@ -125,7 +103,7 @@ const updateDescription = async (undo = false) => {
           <a-textarea
             ref="inputEl"
             v-model:value="formState.description"
-            class="nc-input-sm !py-2 nc-text-area !text-gray-800 nc-input-shadow"
+            class="nc-input-sm !py-2 nc-text-area !text-nc-content-gray nc-input-shadow"
             hide-details
             size="small"
             :placeholder="$t('msg.info.enterTableDescription')"
@@ -159,7 +137,7 @@ const updateDescription = async (undo = false) => {
 }
 
 :deep(.ant-form-item-label > label) {
-  @apply !leading-[20px] font-base !text-md text-gray-800 flex;
+  @apply !leading-[20px] font-base !text-md text-nc-content-gray flex;
 
   &.ant-form-item-required:not(.ant-form-item-required-mark-optional)::before {
     @apply content-[''] m-0;

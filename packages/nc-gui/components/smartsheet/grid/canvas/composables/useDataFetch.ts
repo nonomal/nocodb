@@ -1,3 +1,5 @@
+import axios from 'axios'
+
 const MAX_RECORDS_PER_CALL = 100
 const INITIAL_LOAD_SIZE = 100 // Shouldn't exceed MAX_RECORDS_PER_CALL
 const CHUNK_SIZE = 50 // Shouldn't exceed MAX_RECORDS_PER_CALL
@@ -15,6 +17,7 @@ export function useDataFetch({
   triggerRefreshCanvas,
   isAlreadyShownUpgradeModal,
   isExternalSource,
+  tableColumns,
 }: {
   chunkStates: Ref<Array<'loading' | 'loaded' | undefined>>
   cachedRows: Ref<Map<number, Row>>
@@ -25,6 +28,7 @@ export function useDataFetch({
   triggerRefreshCanvas: () => void
   isAlreadyShownUpgradeModal: Ref<boolean>
   isExternalSource: ComputedRef<boolean>
+  tableColumns: ComputedRef<ColumnType[]>
 }) {
   const { blockExternalSourceRecordVisibility, showUpgradeToSeeMoreRecordsModal } = useEeConfig()
 
@@ -59,6 +63,7 @@ export function useDataFetch({
       upgradeModalTimer = setTimeout(() => {
         showUpgradeToSeeMoreRecordsModal({
           isExternalSource: isExternalSource.value,
+          triggerSource: 'grid-records',
         })
         clearTimeout(upgradeModalTimer)
       }, 1000)
@@ -72,13 +77,15 @@ export function useDataFetch({
     }
     try {
       const newItems = await loadData({ offset, limit }, undefined, [])
-      newItems.forEach((item) => cachedRows.value.set(item.rowMeta.rowIndex!, item))
+      const removed = upsertCachedRows(cachedRows.value, newItems, (row) => extractPkFromRow(row, tableColumns.value))
       chunkStates.value[chunkId] = 'loaded'
       if (isInitialLoad) {
         chunkStates.value[chunkId + 1] = 'loaded'
       }
+      invalidateChunksAt(chunkStates.value, removed, CHUNK_SIZE, isInitialLoad ? [chunkId, chunkId + 1] : [chunkId])
     } catch (error) {
-      console.error(`Error fetching chunk ${chunkId}:`, error)
+      // A superseded search aborts in flight; the chunk resets below and the new term refetches it.
+      if (!axios.isCancel(error)) console.error(`Error fetching chunk ${chunkId}:`, error)
       chunkStates.value[chunkId] = undefined
       if (isInitialLoad) {
         chunkStates.value[chunkId + 1] = undefined
@@ -100,10 +107,11 @@ export function useDataFetch({
     group.forEach((chunkId) => (chunkStates.value[chunkId] = 'loading'))
     try {
       const newItems = await loadData({ offset, limit }, undefined, [])
-      newItems.forEach((item) => cachedRows.value.set(item.rowMeta.rowIndex!, item))
+      const removed = upsertCachedRows(cachedRows.value, newItems, (row) => extractPkFromRow(row, tableColumns.value))
       group.forEach((chunkId) => (chunkStates.value[chunkId] = 'loaded'))
+      invalidateChunksAt(chunkStates.value, removed, CHUNK_SIZE, group)
     } catch (error) {
-      console.error(`Error fetching chunks group from ${startChunk} to ${endChunk}:`, error)
+      if (!axios.isCancel(error)) console.error(`Error fetching chunks group from ${startChunk} to ${endChunk}:`, error)
       group.forEach((chunkId) => (chunkStates.value[chunkId] = undefined))
     }
   }
@@ -192,11 +200,11 @@ export function useDataFetch({
       }
     }
 
-    nextTick(triggerRefreshCanvas)
-
     clearCache(Math.max(0, start - BUFFER_SIZE), Math.min(totalRows.value, end + BUFFER_SIZE))
 
-    debouncedFetchChunks(chunksToFetch, firstChunkId)
+    debouncedFetchChunks(chunksToFetch, firstChunkId).catch((error) => {
+      console.error('Error fetching chunks:', error)
+    })
   }
 
   const rafId = ref<number | null>(null)

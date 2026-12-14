@@ -1,6 +1,5 @@
 import { ButtonActionsType, type ButtonType } from 'nocodb-sdk'
 import { defaultOffscreen2DContext, renderSpinner, truncateText } from '../../utils/canvas'
-import { getButtonColors } from './utils'
 
 const horizontalPadding = 12
 const buttonHeight = 24
@@ -25,6 +24,8 @@ export const ButtonCellRenderer: CellRenderer = {
       allowLocalUrl,
       cellRenderStore,
       t,
+      rowMeta,
+      getColor,
     } = props
 
     const isQueued = actionManager.isQueued(pk, column.id!)
@@ -32,20 +33,19 @@ export const ButtonCellRenderer: CellRenderer = {
     const isLoading = actionManager.isLoading(pk, column.id!)
     const afterActionStatus = actionManager.getAfterActionStatus(pk, column.id!)
 
-    if (afterActionStatus?.tooltip) {
-      Object.assign(cellRenderStore, {
-        invalidUrlTooltip: afterActionStatus.tooltip,
-      })
-    } else {
-      Object.assign(cellRenderStore, {
-        invalidUrlTooltip: '',
-      })
-    }
+    const colOptions = column.colOptions as ButtonType
+    const filterDisabled = !!rowMeta?.buttonDisabled?.[column.id!]
 
-    let disabledState = isLoading || disabled?.isInvalid || isQueued
+    cellRenderStore.filterDisabled = filterDisabled
+    cellRenderStore.invalidUrlTooltip = afterActionStatus?.tooltip
+      ? afterActionStatus.tooltip
+      : filterDisabled
+      ? t('msg.buttonConditionNotMet')
+      : ''
+
+    let disabledState = isLoading || disabled?.isInvalid || isQueued || filterDisabled
     ctx.textAlign = 'left'
 
-    const colOptions = column.colOptions as ButtonType
     if (!colOptions) return
 
     const buttonMeta = {
@@ -66,16 +66,18 @@ export const ButtonCellRenderer: CellRenderer = {
         url = encodeURI(url)
       }
 
-      disabledState = !(
+      const urlInvalid = !(
         url &&
         isValidURL(url, {
           require_tld: !allowLocalUrl,
         })
       )
 
-      Object.assign(cellRenderStore, {
-        invalidUrlTooltip: disabledState ? t('msg.error.invalidURL') : '',
-      })
+      disabledState = disabledState || urlInvalid
+
+      if (urlInvalid) {
+        cellRenderStore.invalidUrlTooltip = t('msg.error.invalidURL')
+      }
     }
 
     const hasIcon = !!buttonMeta.icon || isLoading || afterActionStatus
@@ -91,7 +93,7 @@ export const ButtonCellRenderer: CellRenderer = {
     let truncatedLabel = currentStepTitle || buttonMeta.label
 
     if (hasLabel || currentStepTitle) {
-      ctx.font = '550 13px Inter'
+      ctx.font = '600 13px Inter'
       const maxTextWidth = maxButtonWidth - horizontalPadding * 2 - (hasIcon ? iconSize + iconSpacing : 0)
 
       const labelToTruncate = currentStepTitle || buttonMeta.label
@@ -119,7 +121,7 @@ export const ButtonCellRenderer: CellRenderer = {
       mousePosition.y >= startY &&
       mousePosition.y <= startY + buttonHeight
 
-    const colors = getButtonColors(buttonMeta.theme, buttonMeta.color, isHovered, !!disabledState)
+    const colors = getButtonColors(buttonMeta.theme, buttonMeta.color, isHovered, !!disabledState, getColor)
 
     if (isHovered) props.setCursor('pointer')
 
@@ -175,10 +177,13 @@ export const ButtonCellRenderer: CellRenderer = {
       ctx.globalAlpha = 1
     }
   },
-  async handleClick({ mousePosition, column, row, pk, actionManager, getCellPosition, path, allowLocalUrl }) {
+  async handleClick({ mousePosition, column, row, pk, actionManager, getCellPosition, path, allowLocalUrl, cellRenderStore }) {
     const isLoading = actionManager.isLoading(pk, column.id!)
 
     if (!row || !column?.id || !mousePosition || column?.isInvalidColumn?.isInvalid || isLoading) return false
+
+    // Read the row itself — the render-time store can belong to another render of this cell.
+    if (cellRenderStore?.filterDisabled || row.rowMeta?.buttonDisabled?.[column.id]) return false
 
     const { x, y, width } = getCellPosition(column, row.rowMeta.rowIndex!)
 
@@ -204,7 +209,7 @@ export const ButtonCellRenderer: CellRenderer = {
 
     if (hasLabel) {
       const ctx = defaultOffscreen2DContext
-      ctx.font = '550 13px Inter'
+      ctx.font = '600 13px Inter'
 
       const maxTextWidth = maxButtonWidth - horizontalPadding * 2 - (hasIcon ? iconSize + iconSpacing : 0)
 
@@ -235,7 +240,7 @@ export const ButtonCellRenderer: CellRenderer = {
     return true
   },
 
-  async handleHover({ column, getCellPosition, row, mousePosition, t, cellRenderStore }) {
+  async handleHover({ column, getCellPosition, row, mousePosition, cellRenderStore }) {
     const { tryShowTooltip, hideTooltip } = useTooltipStore()
     hideTooltip()
 
@@ -243,14 +248,14 @@ export const ButtonCellRenderer: CellRenderer = {
 
     const isInvalid = column?.isInvalidColumn?.isInvalid
     const ignoreTooltip = column?.isInvalidColumn?.ignoreTooltip
+    const cellTooltip = column?.isInvalidColumn?.cellTooltip
 
-    if (!cellRenderStore.invalidUrlTooltip && (!isInvalid || ignoreTooltip)) return
-
-    const { aiIntegrations } = useNocoAi()
+    if (!cellRenderStore.invalidUrlTooltip && !cellRenderStore?.filterDisabled && !cellTooltip && (!isInvalid || ignoreTooltip))
+      return
 
     const colOptions = column.columnObj?.colOptions as ButtonType
 
-    if (!colOptions) return
+    if (!colOptions || !colOptions.type) return
 
     const buttonMeta = {
       label: colOptions?.label || '',
@@ -262,14 +267,14 @@ export const ButtonCellRenderer: CellRenderer = {
     const hasIcon = !!buttonMeta.icon
     const hasLabel = !!buttonMeta.label
 
-    if (!hasLabel) return
+    if (!hasLabel && !cellRenderStore?.filterDisabled) return
     let contentWidth = 0
     let labelWidth = 0
     const maxButtonWidth = width - 8
 
     if (hasLabel) {
       const ctx = defaultOffscreen2DContext
-      ctx.font = '550 13px Inter'
+      ctx.font = '600 13px Inter'
 
       const maxTextWidth = maxButtonWidth - horizontalPadding * 2 - (hasIcon ? iconSize + iconSpacing : 0)
 
@@ -278,11 +283,17 @@ export const ButtonCellRenderer: CellRenderer = {
       contentWidth += labelWidth
     }
 
-    const tooltip = cellRenderStore.invalidUrlTooltip
-      ? cellRenderStore.invalidUrlTooltip
-      : aiIntegrations.value.length
-      ? t('tooltip.aiIntegrationReConfigure')
-      : t('tooltip.aiIntegrationAddAndReConfigure')
+    let tooltip = ''
+
+    if (cellRenderStore.invalidUrlTooltip) {
+      tooltip = cellRenderStore.invalidUrlTooltip
+    } else if (cellTooltip) {
+      tooltip = cellTooltip
+    } else if (isAiButton(column.columnObj)) {
+      tooltip = column?.isInvalidColumn?.tooltip ?? ''
+    }
+
+    if (!tooltip) return
 
     const buttonWidth = Math.min(maxButtonWidth, Math.max(buttonMinWidth, contentWidth + horizontalPadding * 2))
 
@@ -292,11 +303,15 @@ export const ButtonCellRenderer: CellRenderer = {
     tryShowTooltip({ rect: box, mousePosition, text: tooltip })
   },
   async handleKeyDown(ctx) {
-    const { e, row, column, actionManager, pk, path, allowLocalUrl } = ctx
+    const { e, row, column, actionManager, pk, path, allowLocalUrl, cellRenderStore } = ctx
     if (e.key === 'Enter') {
       const isLoading = actionManager.isLoading(pk, column.id!)
 
-      if (column.readonly || column.columnObj?.readonly || isLoading) return false
+      // Same gate as handleClick: permission-blocked cells (e.g. interface Script buttons) stay inert.
+      if (column.readonly || column.columnObj?.readonly || column.isInvalidColumn?.isInvalid || isLoading) return false
+
+      if (cellRenderStore?.filterDisabled || row?.rowMeta?.buttonDisabled?.[column.id!]) return false
+
       await actionManager.executeButtonAction([pk], column, { row: [row], path, allowLocalUrl })
       return true
     }

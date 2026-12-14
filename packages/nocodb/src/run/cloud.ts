@@ -11,6 +11,13 @@ import express from 'express';
 import cors from 'cors';
 import Noco from '~/Noco';
 import { handleUncaughtErrors } from '~/utils';
+import { mayBeAppHost } from '~/helpers/appOrigin';
+import { ncStaticCompression, ncStaticOptions } from '~/helpers/staticAssets';
+import {
+  getBasePath,
+  stripBasePathMiddleware,
+  toAppUrl,
+} from '~/helpers/basePath';
 
 handleUncaughtErrors(process);
 
@@ -35,14 +42,36 @@ let httpServer: http.Server | null = null;
 
 async function createServer(isMaster: boolean): Promise<http.Server> {
   const server = express();
-  server.enable('trust proxy');
+  server.disable('x-powered-by');
+  // App hosts serve their own routes; the console subpath doesn't apply there.
+  server.use(
+    stripBasePathMiddleware(undefined, (req) => mayBeAppHost(req.headers.host)),
+  );
   server.use(cors());
 
   // Add static file serving for the dashboard
-  server.use(
-    process.env.NC_DASHBOARD_URL ?? '/',
-    express.static(path.join(__dirname, 'nc-gui')),
-  );
+  const ncGuiPath = path.join(__dirname, 'nc-gui');
+  process.env.NC_GUI_DIST_PATH = process.env.NC_GUI_DIST_PATH ?? ncGuiPath;
+  // This static runs on the outer server, BEFORE Nest. On an app origin it
+  // would otherwise serve `nc-gui/index.html` for `/` (and `/index.html`) and
+  // bypass `AppOriginMiddleware`, which owns app-host serving. A custom domain
+  // is an app origin too and looks like any other host, so the test is "not the
+  // console" rather than "under the apps domain" — anything else falls through
+  // to Nest, which decides.
+  // Under a subpath the shell must be rewritten, so GuiMiddleware serves it.
+  const servesRawShell = getBasePath() === '/';
+  const ncGuiStatic = express.static(ncGuiPath, {
+    ...ncStaticOptions,
+    index: servesRawShell ? 'index.html' : false,
+    // Its `/x` → `/x/` redirect is root-relative and would leave the subpath
+    redirect: servesRawShell,
+  });
+  const ncGuiCompression = ncStaticCompression();
+  server.use(process.env.NC_DASHBOARD_URL ?? '/', (req, res, next) => {
+    if (mayBeAppHost(req.headers.host)) return next();
+    if (!servesRawShell && req.path.endsWith('.html')) return next();
+    return ncGuiCompression(req, res, () => ncGuiStatic(req, res, next));
+  });
 
   // if NC_DASHBOARD_URL is not set to /dashboard, then redirect '/dashboard'
   // to the path set in NC_DASHBOARD_URL
@@ -59,7 +88,7 @@ async function createServer(isMaster: boolean): Promise<http.Server> {
       }`;
 
       // Perform the redirect
-      res.redirect(redirectUrl);
+      res.redirect(toAppUrl(redirectUrl));
     });
   }
 

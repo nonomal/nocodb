@@ -1,10 +1,11 @@
+import { forwardRef, Inject, Injectable, Logger } from '@nestjs/common';
 import {
-  forwardRef,
-  Inject,
-  Injectable,
-  NotImplementedException,
-} from '@nestjs/common';
-import { NcApiVersion, type NcContext, type NcRequest } from 'nocodb-sdk';
+  NcApiVersion,
+  NcBaseError,
+  type NcContext,
+  type NcRequest,
+  UITypes,
+} from 'nocodb-sdk';
 import { generateUpdateAuditV1Payload } from 'src/utils';
 import type {
   AuditV1,
@@ -17,20 +18,25 @@ import type { FormulaColumn } from '~/models';
 import type { ReusableParams } from '~/services/columns.service.type';
 import type { FormulaDataMigrationDriver } from '~/services/formula-column-type-changer';
 import type { IFormulaColumnTypeChanger } from './formula-column-type-changer.types';
+import { NcError } from '~/helpers/ncError';
 import {
   getBaseModelSqlFromModelId,
   isDataAuditEnabled,
 } from '~/helpers/dbHelpers';
 import { Audit, Column } from '~/models';
 import { ColumnsService } from '~/services/columns.service';
+import { MssqlDataMigration } from '~/services/formula-column-type-changer/mssql-data-migration';
 import { MysqlDataMigration } from '~/services/formula-column-type-changer/mysql-data-migration';
+import { OracleDataMigration } from '~/services/formula-column-type-changer/oracle-data-migration';
 import { PgDataMigration } from '~/services/formula-column-type-changer/pg-data-migration';
 import { SqliteDataMigration } from '~/services/formula-column-type-changer/sqlite-data-migration';
+import { finishAttachmentConversion } from '~/utils/dataConversion';
 
 export const DEFAULT_BATCH_LIMIT = 100000;
 
 @Injectable()
 export class FormulaColumnTypeChanger implements IFormulaColumnTypeChanger {
+  private logger = new Logger(FormulaColumnTypeChanger.name);
   constructor(
     @Inject(forwardRef(() => ColumnsService))
     private readonly columnsService: ColumnsService,
@@ -38,6 +44,8 @@ export class FormulaColumnTypeChanger implements IFormulaColumnTypeChanger {
     const pgDriver = new PgDataMigration();
     const mysqlDriver = new MysqlDataMigration();
     const sqliteDriver = new SqliteDataMigration();
+    const mssqlDriver = new MssqlDataMigration();
+    const oracleDriver = new OracleDataMigration();
     this.dataMigrationDriver['postgre'] = pgDriver;
     this.dataMigrationDriver[pgDriver.dbDriverName] = pgDriver;
     this.dataMigrationDriver['mariadb'] = mysqlDriver;
@@ -45,6 +53,8 @@ export class FormulaColumnTypeChanger implements IFormulaColumnTypeChanger {
     this.dataMigrationDriver[mysqlDriver.dbDriverName] = mysqlDriver;
     this.dataMigrationDriver[sqliteDriver.dbDriverName] = sqliteDriver;
     this.dataMigrationDriver['sqlite3'] = sqliteDriver;
+    this.dataMigrationDriver[mssqlDriver.dbDriverName] = mssqlDriver;
+    this.dataMigrationDriver[oracleDriver.dbDriverName] = oracleDriver;
   }
 
   dataMigrationDriver: {
@@ -66,7 +76,10 @@ export class FormulaColumnTypeChanger implements IFormulaColumnTypeChanger {
       modelId: params.formulaColumn.fk_model_id,
     });
     if (!this.dataMigrationDriver[baseModel.dbDriver.clientType()]) {
-      throw new NotImplementedException(
+      this.logger.error(
+        `${baseModel.dbDriver.clientType()} database is not supported in this operation`,
+      );
+      NcError.get(context).notImplemented(
         `${baseModel.dbDriver.clientType()} database is not supported in this operation`,
       );
     }
@@ -92,21 +105,34 @@ export class FormulaColumnTypeChanger implements IFormulaColumnTypeChanger {
       });
 
       try {
+        // Formula output is unchecked text, so the new field reads like any converted one until it is cleaned.
+        if (newColumn.uidt === UITypes.Attachment) {
+          await Column.setAttachmentCleanupPending(context, {
+            colId: newColumn.id,
+            pending: true,
+          });
+        }
         await this.startMigrateData(context, {
           formulaColumn: params.formulaColumn,
           destinationColumn: newColumn,
           baseModel,
           req: params.req,
         });
+        await finishAttachmentConversion(context, {
+          columnId: newColumn.id,
+          userId: params.user?.id,
+          baseModel,
+        });
       } catch (ex) {
         await this.columnsService.columnDelete(context, {
           columnId: newColumn.id,
           req: params.req,
-          user: params.user,
           reuse: params.reuse,
           forceDeleteSystem: false,
         });
-        throw ex;
+        if (ex instanceof NcError || ex instanceof NcBaseError) throw ex;
+        this.logger.error(ex?.message || 'Failed to convert column', ex);
+        NcError.get(context).internalServerError('Failed to convert column');
       }
     } catch (ex) {
       // when failed during create new column for whatever reason
@@ -116,7 +142,9 @@ export class FormulaColumnTypeChanger implements IFormulaColumnTypeChanger {
           title: oldTitle,
         });
       }
-      throw ex;
+      if (ex instanceof NcError || ex instanceof NcBaseError) throw ex;
+      this.logger.error(ex?.message || 'Failed to convert column', ex);
+      NcError.get(context).internalServerError('Failed to convert column');
     }
     return await Column.updateFormulaColumnToNewType(context, {
       formulaColumn: params.formulaColumn,
@@ -144,12 +172,13 @@ export class FormulaColumnTypeChanger implements IFormulaColumnTypeChanger {
         context,
         modelId: formulaColumn.fk_model_id,
       }));
-    const rowCount = await baseModel.count();
+    // PG count() returns BIGINT-as-string — coerce so `=== 0` works.
+    const rowCount = Number(await baseModel.count()) || 0;
     if (rowCount === 0) {
       return;
     }
     const formulaColumnOption =
-      await formulaColumn.getColOptions<FormulaColumn>(context);
+      await formulaColumn.getColOptions<FormulaColumn>();
     for (let i = 0; i < rowCount; i += DEFAULT_BATCH_LIMIT) {
       await this.migrateData({
         baseModelSqlV2: baseModel,
@@ -183,7 +212,7 @@ export class FormulaColumnTypeChanger implements IFormulaColumnTypeChanger {
     const qb = baseModelSqlV2.dbDriver;
     const dataMigrationDriver = this.dataMigrationDriver[qb.clientType()];
     if (!dataMigrationDriver) {
-      throw new NotImplementedException(
+      NcError.get(baseModelSqlV2.context).notImplemented(
         `${qb.clientType()} database is not supported in this operation`,
       );
     }

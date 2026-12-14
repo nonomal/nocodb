@@ -1,4 +1,4 @@
-import type { BaseType, WorkspaceType } from 'nocodb-sdk'
+import type { BaseType, WorkspaceType, WorkspaceUserRoles } from 'nocodb-sdk'
 import { acceptHMRUpdate, defineStore } from 'pinia'
 import { isString } from '@vue/shared'
 
@@ -8,6 +8,12 @@ export const useWorkspace = defineStore('workspaceStore', () => {
   const basesStore = useBases()
 
   const collaborators = ref<any[] | null>()
+
+  const teamAiApps = ref<Record<string, any[]>>({})
+
+  const collaboratorsMap = computed(() => {
+    return {}
+  })
 
   const allCollaborators = ref<any[] | null>()
 
@@ -28,11 +34,21 @@ export const useWorkspace = defineStore('workspaceStore', () => {
   const workspaces = ref<Map<string, any>>(new Map())
   const workspacesList = computed<any[]>(() => Array.from(workspaces.value.values()).sort((a, b) => a.updated_at - b.updated_at))
 
-  const isWorkspaceSettingsPageOpened = computed(() => route.value.name === 'index-typeOrId-settings')
+  const openWorkspaceSettings = useWorkspaceSettingsLink()
 
-  const isIntegrationsPageOpened = computed(() => route.value.name === 'index-typeOrId-integrations')
+  const openWorkspaceSettingsSlug = computed(() => wsSettingsSlugFromRoute(route.value))
+
+  const isWorkspaceSettingsPageOpened = computed(() => !!openWorkspaceSettingsSlug.value)
+
+  const isIntegrationsPageOpened = computed(() => wsHomePaneFromRoute(route.value) === 'integrations')
+
+  const isTemplatesPageOpened = computed(() => false)
+
+  const isTemplatesFeatureEnabled = computed(() => false)
 
   const isFeedPageOpened = computed(() => route.value.name === 'index-typeOrId-feed')
+
+  const isSharedBase = computed(() => route.value.params.typeOrId === 'base')
 
   const isWorkspaceLoading = ref(true)
   const isWorkspacesLoading = ref(false)
@@ -40,6 +56,8 @@ export const useWorkspace = defineStore('workspaceStore', () => {
   const isInvitingCollaborators = ref(false)
   const workspaceUserCount = ref<number | undefined>(undefined)
   const workspaceOwnerCount = ref<number | undefined>(undefined)
+
+  const ssoLoginRequiredDlg = ref(false)
 
   const upgradeWsDlg = ref(false)
   const upgradeWsJobId = ref<string | null>(null)
@@ -51,11 +69,11 @@ export const useWorkspace = defineStore('workspaceStore', () => {
   )
 
   const activeWorkspaceId = computed(() => {
-    return 'default'
+    return appInfo.value.defaultWorkspaceId || 'nc'
   })
 
   const activeWorkspace = computed(() => {
-    return { id: 'default', title: 'default', meta: {}, roles: '' } as any
+    return { id: activeWorkspaceId.value, title: 'default', meta: {}, roles: '' } as any
   })
 
   const workspaceRole = computed(() => activeWorkspace.value?.roles)
@@ -82,15 +100,77 @@ export const useWorkspace = defineStore('workspaceStore', () => {
 
   const deleteWorkspace = async (_: string, { skipStateUpdate: __ }: { skipStateUpdate?: boolean } = {}) => {}
 
-  const loadCollaborators = async (..._args: any) => {}
+  const loadCollaborators = async (
+    params?: { offset?: number; limit?: number; ignoreLoading?: boolean },
+    workspaceId?: string,
+  ) => {
+    if (!params?.ignoreLoading) isCollaboratorsLoading.value = true
 
-  const inviteCollaborator = async (..._args: any) => {}
+    try {
+      const response: any = await $api.workspaceUser.list(workspaceId ?? activeWorkspaceId.value)
 
-  const removeCollaborator = async (..._args: any) => {}
+      if (!response) return
 
-  const updateCollaborator = async (..._args: any) => {}
+      allCollaborators.value = response.list
+      collaborators.value = response.list
+      workspaceUserCount.value = response.pageInfo?.totalRows
+    } catch {
+      // Silently fail if user doesn't have permission
+    } finally {
+      if (!params?.ignoreLoading) isCollaboratorsLoading.value = false
+    }
+  }
 
-  const loadWorkspace = async (..._args: any) => {}
+  const inviteCollaborator = async (email: string, roles: WorkspaceUserRoles, workspaceId?: string) => {
+    isInvitingCollaborators.value = true
+    try {
+      // Single invite returns `invite_token` for a manual signup link
+      const res = await $api.workspaceUser.invite(workspaceId ?? activeWorkspaceId.value, { email, roles } as any)
+      await loadCollaborators({} as any, workspaceId)
+      basesStore.clearBasesUser()
+      return res
+    } finally {
+      isInvitingCollaborators.value = false
+    }
+  }
+
+  const removeCollaborator = async (userId: string, workspaceId?: string, _onCurrentUserLeftCallback?: () => void) => {
+    if (removingCollaboratorMap.value[userId]) return
+    try {
+      removingCollaboratorMap.value[userId] = true
+      await $api.workspaceUser.delete(workspaceId ?? activeWorkspaceId.value, userId)
+      await loadCollaborators({} as any, workspaceId)
+      basesStore.clearBasesUser()
+    } catch (e: any) {
+      message.error(await extractSdkResponseErrorMsg(e))
+    } finally {
+      delete removingCollaboratorMap.value[userId]
+    }
+  }
+
+  const updateCollaborator = async (
+    userId: string,
+    roles: WorkspaceUserRoles,
+    workspaceId?: string,
+    _overrideBaseRole: boolean = false,
+  ) => {
+    try {
+      await $api.workspaceUser.update(workspaceId ?? activeWorkspaceId.value, userId, { roles } as any)
+      await loadCollaborators({} as any, workspaceId)
+      basesStore.clearBasesUser()
+      return true
+    } catch (e: any) {
+      message.error(await extractSdkResponseErrorMsg(e))
+    }
+  }
+
+  const resendCollaboratorInvite = async (..._args: any[]) => {}
+
+  const loadWorkspace = async (workspaceId?: string) => {
+    if (workspaceId) {
+      workspaces.value.set(workspaceId, { ...activeWorkspace.value, id: workspaceId })
+    }
+  }
 
   const moveToOrg = async (..._args: any) => {}
 
@@ -215,27 +295,11 @@ export const useWorkspace = defineStore('workspaceStore', () => {
   }
 
   const navigateToWorkspaceSettings = async (_?: string, cmdOrCtrl?: boolean) => {
-    if (cmdOrCtrl) {
-      await navigateTo('#/account/users', {
-        open: navigateToBlankTargetOpenOption,
-      })
-    } else {
-      await navigateTo('/account/users')
-    }
+    await openWorkspaceSettings('general', { workspaceId: activeWorkspaceId.value, newTab: cmdOrCtrl })
   }
 
-  // Todo: write logic to navigate to integrations
   const navigateToIntegrations = async (_?: string, cmdOrCtrl?: boolean, query: Record<string, string> = {}) => {
-    if (cmdOrCtrl) {
-      await navigateTo(
-        { path: '/nc/integrations', query },
-        {
-          open: navigateToBlankTargetOpenOption,
-        },
-      )
-    } else {
-      await navigateTo({ path: '/nc/integrations', query })
-    }
+    await openWorkspaceSettings('integrations', { workspaceId: activeWorkspaceId.value, query, newTab: cmdOrCtrl })
   }
 
   const navigateToFeed = async (_?: string, cmdOrCtrl?: boolean, query: Record<string, string> = {}) => {
@@ -251,6 +315,8 @@ export const useWorkspace = defineStore('workspaceStore', () => {
     }
   }
 
+  const navigateToTemplates = async (..._args: any[]) => {}
+
   function setLoadingState(isLoading = false) {
     isWorkspaceLoading.value = isLoading
   }
@@ -259,10 +325,70 @@ export const useWorkspace = defineStore('workspaceStore', () => {
     return Infinity
   }
 
+  const toggleSsoLoginRequiredDlg = (_show = !ssoLoginRequiredDlg.value) => {
+    ssoLoginRequiredDlg.value = _show
+  }
+
+  /**
+   * Teams section start here
+   */
+
+  const isTeamsEnabled = computed(() => false)
+
+  const teams = ref([])
+
+  const teamsMap = computed(() => {})
+
+  const isTeamsLoading = ref(false)
+
+  const editTeamDetails = ref(null)
+
+  const createTeam = async (..._args: any[]) => {}
+
+  const deleteTeam = async (..._args: any[]) => {}
+
+  const updateTeam = async (..._args: any[]) => {}
+
+  const loadTeams = async (..._args: any[]) => {}
+
+  const getTeamById = async (..._args: any[]) => {}
+
+  const getTeamBreadcrumb = (_teamId: string) => {
+    return [] as any[]
+  }
+
+  const addTeamMembers = async (..._args: any[]) => {}
+
+  const removeTeamMembers = async (..._args: any[]) => {}
+
+  const updateTeamMembers = async (..._args: any[]) => {}
+
+  /**
+   * Workspace teams
+   */
+  const isLoadingWorkspaceTeams = ref(true)
+
+  const workspaceTeams = ref<any[]>([])
+
+  const workspaceTeamList = async (..._args: any[]) => {}
+
+  const workspaceTeamGet = async (..._args: any[]) => {}
+
+  const workspaceTeamAdd = async (..._args: any[]) => {}
+
+  const workspaceTeamUpdate = async (..._args: any[]) => {}
+
+  const workspaceTeamRemove = async (..._args: any[]) => {}
+
+  /**
+   * Teams section end here
+   */
+
   return {
     loadWorkspaces,
     workspaces,
     workspacesList,
+    isWorkspaceCeLocked: (_workspaceId?: string) => false,
     createWorkspace,
     deleteWorkspace,
     updateWorkspace,
@@ -271,7 +397,10 @@ export const useWorkspace = defineStore('workspaceStore', () => {
     inviteCollaborator,
     removeCollaborator,
     updateCollaborator,
+    resendCollaboratorInvite,
     collaborators,
+    teamAiApps,
+    collaboratorsMap,
     allCollaborators,
     isInvitingCollaborators,
     isCollaboratorsLoading,
@@ -292,6 +421,7 @@ export const useWorkspace = defineStore('workspaceStore', () => {
     setLoadingState,
     navigateToWorkspaceSettings,
     lastPopulatedWorkspaceId,
+    isSharedBase,
     isWorkspaceSettingsPageOpened,
     workspaceUserCount,
     workspaceOwnerCount,
@@ -304,9 +434,41 @@ export const useWorkspace = defineStore('workspaceStore', () => {
     isFeedPageOpened,
     deletingWorkspace,
     isWorkspacesLoading,
+    ssoLoginRequiredDlg,
+    toggleSsoLoginRequiredDlg,
     upgradeWsDlg,
     upgradeWsJobId,
     removingCollaboratorMap,
+
+    // Teams
+    teams,
+    teamsMap,
+    isTeamsEnabled,
+    isTeamsLoading,
+    editTeamDetails,
+    createTeam,
+    deleteTeam,
+    updateTeam,
+    loadTeams,
+    getTeamById,
+    getTeamBreadcrumb,
+    addTeamMembers,
+    removeTeamMembers,
+    updateTeamMembers,
+
+    // Workspace Teams
+    isLoadingWorkspaceTeams,
+    workspaceTeams,
+    workspaceTeamList,
+    workspaceTeamGet,
+    workspaceTeamAdd,
+    workspaceTeamUpdate,
+    workspaceTeamRemove,
+
+    // Templates
+    navigateToTemplates,
+    isTemplatesPageOpened,
+    isTemplatesFeatureEnabled,
   }
 })
 

@@ -5,15 +5,16 @@ import type { Job } from 'bull';
 import type { AttachmentResType, PublicAttachmentScope } from 'nocodb-sdk';
 import type { ThumbnailGeneratorJobData } from '~/interface/Jobs';
 import NcPluginMgrv2 from '~/helpers/NcPluginMgrv2';
-import { getPathFromUrl } from '~/helpers/attachmentHelpers';
+import {
+  getPathFromUrl,
+  isStorageAttachmentRef,
+} from '~/helpers/attachmentHelpers';
 import { ImageThumbnailGenerator } from '~/modules/jobs/jobs/thumbnail-generator/generators/image-thumbnail-generator';
-import { PdfThumbnailGenerator } from '~/modules/jobs/jobs/thumbnail-generator/generators/pdf-thumbnail-generator';
 import Noco from '~/Noco';
 
 export class ThumbnailGeneratorProcessor {
   private logger = new Logger(ThumbnailGeneratorProcessor.name);
   private imageGenerator = new ImageThumbnailGenerator();
-  private pdfGenerator = new PdfThumbnailGenerator();
 
   async job(job: Job<ThumbnailGeneratorJobData>) {
     const { attachments, scope } = job.data;
@@ -57,6 +58,13 @@ export class ThumbnailGeneratorProcessor {
 
     try {
       const storageAdapter = await NcPluginMgrv2.storageAdapter();
+      // an external url is not a storage object: never read a key from it
+      if (
+        !attachment.path &&
+        !(await isStorageAttachmentRef(attachment.url, storageAdapter))
+      ) {
+        return null;
+      }
       const { file, relativePath } = await this.getFileData(
         attachment,
         storageAdapter,
@@ -64,19 +72,8 @@ export class ThumbnailGeneratorProcessor {
       );
 
       const mimeType = attachment.mimetype || '';
-      const fileExtension = attachment.title?.toLowerCase() || '';
 
       switch (true) {
-        case mimeType === 'application/pdf' || fileExtension.endsWith('.pdf'): {
-          if (Noco.isPdfjsInitialized && Noco.canvas)
-            return await this.pdfGenerator.generateThumbnails(
-              file,
-              relativePath,
-              storageAdapter,
-            );
-          return null;
-        }
-
         case mimeType.startsWith('image/'):
           return await this.imageGenerator.generateThumbnails(
             file,
@@ -111,6 +108,8 @@ export class ThumbnailGeneratorProcessor {
     let relativePath;
 
     if (attachment.path) {
+      // For scoped uploads, `attachment.path` already starts with the scope
+      // (after `download/`) — see attachments.service. Don't re-prefix.
       relativePath = path.join(
         'nc',
         scope ? '' : 'uploads',

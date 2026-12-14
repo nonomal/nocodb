@@ -10,9 +10,26 @@ import type { IBaseModelSqlV2 } from 'src/db/IBaseModelSqlV2';
 import type { MetaService } from 'src/meta/meta.service';
 import { GenericFieldHandler } from '~/db/field-handler/handlers/generic';
 import { sanitize } from '~/helpers/sqlSanitize';
-import { ncIsStringHasValue } from '~/db/field-handler/utils/handlerUtils';
+import {
+  ncIsStringHasValue,
+  ncLikeContainsPattern,
+  ncLikeEscapeClause,
+} from '~/db/field-handler/utils/handlerUtils';
 
 export class JsonGeneralHandler extends GenericFieldHandler {
+  /**
+   * SQL fragment used to reference the JSON column inside string comparisons.
+   * Default is the bare quoted identifier (`??`). Dialects whose JSON type
+   * forbids implicit string comparison (e.g. SQL Server's native `json`, which
+   * behaves like `xml`) override this to wrap the field in an explicit cast.
+   * The single `??` binding is filled with the (already sanitized) field.
+   * Receives the column so a dialect can decide per underlying type (e.g. only
+   * cast a native `json` column, not an `nvarchar` column manually typed JSON).
+   */
+  protected fieldExpr(_column?: Column): string {
+    return '??';
+  }
+
   override async filter(
     knex: CustomKnex,
     filter: Filter,
@@ -23,6 +40,7 @@ export class JsonGeneralHandler extends GenericFieldHandler {
     const field = sanitize(
       alias ? `${alias}.${column.column_name}` : column.column_name,
     );
+    const fieldExpr = this.fieldExpr(column);
     let val = filter.value;
 
     return {
@@ -32,14 +50,14 @@ export class JsonGeneralHandler extends GenericFieldHandler {
           qb.where((nestedQb) => {
             nestedQb
               .whereNull(field)
-              .orWhere(knex.raw("?? = '{}'", [field]))
-              .orWhere(knex.raw("?? = '[]'", [field]));
+              .orWhere(knex.raw(`${fieldExpr} = '{}'`, [field]))
+              .orWhere(knex.raw(`${fieldExpr} = '[]'`, [field]));
           });
         };
         const appendIsNotNull = () => {
           qb.whereNotNull(field)
-            .whereNot(knex.raw("?? = '{}'", [field]))
-            .whereNot(knex.raw("?? = '[]'", [field]));
+            .whereNot(knex.raw(`${fieldExpr} = '{}'`, [field]))
+            .whereNot(knex.raw(`${fieldExpr} = '[]'`, [field]));
         };
 
         switch (filter.comparison_op) {
@@ -51,9 +69,9 @@ export class JsonGeneralHandler extends GenericFieldHandler {
             } else {
               const { jsonVal, isValidJson } = this.parseJsonValue(val);
               if (isValidJson) {
-                qb.where(knex.raw('?? = ?', [field, jsonVal]));
+                qb.where(knex.raw(`${fieldExpr} = ?`, [field, jsonVal]));
               } else {
-                qb.where(knex.raw('?? = ?', [field, jsonVal]));
+                qb.where(knex.raw(`${fieldExpr} = ?`, [field, jsonVal]));
               }
             }
             break;
@@ -68,9 +86,13 @@ export class JsonGeneralHandler extends GenericFieldHandler {
               const { jsonVal, isValidJson } = this.parseJsonValue(val);
               qb.where((nestedQb) => {
                 if (isValidJson) {
-                  nestedQb.where(knex.raw('?? != ?', [field, jsonVal]));
+                  nestedQb.where(
+                    knex.raw(`${fieldExpr} != ?`, [field, jsonVal]),
+                  );
                 } else {
-                  nestedQb.where(knex.raw('?? != ?', [field, jsonVal]));
+                  nestedQb.where(
+                    knex.raw(`${fieldExpr} != ?`, [field, jsonVal]),
+                  );
                 }
                 nestedQb.orWhereNull(field);
               });
@@ -78,11 +100,16 @@ export class JsonGeneralHandler extends GenericFieldHandler {
             break;
 
           case 'like':
-            val = val ? `%${val}%` : val;
+            val = val ? ncLikeContainsPattern(knex, val) : val;
             if (!val) {
               qb.whereNotNull(field);
             } else {
-              qb.where(knex.raw('?? like ?', [field, val]));
+              qb.where(
+                knex.raw(`${fieldExpr} like ?${ncLikeEscapeClause(knex)}`, [
+                  field,
+                  val,
+                ]),
+              );
             }
             break;
 
@@ -90,11 +117,18 @@ export class JsonGeneralHandler extends GenericFieldHandler {
             if (!ncIsStringHasValue(val)) {
               qb.whereNotNull(field);
             } else {
-              val = `%${val}%`;
+              val = ncLikeContainsPattern(knex, val);
               qb.where((nestedQb) => {
-                nestedQb.where(knex.raw('?? not like ?', [field, val]));
+                nestedQb.where(
+                  knex.raw(
+                    `${fieldExpr} not like ?${ncLikeEscapeClause(knex)}`,
+                    [field, val],
+                  ),
+                );
                 if (val !== '%%') {
-                  nestedQb.orWhere(field, '').orWhereNull(field);
+                  nestedQb
+                    .orWhere(knex.raw(`${fieldExpr} = ?`, [field, '']))
+                    .orWhereNull(field);
                 } else {
                   nestedQb.orWhereNull(field);
                 }
@@ -145,9 +179,7 @@ export class JsonGeneralHandler extends GenericFieldHandler {
             break;
 
           default:
-            throw new Error(
-              `Unsupported comparison operator for JSON: ${filter.comparison_op}`,
-            );
+            NcError._.unsupportedFilterOperation(filter.comparison_op);
         }
       },
     };
@@ -186,6 +218,7 @@ export class JsonGeneralHandler extends GenericFieldHandler {
       baseModel?: IBaseModelSqlV2;
       context?: NcContext;
       metaService?: MetaService;
+      skipLengthLimit?: boolean;
     };
   }): Promise<{ value: any }> {
     if (ncIsUndefined(params.value) || ncIsNull(params.value)) {
@@ -195,7 +228,7 @@ export class JsonGeneralHandler extends GenericFieldHandler {
       (typeof params.value === 'string' && params.value.length) ??
       (typeof params.value === 'object' && JSON.stringify(params.value).length);
 
-    if (length > NC_MAX_TEXT_LENGTH) {
+    if (!params.options?.skipLengthLimit && length > NC_MAX_TEXT_LENGTH) {
       NcError._.valueLengthExceedLimit({
         column: params.column.title,
         type: params.column.uidt,

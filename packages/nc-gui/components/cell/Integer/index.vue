@@ -1,5 +1,15 @@
 <script setup lang="ts">
 import type { VNodeRef } from '@vue/runtime-core'
+import {
+  SeparatorType,
+  abbreviateNumber,
+  formatNumberWithSeparator,
+  getSeparatorChars,
+  parseIntValue,
+  resolveColumnSeparator,
+  shouldAbbreviateNumber,
+  unsafeIntegerString,
+} from 'nocodb-sdk'
 
 interface Props {
   // when we set a number, then it is number type
@@ -19,7 +29,7 @@ const emits = defineEmits<Emits>()
 
 const { showNull } = useGlobal()
 
-const editEnabled = inject(EditModeInj)
+const editEnabled = inject(EditModeInj, ref(false))
 
 const isEditColumn = inject(EditColumnInj, ref(false))
 
@@ -27,29 +37,56 @@ const readOnly = inject(ReadonlyInj, ref(false))
 
 const isExpandedFormOpen = inject(IsExpandedFormOpenInj, ref(false))!
 
-const isForm = inject(IsFormInj)!
+const isForm = inject(IsFormInj, ref(false))
 
 const column = inject(ColumnInj, null)!
 
+const cellAriaLabel = useCellAriaLabel()
+
 const _vModel = useVModel(props, 'modelValue', emits)
+
+const { getCurrentCopiedCellClipboardData } = useNcClipboardData()
 
 const displayValue = computed(() => {
   if (_vModel.value === null) return null
 
   if (isNaN(Number(_vModel.value))) return null
 
-  if (parseProp(column.value.meta).isLocaleString) return Number(_vModel.value).toLocaleString()
+  // a BIGINT past 2^53 is a string; Number() would round it
+  if (unsafeIntegerString(_vModel.value) !== null) return parseIntValue(_vModel.value, column.value)
 
-  return Number(_vModel.value)
+  const colMeta = parseProp(column.value.meta)
+
+  if (shouldAbbreviateNumber(colMeta)) {
+    return abbreviateNumber(Number(_vModel.value), colMeta)
+  }
+
+  const separator = resolveColumnSeparator(colMeta)
+
+  if (separator === SeparatorType.Locale) {
+    return Number(_vModel.value).toLocaleString()
+  }
+
+  const { thousandSeparator } = getSeparatorChars(separator)
+
+  if (!thousandSeparator) {
+    return Number(_vModel.value)
+  }
+
+  return formatNumberWithSeparator(Number(_vModel.value), thousandSeparator, '.')
 })
 
 const vModel = computed({
   get: () => _vModel.value,
   set: (value) => {
+    // a BIGINT past 2^53 stays a string; Number() would round it
+    const big = unsafeIntegerString(value)
     if (value === '') {
       // if we clear / empty a cell in sqlite,
       // the value is considered as ''
       _vModel.value = null
+    } else if (big !== null) {
+      _vModel.value = big
     } else if (isForm.value && !isEditColumn.value) {
       _vModel.value = isNaN(Number(value)) ? value : Number(value)
     } else {
@@ -91,6 +128,22 @@ function onKeyDown(e: any) {
     e.target.type = 'number'
   }
 }
+
+const onPaste = (e: ClipboardEvent) => {
+  const value = e.clipboardData?.getData('text/plain')
+  if (!value) return
+
+  const storedData = getCurrentCopiedCellClipboardData(value)
+  if (storedData) {
+    const clipboardItem = storedData.dbCellValueArr?.[0]?.[0]
+    if (clipboardItem !== undefined && clipboardItem !== null && !isNaN(Number(clipboardItem))) {
+      e.preventDefault()
+      e.stopPropagation()
+      vModel.value = unsafeIntegerString(String(clipboardItem)) ?? parseInt(String(clipboardItem), 10)
+    }
+  }
+  // Fall through to browser native paste for external clipboard
+}
 </script>
 
 <template>
@@ -99,10 +152,12 @@ function onKeyDown(e: any) {
     v-if="!readOnly && editEnabled"
     :ref="focus"
     v-model="vModel"
+    :aria-label="cellAriaLabel"
     class="nc-cell-field outline-none py-1 border-none w-full h-full"
     :type="inputType"
     style="letter-spacing: 0.06rem"
     @blur="editEnabled = false"
+    @paste="onPaste"
     @keydown="onKeyDown"
     @keydown.down.stop
     @keydown.left.stop

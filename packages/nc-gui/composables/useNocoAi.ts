@@ -1,9 +1,11 @@
-import type { IntegrationType, SerializedAiViewType, TableType } from 'nocodb-sdk'
+import { BaseVersion, type IntegrationType, type SerializedAiViewType, type TableType } from 'nocodb-sdk'
 
 const aiIntegrationNotFound = 'AI integration not found'
 
 export const useNocoAi = createSharedComposable(() => {
-  const { $api } = useNuxtApp()
+  const { $api, $poller } = useNuxtApp()
+
+  const { handleAiCreditError, handleAiCreditErrorRaw } = useCredits()
 
   const workspaceStore = useWorkspace()
 
@@ -13,9 +15,11 @@ export const useNocoAi = createSharedComposable(() => {
 
   const { isFeatureEnabled } = useBetaFeatureToggle()
 
-  const isAiFeaturesEnabled = computed(() => isFeatureEnabled(FEATURE_FLAG.AI_FEATURES))
+  const { appInfo } = useGlobal()
 
-  const isAiBetaFeaturesEnabled = computed(() => isFeatureEnabled(FEATURE_FLAG.AI_BETA_FEATURES))
+  const isAiFeaturesEnabled = computed(() => appInfo.value?.ee)
+
+  const isAiBetaFeaturesEnabled = computed(() => isFeatureEnabled(FEATURE_FLAG.AI_BETA_FEATURES) && appInfo.value?.ee)
 
   const aiLoading = ref(false)
 
@@ -24,6 +28,8 @@ export const useNocoAi = createSharedComposable(() => {
   const aiIntegrations = ref<Partial<IntegrationType>[]>([])
 
   const aiIntegrationAvailable = computed(() => !!aiIntegrations.value.length)
+
+  const isNocoAiAvailable = computed(() => aiIntegrations.value.some((integration) => integration.id?.startsWith('global_')))
 
   const isAiIntegrationAvailableInList = (integrationId?: string) => {
     if (!aiIntegrationAvailable.value) return false
@@ -46,6 +52,8 @@ export const useNocoAi = createSharedComposable(() => {
 
       return res
     } catch (e) {
+      if (await handleAiCreditError(e)) return
+
       console.error(e)
       const error = await extractSdkResponseErrorMsg(e)
 
@@ -67,7 +75,7 @@ export const useNocoAi = createSharedComposable(() => {
 
   const callAiSchemaApi = async (operation: string, input: any, customBaseId?: string, skipMsgToast = false) => {
     try {
-      const baseId = customBaseId || workspaceStore.activeProjectId.value
+      const baseId = customBaseId || activeProjectId.value
 
       if (!aiIntegrationAvailable.value || !baseId) {
         return
@@ -80,6 +88,8 @@ export const useNocoAi = createSharedComposable(() => {
 
       return res
     } catch (e) {
+      if (await handleAiCreditError(e)) return
+
       console.error(e)
       const error = await extractSdkResponseErrorMsg(e)
 
@@ -108,10 +118,16 @@ export const useNocoAi = createSharedComposable(() => {
       aiLoading.value = true
       aiError.value = ''
 
-      const res = await $api.ai.schemaCreate(workspaceStore.activeWorkspaceId, { operation, input })
+      const res = await $api.ai.schemaCreate(workspaceStore.activeWorkspaceId, {
+        operation,
+        input,
+        ...(isFeatureEnabled(FEATURE_FLAG.BASES_V3) ? { version: BaseVersion.V3 } : {}),
+      })
 
       return res
     } catch (e) {
+      if (await handleAiCreditError(e)) return
+
       console.error(e)
       const error = await extractSdkResponseErrorMsg(e)
 
@@ -176,8 +192,12 @@ export const useNocoAi = createSharedComposable(() => {
   }
 
   const completeScript = async (body: any) => {
-    const res = await $api.ai.completion(activeProjectId.value, body)
-    return res
+    try {
+      return await $api.ai.completion(activeProjectId.value, body)
+    } catch (e) {
+      await handleAiCreditError(e)
+      throw e
+    }
   }
 
   const predictNextFormulas = async (
@@ -298,6 +318,47 @@ export const useNocoAi = createSharedComposable(() => {
     return []
   }
 
+  /**
+   * Predict filter conditions from a natural-language description using AI.
+   * Calls the backend 'predictFilters' operation, which uses the table schema
+   * to generate structured filters (column, operator, value, logical_op).
+   *
+   * Returns { action, filters } where:
+   * - action: 'add' (append), 'replace' (clear + add), or 'clear' (remove all)
+   * - filters: array of filter objects with column titles (not IDs) — the caller
+   *   is responsible for resolving titles to fk_column_id before applying.
+   */
+  const predictFilters = async (
+    tableId: string,
+    description: string,
+    viewId?: string,
+    baseId?: string,
+    skipMsgToast = true,
+  ): Promise<{
+    action: 'add' | 'replace' | 'clear'
+    filters: {
+      column: string
+      comparison_op: string
+      comparison_sub_op: string | null
+      value: string | null
+      logical_op: string
+    }[]
+  }> => {
+    const res = await callAiSchemaApi('predictFilters', { tableId, viewId, description }, baseId, skipMsgToast)
+
+    return {
+      action: (res?.action as 'add' | 'replace' | 'clear') || 'add',
+      filters:
+        (res?.filters as {
+          column: string
+          comparison_op: string
+          comparison_sub_op: string | null
+          value: string | null
+          logical_op: string
+        }[]) || [],
+    }
+  }
+
   const generatingRows = ref<string[]>([])
 
   const generatingColumnRows = ref<string[]>([])
@@ -319,15 +380,28 @@ export const useNocoAi = createSharedComposable(() => {
     rowIds: string[],
     skipMsgToast = false,
     preview = false,
+    meta?: { workspaceId?: string; baseId?: string },
   ) => {
     try {
+      const workspaceId = meta?.workspaceId || workspaceStore.activeWorkspaceId
+      const baseId = meta?.baseId || activeProjectId.value
+
+      if (!workspaceId || !baseId) return
+
       aiLoading.value = true
       aiError.value = ''
 
-      const res = await $api.ai.dataGenerate(modelId, { rowIds, column, preview })
+      const res = await $api.internal.postOperation(
+        workspaceId,
+        baseId,
+        { operation: 'aiDataGenerateRows' },
+        { modelId, rowIds, column, preview },
+      )
 
       return res
     } catch (e) {
+      if (await handleAiCreditError(e)) return
+
       console.error(e)
       const error = await extractSdkResponseErrorMsg(e)
 
@@ -347,9 +421,101 @@ export const useNocoAi = createSharedComposable(() => {
     }
   }
 
+  const fillRows = async (
+    modelId: string,
+    body: {
+      rows: any[]
+      generateIds: string[]
+      numRows: number
+    },
+    meta?: { workspaceId?: string; baseId?: string },
+  ) => {
+    const workspaceId = meta?.workspaceId || workspaceStore.activeWorkspaceId
+    const baseId = meta?.baseId || activeProjectId.value
+
+    if (!workspaceId || !baseId) return
+
+    try {
+      const res = await $api.internal.postOperation(workspaceId, baseId, { operation: 'aiDataFillRows' }, { modelId, ...body })
+
+      return res as Record<string, any>[]
+    } catch (e) {
+      if (!(await handleAiCreditError(e))) {
+        message.warning(
+          (await extractSdkResponseErrorMsg(e)) || 'NocoAI: Underlying GPT API are busy. Please try after sometime.',
+        )
+      }
+      throw e
+    }
+  }
+
   const predictSchema = async (input: any, skipMsgToast = true) => {
     const res = await callAiSchemaCreateApi('predictSchema', input, skipMsgToast)
 
+    if (!res) return
+
+    // If response has an `id` but no `tables`, it's a job ID — poll for result
+    if (res.id && !res.tables) {
+      // Keep loading state active during polling (callAiSchemaCreateApi resets it in finally)
+      aiLoading.value = true
+
+      const POLL_TIMEOUT_MS = 3 * 60 * 1000 // 3 minutes
+      const topic = { id: res.id }
+
+      return new Promise<any>((resolve, reject) => {
+        let settled = false
+
+        const timeoutId = setTimeout(() => {
+          if (settled) return
+          settled = true
+          $poller.unsubscribe(topic)
+          aiLoading.value = false
+          const errorMsg = 'AI schema prediction timed out. Please try again.'
+          aiError.value = errorMsg
+          if (!skipMsgToast) {
+            message.error(errorMsg)
+          }
+          reject(new Error(errorMsg))
+        }, POLL_TIMEOUT_MS)
+
+        $poller.subscribe(
+          topic,
+          (data: {
+            id: string
+            status?: string
+            data?: {
+              error?: { message: string; code?: string }
+              message?: string
+              result?: any
+            }
+          }) => {
+            if (data.status !== 'close') {
+              if (data.status === JobStatus.COMPLETED) {
+                if (settled) return
+                settled = true
+                clearTimeout(timeoutId)
+                aiLoading.value = false
+                resolve(data.data?.result)
+              } else if (data.status === JobStatus.FAILED) {
+                if (settled) return
+                settled = true
+                clearTimeout(timeoutId)
+                aiLoading.value = false
+                const jobError = data.data?.error
+                const errorMsg = jobError?.message || 'AI schema prediction failed'
+                if (!handleAiCreditErrorRaw({ code: jobError?.code, message: jobError?.message }) && !skipMsgToast) {
+                  message.error(errorMsg)
+                }
+                aiError.value = errorMsg
+                reject(new Error(errorMsg))
+              }
+            }
+          },
+        )
+      })
+    }
+
+    // Direct result (no Redis fallback) — return as-is
     return res
   }
 
@@ -359,16 +525,16 @@ export const useNocoAi = createSharedComposable(() => {
     return res
   }
 
-  const predictFormula = async (input: string, oldFormula?: string) => {
-    const res = await callAiUtilsApi('predictFormula', { input, formula: oldFormula?.length ? oldFormula : undefined })
+  const predictFormula = async (input: string, tableId?: string, oldFormula?: string) => {
+    const res = await callAiUtilsApi('predictFormula', { input, tableId, formula: oldFormula?.length ? oldFormula : undefined })
 
     if (res?.formula) {
       return res.formula
     }
   }
 
-  const repairFormula = async (oldFormula: string, error?: string) => {
-    const res = await callAiUtilsApi('repairFormula', { formula: oldFormula, error })
+  const repairFormula = async (oldFormula: string, tableId?: string, error?: string) => {
+    const res = await callAiUtilsApi('repairFormula', { formula: oldFormula, error, tableId })
 
     if (res?.formula) {
       return res.formula
@@ -377,6 +543,7 @@ export const useNocoAi = createSharedComposable(() => {
 
   return {
     aiIntegrationAvailable,
+    isNocoAiAvailable,
     isAiIntegrationAvailableInList,
     aiLoading,
     aiError,
@@ -389,6 +556,7 @@ export const useNocoAi = createSharedComposable(() => {
     predictNextTables,
     generateTables,
     generateRows,
+    fillRows,
     generatingRows,
     generatingColumnRows,
     generatingColumns,
@@ -397,6 +565,7 @@ export const useNocoAi = createSharedComposable(() => {
     predictFormula,
     repairFormula,
     predictViews,
+    predictFilters,
     aiIntegrations,
     completeScript,
     isAiFeaturesEnabled,

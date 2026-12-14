@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { type ColumnType, PermissionEntity, PermissionKey } from 'nocodb-sdk'
+import { type ColumnType } from 'nocodb-sdk'
 
 /* interface */
 
@@ -12,40 +12,44 @@ const props = defineProps<{
   isLoading: boolean
   isSaving: boolean
   newRecordSubmitBtnText?: string
+  searchQuery?: string
+  hideBlankFields?: boolean
+  /** When true, the right-side comments/audits drawer is forcibly hidden
+   * regardless of the user's commentsDrawer preference. Used by the EE
+   * docked panel when it is too narrow to host a sidebar. */
+  hideSidebar?: boolean
+  /** When true, each field row stacks (label above value) instead of the
+   * default horizontal layout (label left, value right). Used by the EE
+   * docked panel to fit fields in a narrower main pane and leave room for
+   * the sidebar at lower thresholds. */
+  forceVerticalMode?: boolean
+  /** When true, the field list renders in compact mode — flat cells, tighter
+   * row spacing, uppercase label, '--' placeholder for blank values. Forwarded
+   * straight to Columns/ColumnList where the actual styling lives. */
+  compactMode?: boolean
 }>()
 
-const emits = defineEmits(['copyRecordUrl', 'deleteRow', 'save'])
-
-const rowId = toRef(props, 'rowId')
 const fields = toRef(props, 'fields')
 const hiddenFields = toRef(props, 'hiddenFields')
 const isUnsavedDuplicatedRecordExist = toRef(props, 'isUnsavedDuplicatedRecordExist')
-const isUnsavedFormExist = toRef(props, 'isUnsavedFormExist')
 const isLoading = toRef(props, 'isLoading')
-const isSaving = toRef(props, 'isSaving')
-const newRecordSubmitBtnText = toRef(props, 'newRecordSubmitBtnText')
 
 /* stores */
 
-const {
-  commentsDrawer,
-  changedColumns,
-  isNew,
-  loadRow: _loadRow,
-  row: _row,
-  meta,
-  isAllowedAddNewRecord,
-} = useExpandedFormStoreOrThrow()
+const { commentsDrawer, isNew } = useExpandedFormStoreOrThrow()
 
 const { isSqlView } = useSmartsheetStoreOrThrow()
 
 const { isUIAllowed } = useRoles()
-const { isMobileMode } = useGlobal()
+
+const { sidebarWidth, onResizeStart } = useExpandedRecordSidebarWidth()
 
 /* flags */
-const showRightSections = computed(() => !isNew.value && commentsDrawer.value && isUIAllowed('commentList') && !isSqlView.value)
+const commentsAvailable = computed(() => !props.hideSidebar && !isNew.value && isUIAllowed('commentList') && !isSqlView.value)
 
-const canEdit = computed(() => isUIAllowed('dataEdit') && !isSqlView.value)
+const showRightSections = computed(() => commentsAvailable.value && commentsDrawer.value)
+
+provide(ExpandedFormCommentsAvailableInj, commentsAvailable)
 </script>
 
 <script lang="ts">
@@ -63,87 +67,38 @@ export default {
         'flex-1': showRightSections,
       }"
     >
-      <SmartsheetExpandedFormPresentorsFieldsColumns :fields="fields" :hidden-fields="hiddenFields" :is-loading="isLoading" />
+      <SmartsheetExpandedFormPresentorsFieldsColumns
+        :fields="fields"
+        :hidden-fields="hiddenFields"
+        :is-loading="isLoading"
+        :search-query="searchQuery"
+        :hide-blank-fields="hideBlankFields"
+        :force-vertical-mode="forceVerticalMode"
+        :compact-mode="compactMode"
+      />
 
-      <div
-        v-if="canEdit"
-        class="nc-expanded-form-footer w-full flex items-center justify-end px-2 xs:(p-0 gap-x-4 justify-between) sticky bottom-0"
-        :class="{
-          'xs(border-t-1 border-nc-border-gray-medium)': !isNew,
-        }"
-      >
-        <div v-if="!isNew && isMobileMode" class="p-2">
-          <NcDropdown placement="bottomRight" class="p-2">
-            <NcButton :disabled="isLoading" class="nc-expand-form-more-actions" type="secondary" size="small">
-              <GeneralIcon
-                :class="isLoading ? 'text-nc-content-brand-hover' : 'text-nc-content-gray-subtle'"
-                class="text-md"
-                icon="threeDotVertical"
-              />
-            </NcButton>
-
-            <template #overlay>
-              <NcMenu variant="small">
-                <NcMenuItem @click="_loadRow()">
-                  <div v-e="['c:row-expand:reload']" class="flex gap-2 items-center" data-testid="nc-expanded-form-reload">
-                    <component :is="iconMap.reload" class="cursor-pointer" />
-                    {{ $t('general.reload') }}
-                  </div>
-                </NcMenuItem>
-                <NcMenuItem v-if="rowId" @click="!isNew ? emits('copyRecordUrl') : () => {}">
-                  <div v-e="['c:row-expand:copy-url']" class="flex gap-2 items-center" data-testid="nc-expanded-form-copy-url">
-                    <component :is="iconMap.copy" class="cursor-pointer nc-duplicate-row" />
-                    {{ $t('labels.copyRecordURL') }}
-                  </div>
-                </NcMenuItem>
-                <NcDivider />
-                <PermissionsTooltip
-                  v-if="isUIAllowed('dataEdit') && !isNew"
-                  :entity="PermissionEntity.TABLE"
-                  :entity-id="meta?.id"
-                  :permission="PermissionKey.TABLE_RECORD_DELETE"
-                >
-                  <template #default="{ isAllowed }">
-                    <NcMenuItem v-e="['c:row-expand:delete']" danger :disabled="!isAllowed" @click="!isNew && emits('deleteRow')">
-                      <div data-testid="nc-expanded-form-delete">
-                        <GeneralIcon icon="delete" class="cursor-pointer nc-delete-row" />
-                        Delete record
-                      </div>
-                    </NcMenuItem>
-                  </template>
-                </PermissionsTooltip>
-              </NcMenu>
-            </template>
-          </NcDropdown>
-        </div>
-        <div v-else>
-          <!-- For spacing only -->
-        </div>
-        <div v-if="isMobileMode && !isSqlView" class="p-2">
-          <NcButton
-            v-e="['c:row-expand:save']"
-            :disabled="(!isAllowedAddNewRecord && isNew) || (changedColumns.size === 0 && !isUnsavedFormExist)"
-            :loading="isSaving"
-            class="nc-expand-form-save-btn !xs:(text-sm) !px-2"
-            data-testid="nc-expanded-form-save"
-            type="primary"
-            :size="isMobileMode ? 'small' : 'xsmall'"
-            @click="emits('save')"
-          >
-            <div class="xs:px-1">{{ newRecordSubmitBtnText ?? isNew ? 'Create Record' : 'Save Record' }}</div>
-          </NcButton>
-        </div>
-      </div>
-      <div v-else class="p-2" />
+      <div class="p-2" />
     </div>
     <div
       v-if="showRightSections && !isUnsavedDuplicatedRecordExist"
-      class="nc-comments-drawer border-l-1 relative border-nc-border-gray-medium bg-nc-bg-gray-extralight w-1/3 max-w-[400px] min-w-0 h-full xs:hidden rounded-br-2xl"
+      class="nc-comments-drawer border-l-1 rtl:(border-l-0 border-r-1) relative border-nc-border-gray-medium bg-nc-bg-gray-extralight h-full xs:hidden rounded-br-2xl flex-shrink-0"
+      :style="{ width: `${sidebarWidth}px` }"
       :class="{
         active: commentsDrawer && isUIAllowed('commentList'),
       }"
     >
+      <!-- Resize handle on the left edge — drag to widen/narrow the sidebar -->
+      <div class="nc-sidebar-resize-handle" @mousedown.prevent="onResizeStart" />
       <SmartsheetExpandedFormSidebar />
     </div>
   </div>
 </template>
+
+<style lang="scss" scoped>
+.nc-sidebar-resize-handle {
+  @apply absolute left-0 top-0 h-full w-1 cursor-col-resize z-50 transition-colors;
+}
+.nc-sidebar-resize-handle:hover {
+  @apply bg-nc-border-gray-medium;
+}
+</style>

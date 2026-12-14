@@ -1,6 +1,7 @@
 import type { VNode } from 'vue'
 import { createSSRApp } from 'vue'
 import { renderToString } from 'vue/server-renderer'
+import { getSafe2DContext } from '../utils/safeCanvas'
 
 export class SpriteLoader {
   private svgCache = new Map<string, string>()
@@ -9,8 +10,8 @@ export class SpriteLoader {
 
   constructor(private onSettled?: () => void) {}
 
-  private getCacheKey(icon: IconMapKey | VNode, size: number, color: string): string {
-    return `${typeof icon === 'string' ? icon : JSON.stringify(icon)}-${size}-${color}`
+  private getCacheKey(icon: IconMapKey | VNode, size: number, color: string, dpr: number): string {
+    return `${typeof icon === 'string' ? icon : JSON.stringify(icon)}-${size}-${color}-${dpr}`
   }
 
   private async loadSvg(icon: IconMapKey | VNode): Promise<string> {
@@ -46,7 +47,7 @@ export class SpriteLoader {
     },
   ): Promise<void> {
     const scale = window.devicePixelRatio || 1
-    const cacheKey = this.getCacheKey(icon, size, color)
+    const cacheKey = this.getCacheKey(icon, size, color, scale)
 
     const cachedSprite = this.spriteCache.get(cacheKey)
     if (cachedSprite) {
@@ -59,7 +60,7 @@ export class SpriteLoader {
     const canvas = document.createElement('canvas')
     canvas.width = size * scale
     canvas.height = size * scale
-    const spriteCtx = canvas.getContext('2d')!
+    const spriteCtx = getSafe2DContext(canvas)
 
     spriteCtx.imageSmoothingEnabled = true
     spriteCtx.imageSmoothingQuality = 'high'

@@ -3,14 +3,18 @@ import {
   enumColors,
   isAIPromptCol,
   isLinksOrLTAR,
+  LinksVersion,
   LongTextAiMetaProp,
+  RelationTypes,
   SqlUiFactory,
   UITypes,
+  validateFormulaAndExtractTreeWithType,
 } from 'nocodb-sdk';
 import { Logger } from '@nestjs/common';
 import type { MetaService } from 'src/meta/meta.service';
-import type { ColumnReqType, ColumnType, LookupType } from 'nocodb-sdk';
-import type { NcContext } from '~/interface/config';
+import type { ColumnReqType, ColumnType } from 'nocodb-sdk';
+import type { ColumnInternalMeta } from '~/types/column-internal-meta';
+import { NcContext } from '~/interface/config';
 import FormulaColumn from '~/models/FormulaColumn';
 import LinkToAnotherRecordColumn from '~/models/LinkToAnotherRecordColumn';
 import LookupColumn from '~/models/LookupColumn';
@@ -18,19 +22,11 @@ import RollupColumn from '~/models/RollupColumn';
 import SelectOption from '~/models/SelectOption';
 import Model from '~/models/Model';
 import View from '~/models/View';
-import Sort from '~/models/Sort';
 import Filter from '~/models/Filter';
 import QrCodeColumn from '~/models/QrCodeColumn';
 import BarcodeColumn from '~/models/BarcodeColumn';
 import AIColumn from '~/models/AIColumn';
-import {
-  ButtonColumn,
-  FileReference,
-  GalleryView,
-  KanbanView,
-  LinksColumn,
-  Source,
-} from '~/models';
+import { ButtonColumn, FileReference, LinksColumn, Source } from '~/models';
 import { extractProps } from '~/helpers/extractProps';
 import { NcError } from '~/helpers/catchError';
 import addFormulaErrorIfMissingColumn from '~/helpers/addFormulaErrorIfMissingColumn';
@@ -39,7 +35,6 @@ import {
   CacheDelDirection,
   CacheGetType,
   CacheScope,
-  FilterCacheScope,
   MetaTable,
 } from '~/utils/globals';
 import NocoCache from '~/cache/NocoCache';
@@ -47,13 +42,35 @@ import {
   parseMetaProp,
   prepareForDb,
   prepareForResponse,
+  stringifyMetaProp,
 } from '~/utils/modelUtils';
-import { getFormulasReferredTheColumn } from '~/helpers/formulaHelpers';
+import {
+  getFormulasReferredTheColumn,
+  getFormulasReferringColumnViaPath,
+} from '~/helpers/formulaHelpers';
 import { cleanBaseSchemaCacheForBase } from '~/helpers/scriptHelper';
+import {
+  clearSingleQueryCacheForColumnReferences,
+  clearSingleQueryCacheForReferencingModels,
+  clearSingleQueryCacheForRenamedColumnReferences,
+} from '~/helpers/singleQueryCacheInvalidator';
+import { NcCache } from '~/decorators/nc-cache.decorator';
+import {
+  validateColumnInternalMeta,
+  withAttachmentCleanupMark,
+} from '~/types/column-internal-meta';
+import { getReplay, isReplay } from '~/helpers/replayScope';
+import {
+  getModelContext,
+  setModelContext,
+  throwMissingContext,
+} from '~/helpers/modelContext';
 
 const selectColors = enumColors.light;
 
 const logger = new Logger('Column');
+
+const COLUMN_ID_PATTERN = /^[A-Za-z0-9_-]+$/;
 
 const requiredColumnsToRecreate = {
   [UITypes.LinkToAnotherRecord]: [
@@ -110,34 +127,45 @@ export default class Column<T = any> implements ColumnType {
 
   public colOptions: T;
   public model: Model;
+  public error?: string | null;
 
   public order: number;
 
   public validate: any;
   public meta: any;
+  public internal_meta?: ColumnInternalMeta;
+
+  // tracked-field set of a field-tracking LMT/LMB column — persisted as
+  // column→column edges in nc_dependency_tracker and hydrated on demand
+  // (LmtTrackedField.hydrateColumns), mirroring hook.trigger_fields
+  public tracked_field_ids?: string[];
 
   public asId?: string;
 
+  public deleted?: boolean;
   public readonly?: boolean;
 
   // we create custom index when custom link created using the column
   public custom_index_name?: boolean;
 
+  get context(): NcContext {
+    const ctx = getModelContext(this);
+    if (ctx) return ctx;
+    if (this.fk_workspace_id && this.base_id) {
+      return {
+        workspace_id: this.fk_workspace_id,
+        base_id: this.base_id,
+      } as NcContext;
+    }
+    throwMissingContext('Column');
+  }
+
   constructor(data: Partial<(ColumnType & { asId?: string }) | Column>) {
     Object.assign(this, data);
   }
 
-  public async getModel(
-    context: NcContext,
-    ncMeta = Noco.ncMeta,
-  ): Promise<Model> {
-    return Model.getByIdOrName(
-      context,
-      {
-        id: this.fk_model_id,
-      },
-      ncMeta,
-    );
+  public async getModel(ncMeta = Noco.ncMeta): Promise<Model> {
+    return Model.get(this.context, this.fk_model_id, false, ncMeta);
   }
 
   public static async insert<T>(
@@ -184,10 +212,21 @@ export default class Column<T = any> implements ColumnType {
       'source_id',
       'system',
       'meta',
+      'internal_meta', // Internal field for constraint metadata (not exposed via API)
       'virtual',
       'description',
       'readonly',
     ]);
+
+    // Column ids become SQL aliases and JSON keys; only accept the generated charset.
+    if (
+      insertObj.id &&
+      !(
+        typeof insertObj.id === 'string' && COLUMN_ID_PATTERN.test(insertObj.id)
+      )
+    ) {
+      NcError.get(context).invalidRequestBody('Invalid column id');
+    }
 
     if (!insertObj.column_name) {
       insertObj.column_name = column.cn;
@@ -199,6 +238,22 @@ export default class Column<T = any> implements ColumnType {
 
     if (insertObj.meta && typeof insertObj.meta === 'object') {
       insertObj.meta = JSON.stringify(insertObj.meta);
+    }
+
+    if (insertObj.internal_meta) {
+      insertObj.internal_meta = withAttachmentCleanupMark(
+        insertObj.internal_meta,
+        false,
+      );
+    }
+
+    if (
+      insertObj.internal_meta &&
+      typeof insertObj.internal_meta === 'object'
+    ) {
+      // Validate internal_meta structure before stringifying
+      validateColumnInternalMeta(insertObj.internal_meta);
+      insertObj.internal_meta = JSON.stringify(insertObj.internal_meta);
     }
 
     insertObj.order =
@@ -237,6 +292,14 @@ export default class Column<T = any> implements ColumnType {
       }
     }
 
+    // Relation row first: these writes are not atomic, and an interruption must
+    // not leave a live link column whose colOptions is null.
+    const relationFirst = isLinksOrLTAR(column.uidt);
+    if (relationFirst) {
+      insertObj.id ||= await ncMeta.genNanoid(MetaTable.COLUMNS);
+      await this.insertColOption(context, column, insertObj.id, ncMeta);
+    }
+
     const row = await ncMeta.metaInsert2(
       context.workspace_id,
       context.base_id,
@@ -247,12 +310,15 @@ export default class Column<T = any> implements ColumnType {
     const col = await this.get(context, { colId: row.id }, ncMeta);
 
     await NocoCache.appendToList(
+      context,
       CacheScope.COLUMN,
       [column.fk_model_id],
       `${CacheScope.COLUMN}:${row.id}`,
     );
 
-    await this.insertColOption(context, column, row.id, ncMeta);
+    if (!relationFirst) {
+      await this.insertColOption(context, column, row.id, ncMeta);
+    }
 
     await View.insertColumnToAllViews(
       context,
@@ -273,6 +339,19 @@ export default class Column<T = any> implements ColumnType {
       },
       ncMeta,
     );
+
+    if (insertObj.pv === true) {
+      await Model.updatePrimaryColumn(
+        context,
+        column.fk_model_id,
+        row.id,
+        ncMeta,
+      ).catch((e) => {
+        logger.error(
+          `Failed to update primary column for model ${column.fk_model_id}: ${e?.message}`,
+        );
+      });
+    }
 
     await View.clearSingleQueryCache(context, column.fk_model_id, null, ncMeta);
 
@@ -298,6 +377,7 @@ export default class Column<T = any> implements ColumnType {
             fk_column_id: colId,
             fk_relation_column_id: column.fk_relation_column_id,
             fk_lookup_column_id: column.fk_lookup_column_id,
+            error: column.error,
           },
           ncMeta,
         );
@@ -309,9 +389,11 @@ export default class Column<T = any> implements ColumnType {
           {
             fk_column_id: colId,
             fk_relation_column_id: column.fk_relation_column_id,
-
             fk_rollup_column_id: column.fk_rollup_column_id,
             rollup_function: column.rollup_function,
+            rollup_formula: column.rollup_formula,
+            parsed_tree: column.parsed_tree,
+            error: column.error,
           },
           ncMeta,
         );
@@ -319,6 +401,19 @@ export default class Column<T = any> implements ColumnType {
       }
       case UITypes.Links:
       case UITypes.LinkToAnotherRecord: {
+        // V1 heuristic: hm/bt/oo without junction table are V1
+        // V2 types (om, mo) or anything with junction table uses caller version or defaults to V2
+        const isV1Heuristic =
+          !column.fk_mm_model_id &&
+          ([RelationTypes.HAS_MANY, RelationTypes.BELONGS_TO].includes(
+            column.type,
+          ) ||
+            column.type === RelationTypes.ONE_TO_ONE);
+
+        const version: number = isV1Heuristic
+          ? LinksVersion.V1
+          : column.version ?? LinksVersion.V2;
+
         await LinkToAnotherRecordColumn.insert(
           context,
           {
@@ -332,9 +427,12 @@ export default class Column<T = any> implements ColumnType {
             fk_parent_column_id: column.fk_parent_column_id,
 
             fk_target_view_id: column.fk_target_view_id,
+            fk_display_value_column_id: column.fk_display_value_column_id,
             fk_mm_model_id: column.fk_mm_model_id,
             fk_mm_child_column_id: column.fk_mm_child_column_id,
             fk_mm_parent_column_id: column.fk_mm_parent_column_id,
+            fk_mm_child_order_column_id: column.fk_mm_child_order_column_id,
+            fk_mm_parent_order_column_id: column.fk_mm_parent_order_column_id,
 
             // cross base link props
             fk_related_base_id: column.fk_related_base_id,
@@ -349,6 +447,7 @@ export default class Column<T = any> implements ColumnType {
             fk_related_model_id: column.fk_related_model_id,
 
             virtual: column.virtual,
+            version,
           },
           ncMeta,
         );
@@ -360,6 +459,7 @@ export default class Column<T = any> implements ColumnType {
           {
             fk_column_id: colId,
             fk_qr_value_column_id: column.fk_qr_value_column_id,
+            error: column.error,
           },
           ncMeta,
         );
@@ -372,6 +472,7 @@ export default class Column<T = any> implements ColumnType {
             fk_column_id: colId,
             fk_barcode_value_column_id: column.fk_barcode_value_column_id,
             barcode_format: column.barcode_format,
+            error: column.error,
           },
           ncMeta,
         );
@@ -390,10 +491,12 @@ export default class Column<T = any> implements ColumnType {
           color: column.color,
           fk_webhook_id: column?.fk_webhook_id,
           fk_script_id: column?.fk_script_id,
+          fk_workflow_id: column?.fk_workflow_id,
           label: column.label,
           fk_integration_id: column.fk_integration_id,
           model: column.model,
           output_column_ids: column.output_column_ids,
+          filters: column.filters,
         });
 
         break;
@@ -548,10 +651,213 @@ export default class Column<T = any> implements ColumnType {
     }
   }
 
-  public async getColOptions<U = T>(
+  /**
+   * Clears the stored trees of every formula/button that reads `column`,
+   * directly or through other formulas of the table, then re-derives the
+   * formulas in dependency order so none is typed from a cleared tree. Then
+   * does the same in other tables that read any of them, through a
+   * `{Link}.{Field}` path or a lookup.
+   */
+  static async resetDependentFormulaTrees(
     context: NcContext,
+    column: Column,
     ncMeta = Noco.ncMeta,
-  ): Promise<U> {
+    // every column handled in this update, across tables
+    visited = new Set<string>([column.id]),
+  ) {
+    const columns = await Column.list(
+      context,
+      { fk_model_id: column.fk_model_id },
+      ncMeta,
+    );
+    const dependents = new Map<string, Column>();
+    // dependent id -> the walked columns it reads
+    const reads = new Map<string, Set<string>>();
+    const queue = [column];
+    while (queue.length) {
+      const current = queue.shift();
+      for (const dep of await getFormulasReferredTheColumn(
+        context,
+        { column: current, columns },
+        ncMeta,
+      )) {
+        if (dep.id === column.id) continue;
+        if (!reads.has(dep.id)) reads.set(dep.id, new Set());
+        reads.get(dep.id).add(current.id);
+        if (dependents.has(dep.id) || visited.has(dep.id)) continue;
+        dependents.set(dep.id, dep);
+        queue.push(dep);
+      }
+    }
+    for (const id of dependents.keys()) visited.add(id);
+
+    for (const dep of dependents.values()) {
+      await (dep.uidt === UITypes.Button ? ButtonColumn : FormulaColumn).update(
+        context,
+        dep.id,
+        { parsed_tree: null },
+        ncMeta,
+      );
+      // the validator reads the in-memory options of `columns`
+      await dep.getColOptions(ncMeta);
+    }
+    await columns.find((c) => c.id === column.id)?.getColOptions(ncMeta);
+
+    const source = await Column.formulaSource(context, column, ncMeta);
+    // buttons are only cleared: nothing reads their type
+    const done = new Set([
+      column.id,
+      ...[...dependents.values()]
+        .filter((c) => c.uidt !== UITypes.Formula)
+        .map((c) => c.id),
+    ]);
+    let pending = [...dependents.values()].filter(
+      (c) => c.uidt === UITypes.Formula,
+    );
+    while (pending.length) {
+      const ready = pending.filter((c) =>
+        [...reads.get(c.id)].every((id) => done.has(id)),
+      );
+      // a cycle is left cleared, for the next read to report
+      if (!ready.length) break;
+      for (const formula of ready) {
+        await Column.rederiveFormulaTree(
+          context,
+          formula,
+          columns,
+          source,
+          ncMeta,
+        );
+        done.add(formula.id);
+      }
+      pending = pending.filter((c) => !done.has(c.id));
+    }
+
+    // other tables: formulas over a path to, or a lookup of, a changed column;
+    // one scan for all of this table's changed columns
+    const changed = [column, ...dependents.values()].filter(
+      (c) => c.uidt !== UITypes.Button,
+    );
+    for (const {
+      column: reader,
+      context: readerContext,
+    } of await getFormulasReferringColumnViaPath(context, changed, ncMeta)) {
+      if (visited.has(reader.id)) continue;
+      visited.add(reader.id);
+      await (reader.uidt === UITypes.Button
+        ? ButtonColumn
+        : FormulaColumn
+      ).update(readerContext, reader.id, { parsed_tree: null }, ncMeta);
+      await View.clearSingleQueryCache(
+        readerContext,
+        reader.fk_model_id,
+        null,
+        ncMeta,
+      );
+      if (reader.uidt !== UITypes.Formula) continue;
+      const readerColumns = await Column.list(
+        readerContext,
+        { fk_model_id: reader.fk_model_id },
+        ncMeta,
+      );
+      await Column.rederiveFormulaTree(
+        readerContext,
+        readerColumns.find((c) => c.id === reader.id) ?? reader,
+        readerColumns,
+        await Column.formulaSource(readerContext, reader, ncMeta),
+        ncMeta,
+      );
+      await Column.resetDependentFormulaTrees(
+        readerContext,
+        reader,
+        ncMeta,
+        visited,
+      );
+    }
+
+    const lookups = await ncMeta
+      .knex(MetaTable.COL_LOOKUP)
+      .where('fk_workspace_id', context.workspace_id)
+      .whereIn(
+        'fk_lookup_column_id',
+        changed.map((c) => c.id),
+      )
+      .select('fk_column_id', 'base_id');
+    for (const { fk_column_id, base_id } of lookups) {
+      if (visited.has(fk_column_id)) continue;
+      visited.add(fk_column_id);
+      const lookupContext = { ...context, base_id };
+      const lookup = await Column.get(
+        lookupContext,
+        { colId: fk_column_id },
+        ncMeta,
+      );
+      if (!lookup) continue;
+      await View.clearSingleQueryCache(
+        lookupContext,
+        lookup.fk_model_id,
+        null,
+        ncMeta,
+      );
+      await Column.resetDependentFormulaTrees(
+        lookupContext,
+        lookup,
+        ncMeta,
+        visited,
+      );
+    }
+  }
+
+  private static async formulaSource(
+    context: NcContext,
+    column: Column,
+    ncMeta = Noco.ncMeta,
+  ) {
+    const model = await Model.get(context, column.fk_model_id, false, ncMeta);
+    return Source.get(context, model.source_id, false, ncMeta);
+  }
+
+  // re-validates one formula against `columns` and stores its tree
+  private static async rederiveFormulaTree(
+    context: NcContext,
+    formula: Column,
+    columns: Column[],
+    source: Source,
+    ncMeta = Noco.ncMeta,
+  ) {
+    try {
+      const colOptions = await formula.getColOptions<FormulaColumn>(ncMeta);
+      const parsedTree = await validateFormulaAndExtractTreeWithType({
+        formula: colOptions.formula,
+        columns,
+        column: formula,
+        clientOrSqlUi: SqlUiFactory.create({ client: source.type }),
+        getMeta: async (metaContext, { id }) => {
+          const related = await Model.get(metaContext, id, false, ncMeta);
+          await related?.getColumns(ncMeta);
+          return related;
+        },
+      });
+      await FormulaColumn.update(
+        context,
+        formula.id,
+        { parsed_tree: parsedTree },
+        ncMeta,
+      );
+      await formula.getColOptions(ncMeta);
+    } catch {
+      // left cleared: a formula that no longer fits reports it on read
+    }
+  }
+
+  @NcCache({
+    key: (args, thisArg) => thisArg.id,
+    onCacheHit: async (_args, result, thisArg) => {
+      thisArg.colOptions = result;
+    },
+  })
+  public async getColOptions<U = T>(ncMeta = Noco.ncMeta): Promise<U> {
+    const context = this.context;
     let res: any;
 
     switch (this.uidt) {
@@ -611,14 +917,10 @@ export default class Column<T = any> implements ColumnType {
     return res;
   }
 
-  async loadModel(
-    context: NcContext,
-    force = false,
-    ncMeta = Noco.ncMeta,
-  ): Promise<Model> {
+  async loadModel(force = false, ncMeta = Noco.ncMeta): Promise<Model> {
     if (!this.model || force) {
       this.model = await Model.getByIdOrName(
-        context,
+        this.context,
         {
           // source_id: this.base_id,
           // db_alias: this.db_alias,
@@ -631,18 +933,52 @@ export default class Column<T = any> implements ColumnType {
     return this.model;
   }
 
+  /** `columns`, listed without a default view, as `list` returns them with `defaultViewId`. */
+  public static async withDefaultViewMeta(
+    context: NcContext,
+    columns: Column[],
+    defaultViewId: string | undefined,
+    ncMeta = Noco.ncMeta,
+  ): Promise<Column[]> {
+    const viewColumns = defaultViewId
+      ? await View.getColumns(context, defaultViewId, ncMeta)
+      : [];
+    if (!viewColumns.length) return columns;
+    const viewColumnById = new Map(viewColumns.map((c) => [c.fk_column_id, c]));
+    return columns.map((c) => {
+      const column = new Column({
+        ...c,
+        meta: {
+          ...parseMetaProp(c),
+          defaultViewColOrder: viewColumnById.get(c.id)?.order,
+          defaultViewColVisibility: viewColumnById.get(c.id)?.show,
+        },
+      });
+      setModelContext(column, context);
+      return column;
+    });
+  }
+
+  @NcCache({
+    key: (args) =>
+      `${args[1].fk_model_id}:${args[1].fk_default_view_id ?? 'default'}:${
+        args[1].includeDeleted ? 'd' : ''
+      }`,
+  })
   public static async list(
     context: NcContext,
     {
       fk_model_id,
       fk_default_view_id,
+      includeDeleted,
     }: {
       fk_model_id: string;
       fk_default_view_id?: string;
+      includeDeleted?: boolean;
     },
     ncMeta = Noco.ncMeta,
   ): Promise<Column[]> {
-    const cachedList = await NocoCache.getList(CacheScope.COLUMN, [
+    const cachedList = await NocoCache.getList(context, CacheScope.COLUMN, [
       fk_model_id,
     ]);
     let { list: columnsList } = cachedList;
@@ -674,9 +1010,20 @@ export default class Column<T = any> implements ColumnType {
 
       columnsList.forEach((column) => {
         column.meta = parseMetaProp(column);
+        // Parse internal_meta field (internal, not exposed via API)
+        column.internal_meta = parseMetaProp(column, 'internal_meta');
       });
 
-      await NocoCache.setList(CacheScope.COLUMN, [fk_model_id], columnsList);
+      await NocoCache.setList(
+        context,
+        CacheScope.COLUMN,
+        [fk_model_id],
+        columnsList,
+      );
+    }
+
+    if (!includeDeleted) {
+      columnsList = columnsList.filter((c) => !c.deleted);
     }
 
     columnsList.sort(
@@ -694,9 +1041,9 @@ export default class Column<T = any> implements ColumnType {
             defaultViewColVisibility: defaultViewColumnMap[m.id]?.show,
           };
         }
-
         const column = new Column(m);
-        await column.getColOptions(context, ncMeta);
+        setModelContext(column, context);
+        await column.getColOptions(ncMeta);
         return column;
       }),
     );
@@ -738,20 +1085,26 @@ export default class Column<T = any> implements ColumnType {
     return columns.map(c => new Column(c));*/
   }
 
+  @NcCache({
+    key: (args) => `${args[1].colId}:${args[1].includeDeleted ? 'd' : ''}`,
+  })
   public static async get<T = any>(
     context: NcContext,
     {
       colId,
+      includeDeleted,
     }: {
       source_id?: string;
       db_alias?: string;
       colId: string;
+      includeDeleted?: boolean;
     },
     ncMeta = Noco.ncMeta,
   ): Promise<Column<T>> {
     let colData =
       colId &&
       (await NocoCache.get(
+        context,
         `${CacheScope.COLUMN}:${colId}`,
         CacheGetType.TYPE_OBJECT,
       ));
@@ -768,18 +1121,23 @@ export default class Column<T = any> implements ColumnType {
         } catch {
           colData.meta = {};
         }
-        await NocoCache.set(`${CacheScope.COLUMN}:${colId}`, colData);
+        colData.internal_meta = parseMetaProp(colData, 'internal_meta');
+        await NocoCache.set(context, `${CacheScope.COLUMN}:${colId}`, colData);
       }
     }
+
+    if (colData?.deleted && !includeDeleted) {
+      return null;
+    }
+
     if (colData) {
       const column = new Column(colData);
-      await column.getColOptions(
-        {
-          workspace_id: column.fk_workspace_id,
-          base_id: column.base_id,
-        },
-        ncMeta,
-      );
+      setModelContext(column, {
+        ...context,
+        workspace_id: column.fk_workspace_id,
+        base_id: column.base_id,
+      });
+      await column.getColOptions(ncMeta);
       return column;
     }
     return null;
@@ -788,10 +1146,50 @@ export default class Column<T = any> implements ColumnType {
   id: string;
 
   static async delete(context: NcContext, id, ncMeta = Noco.ncMeta) {
-    const col = await this.get(context, { colId: id }, ncMeta);
+    return Column.delete2(context, { id }, ncMeta);
+  }
+  static async delete2(
+    context: NcContext,
+    {
+      id,
+      includeDeleted,
+      beforeRelatedColumnDelete,
+      afterRelatedColumnDelete,
+      beforeRelatedColumnUpdate,
+      afterRelatedColumnUpdate,
+    }: {
+      id: string;
+      includeDeleted?: boolean;
+      beforeRelatedColumnDelete?: (
+        context: { base_id: string; workspace_id: string },
+        columnId: string,
+      ) => Promise<void>;
+      afterRelatedColumnDelete?: (
+        context: { base_id: string; workspace_id: string },
+        columnId: string,
+      ) => Promise<void>;
+      beforeRelatedColumnUpdate?: (
+        context: { base_id: string; workspace_id: string },
+        columnId: string,
+      ) => Promise<void>;
+      afterRelatedColumnUpdate?: (
+        context: { base_id: string; workspace_id: string },
+        columnId: string,
+      ) => Promise<void>;
+    },
+    ncMeta = Noco.ncMeta,
+  ) {
+    const col = await this.get(context, { colId: id, includeDeleted }, ncMeta);
 
     // if column is not found, return
     if (!col) {
+      // A trashed column keeps its options for restore.
+      if (
+        includeDeleted ||
+        !(await this.get(context, { colId: id, includeDeleted: true }, ncMeta))
+      ) {
+        await this.deleteOptionsOfMissingColumn(context, id, ncMeta);
+      }
       return;
     }
     // If the column is one of CreatedBy, LastModifiedBy, CreatedAt, or LastModifiedAt
@@ -822,137 +1220,13 @@ export default class Column<T = any> implements ColumnType {
       }
     }
 
-    // todo: or instead of delete reset related foreign key value to null and handle in BaseModel
+    // Dependent QR Code, Barcode, Lookup, and Rollup columns are error-marked
+    // (not cascade-deleted) by ColumnDeleteDependencyHandler in meta-dependency system.
 
-    // get qr code columns and delete
-    {
-      const qrCodeCols = await ncMeta.metaList2(
-        context.workspace_id,
-        context.base_id,
-        MetaTable.COL_QRCODE,
-        {
-          condition: { fk_qr_value_column_id: id },
-        },
-      );
-      for (const qrCodeCol of qrCodeCols) {
-        await Column.delete(context, qrCodeCol.fk_column_id, ncMeta);
-      }
-    }
+    // Cross-base lookup/rollup error-marking is also handled by ColumnDeleteDependencyHandler.
 
     {
-      const barcodeCols = await ncMeta.metaList2(
-        context.workspace_id,
-        context.base_id,
-        MetaTable.COL_BARCODE,
-        {
-          condition: { fk_barcode_value_column_id: id },
-        },
-      );
-      for (const barcodeCol of barcodeCols) {
-        await Column.delete(context, barcodeCol.fk_column_id, ncMeta);
-      }
-    }
-
-    // get lookup columns and delete
-    {
-      const cachedList = await NocoCache.getList(CacheScope.COL_LOOKUP, [id]);
-      let { list: lookups } = cachedList;
-      const { isNoneList } = cachedList;
-      if (!isNoneList && !lookups.length) {
-        lookups = await ncMeta.metaList2(
-          context.workspace_id,
-          context.base_id,
-          MetaTable.COL_LOOKUP,
-          {
-            condition: { fk_lookup_column_id: id },
-          },
-        );
-      }
-      for (const lookup of lookups) {
-        await Column.delete(context, lookup.fk_column_id, ncMeta);
-      }
-    }
-
-    // get rollup/links column and delete
-    {
-      const cachedList = await NocoCache.getList(CacheScope.COL_ROLLUP, [id]);
-      let { list: rollups } = cachedList;
-      const { isNoneList } = cachedList;
-      if (!isNoneList && !rollups.length) {
-        rollups = await ncMeta.metaList2(
-          context.workspace_id,
-          context.base_id,
-          MetaTable.COL_ROLLUP,
-          {
-            condition: { fk_rollup_column_id: id },
-          },
-        );
-      }
-      for (const rollup of rollups) {
-        await Column.delete(context, rollup.fk_column_id, ncMeta);
-      }
-    }
-
-    // get all cross base link columns and delete any lookup/rollup columns
-    {
-      const columns = await Column.list(context, {
-        fk_model_id: col.fk_model_id,
-      });
-      // check in all cross base link lookup columns
-      for (const column of columns) {
-        if (!isLinksOrLTAR(column.uidt)) continue;
-
-        const colOptions =
-          await column.getColOptions<LinkToAnotherRecordColumn>(
-            context,
-            ncMeta,
-          );
-
-        if (
-          !colOptions.fk_related_base_id ||
-          colOptions.fk_related_base_id === col.base_id
-        )
-          continue;
-
-        // get lookup columns and delete
-        const lookupAndRollupColumns = await ncMeta.metaList2(
-          context.workspace_id,
-          colOptions.fk_related_base_id,
-          MetaTable.COL_LOOKUP,
-          {
-            condition: { fk_lookup_column_id: id },
-          },
-        );
-        for (const lookupAndRollupColumn of lookupAndRollupColumns) {
-          await Column.delete(
-            { ...context, base_id: colOptions.fk_related_base_id },
-            lookupAndRollupColumn.fk_column_id,
-            ncMeta,
-          );
-        }
-
-        // get rollup columns and delete
-        const rollupColumns = await ncMeta.metaList2(
-          context.workspace_id,
-          colOptions.fk_related_base_id,
-          MetaTable.COL_ROLLUP,
-          {
-            condition: { fk_rollup_column_id: id },
-          },
-        );
-
-        for (const rollupColumn of rollupColumns) {
-          await Column.delete(
-            { ...context, base_id: colOptions.fk_related_base_id },
-            rollupColumn.fk_column_id,
-            ncMeta,
-          );
-        }
-      }
-    }
-
-    {
-      const cachedList = await NocoCache.getList(CacheScope.COLUMN, [
+      const cachedList = await NocoCache.getList(context, CacheScope.COLUMN, [
         col.fk_model_id,
       ]);
       let { list: buttonColumns } = cachedList;
@@ -973,10 +1247,9 @@ export default class Column<T = any> implements ColumnType {
       buttonColumns = buttonColumns.filter((c) => c.uidt === UITypes.Button);
 
       for (const buttonCol of buttonColumns) {
-        const button = await new Column(buttonCol).getColOptions<ButtonColumn>(
-          context,
-          ncMeta,
-        );
+        const buttonColumn = new Column(buttonCol);
+        setModelContext(buttonColumn, context);
+        const button = await buttonColumn.getColOptions<ButtonColumn>(ncMeta);
 
         if (button.type === 'url') {
           if (
@@ -986,19 +1259,22 @@ export default class Column<T = any> implements ColumnType {
               columnId: id,
               title: col?.title,
             })
-          )
+          ) {
+            await beforeRelatedColumnUpdate?.(context, buttonCol.id);
             await ButtonColumn.update(
               context,
               buttonCol.id,
               button as ButtonColumn & { parsed_tree?: any },
               ncMeta,
             );
+            await afterRelatedColumnUpdate?.(context, buttonCol.id);
+          }
         }
       }
     }
 
     {
-      const cachedList = await NocoCache.getList(CacheScope.COLUMN, [
+      const cachedList = await NocoCache.getList(context, CacheScope.COLUMN, [
         col.fk_model_id,
       ]);
       let { list: aiColumns } = cachedList;
@@ -1022,10 +1298,9 @@ export default class Column<T = any> implements ColumnType {
       aiColumns = aiColumns.filter((c) => isAIPromptCol(c));
 
       for (const aiCol of aiColumns) {
-        const ai = await new Column(aiCol).getColOptions<AIColumn>(
-          context,
-          ncMeta,
-        );
+        const aiColumn = new Column(aiCol);
+        setModelContext(aiColumn, context);
+        const ai = await aiColumn.getColOptions<AIColumn>(ncMeta);
 
         if (!ai) continue;
 
@@ -1034,13 +1309,15 @@ export default class Column<T = any> implements ColumnType {
         */
         if (ai.prompt && ai.prompt.match(/{column_id}/)) {
           ai.error = `Field '${col.title}' not found`;
+          await beforeRelatedColumnUpdate?.(context, aiCol.id);
           await AIColumn.update(context, aiCol.id, ai, ncMeta);
+          await afterRelatedColumnUpdate?.(context, aiCol.id);
         }
       }
     }
 
     {
-      const cachedList = await NocoCache.getList(CacheScope.COLUMN, [
+      const cachedList = await NocoCache.getList(context, CacheScope.COLUMN, [
         col.fk_model_id,
       ]);
       let { list: formulaColumns } = cachedList;
@@ -1061,9 +1338,17 @@ export default class Column<T = any> implements ColumnType {
       formulaColumns = formulaColumns.filter((c) => c.uidt === UITypes.Formula);
 
       for (const formulaCol of formulaColumns) {
-        const formula = await new Column(
-          formulaCol,
-        ).getColOptions<FormulaColumn>(context, ncMeta);
+        const formulaColumn = new Column(formulaCol);
+        setModelContext(formulaColumn, context);
+        const formula = await formulaColumn.getColOptions<FormulaColumn>(
+          ncMeta,
+        );
+
+        // Orphaned formula column: COLUMNS row carries uidt=Formula but its
+        // COL_FORMULA option row is already gone (FormulaColumn.read → null).
+        // Skip like the AI branch above instead of dereferencing null.
+        if (!formula) continue;
+
         if (
           formula.formula &&
           addFormulaErrorIfMissingColumn({
@@ -1071,111 +1356,69 @@ export default class Column<T = any> implements ColumnType {
             columnId: id,
             title: col?.title,
           })
-        )
+        ) {
+          await beforeRelatedColumnUpdate?.(context, formulaCol.id);
           await FormulaColumn.update(
             context,
             formulaCol.id,
             formula as FormulaColumn & { parsed_tree?: any },
             ncMeta,
           );
+          await afterRelatedColumnUpdate?.(context, formulaCol.id);
+        }
       }
-    }
 
-    //  if relation column check lookup and rollup and delete
-    if (isLinksOrLTAR(col.uidt)) {
-      {
-        // get lookup columns using relation and delete
-        const cachedList = await NocoCache.getList(CacheScope.COL_LOOKUP, [id]);
-        let { list: lookups } = cachedList;
-        const { isNoneList } = cachedList;
-        if (!isNoneList && !lookups.length) {
-          lookups = await ncMeta.metaList2(
-            context.workspace_id,
-            context.base_id,
-            MetaTable.COL_LOOKUP,
+      // formulas in other tables reaching this column through `{Link}.{Field}`
+      for (const {
+        column: formulaColumn,
+        context: formulaContext,
+      } of await getFormulasReferringColumnViaPath(context, col, ncMeta)) {
+        const formula = await formulaColumn.getColOptions<
+          FormulaColumn | ButtonColumn
+        >(ncMeta);
+        if (
+          !formula ||
+          !addFormulaErrorIfMissingColumn({
+            formula,
+            columnId: id,
+            title: col?.title,
+          })
+        ) {
+          continue;
+        }
+        await beforeRelatedColumnUpdate?.(formulaContext, formulaColumn.id);
+        if (formulaColumn.uidt === UITypes.Button) {
+          await ButtonColumn.update(
+            formulaContext,
+            formulaColumn.id,
             {
-              condition: { fk_relation_column_id: id },
+              type: (formula as ButtonColumn).type,
+              error: formula.error,
             },
+            ncMeta,
+          );
+        } else {
+          await FormulaColumn.update(
+            formulaContext,
+            formulaColumn.id,
+            formula as FormulaColumn & { parsed_tree?: any },
+            ncMeta,
           );
         }
-        for (const lookup of lookups) {
-          await Column.delete(context, lookup.fk_column_id, ncMeta);
-        }
-      }
-
-      {
-        // get rollup columns using relation and delete
-        const cachedList = await NocoCache.getList(CacheScope.COL_ROLLUP, [id]);
-        let { list: rollups } = cachedList;
-        const { isNoneList } = cachedList;
-        if (!isNoneList && !rollups.length) {
-          rollups = await ncMeta.metaList2(
-            context.workspace_id,
-            context.base_id,
-            MetaTable.COL_ROLLUP,
-            {
-              condition: { fk_relation_column_id: id },
-            },
-          );
-        }
-        for (const rollup of rollups) {
-          await Column.delete(context, rollup.fk_column_id, ncMeta);
-        }
-      }
-    }
-
-    // delete sorts
-    {
-      const cachedList = await NocoCache.getList(CacheScope.SORT, [id]);
-      let { list: sorts } = cachedList;
-      const { isNoneList } = cachedList;
-      if (!isNoneList && !sorts.length) {
-        sorts = await ncMeta.metaList2(
-          context.workspace_id,
-          context.base_id,
-          MetaTable.SORT,
-          {
-            condition: {
-              fk_column_id: id,
-            },
-          },
+        await afterRelatedColumnUpdate?.(formulaContext, formulaColumn.id);
+        await View.clearSingleQueryCache(
+          formulaContext,
+          formulaColumn.fk_model_id,
+          null,
+          ncMeta,
         );
       }
-      for (const sort of sorts) {
-        await Sort.delete(context, sort.id, ncMeta);
-      }
-    }
-    // delete filters
-    {
-      const cachedList = await NocoCache.getList(CacheScope.FILTER_EXP, [
-        FilterCacheScope.COLUMN,
-        id,
-      ]);
-      let { list: filters } = cachedList;
-      const { isNoneList } = cachedList;
-      if (!isNoneList && !filters.length) {
-        filters = await ncMeta.metaList2(
-          context.workspace_id,
-          context.base_id,
-          MetaTable.FILTER_EXP,
-          {
-            condition: {
-              fk_column_id: id,
-            },
-          },
-        );
-      }
-      for (const filter of filters) {
-        if (filter.fk_parent_id) continue;
-        await Filter.delete(context, filter.id, ncMeta);
-      }
-    }
-    {
-      await Filter.deleteAllByParentColumn(context, id, ncMeta);
     }
 
-    // Set Gallery & Kanban view `fk_cover_image_col_id` value to null
-    await Column.deleteCoverImageColumnId(context, id, ncMeta);
+    // Clear fk_display_value_column_id on LTAR columns referencing the deleted column.
+    // Reused from the EE trash flow, where soft-delete must clear the FK before
+    // the runtime ever queries against a soft-deleted display column.
+    await Column.clearDisplayValueColumnReferences(context, id, ncMeta);
 
     // Delete from view columns
     let colOptionTableName = null;
@@ -1224,27 +1467,26 @@ export default class Column<T = any> implements ColumnType {
     }
 
     if (colOptionTableName && cacheScopeName) {
-      await ncMeta.metaDelete(
-        context.workspace_id,
-        context.base_id,
-        colOptionTableName,
-        {
-          fk_column_id: col.id,
-        },
-      );
-      await NocoCache.deepDel(
-        `${cacheScopeName}:${col.id}`,
-        CacheDelDirection.CHILD_TO_PARENT,
-      );
+      await beforeRelatedColumnDelete?.(context, col.id);
     }
 
-    // Delete from all view columns
+    // Delete from all view columns.
+    // MAP_VIEW_COLUMNS is included: map views insert a column row for every
+    // column (insertColumnToAllViews' MAP branch has no system/FK skip), so a
+    // deleted column would otherwise orphan its map view-column row —
+    // "Column not found for viewOrTableColumn" on the read path.
     const viewColumnTables = [
       MetaTable.GRID_VIEW_COLUMNS,
       MetaTable.FORM_VIEW_COLUMNS,
       MetaTable.KANBAN_VIEW_COLUMNS,
       MetaTable.GALLERY_VIEW_COLUMNS,
       MetaTable.CALENDAR_VIEW_COLUMNS,
+      MetaTable.MAP_VIEW_COLUMNS,
+      // LIST_VIEW_COLUMNS (EE nested-records list view): a list view level holds
+      // a per-column row too, so drop it here like every other view type —
+      // otherwise the deleted column orphans its list-view-column row. No-op in
+      // CE, which has no list-view-column rows.
+      MetaTable.LIST_VIEW_COLUMNS,
     ];
     const viewColumnCacheScope = [
       CacheScope.GRID_VIEW_COLUMN,
@@ -1252,6 +1494,8 @@ export default class Column<T = any> implements ColumnType {
       CacheScope.KANBAN_VIEW_COLUMN,
       CacheScope.GALLERY_VIEW_COLUMN,
       CacheScope.CALENDAR_VIEW_COLUMN,
+      CacheScope.MAP_VIEW_COLUMN,
+      CacheScope.LIST_VIEW_COLUMN,
     ];
 
     for (let i = 0; i < viewColumnTables.length; i++) {
@@ -1270,10 +1514,41 @@ export default class Column<T = any> implements ColumnType {
       });
       for (const viewColumn of viewColumns) {
         await NocoCache.deepDel(
+          context,
           `${cacheScope}:${viewColumn.id}`,
           CacheDelDirection.CHILD_TO_PARENT,
         );
       }
+    }
+
+    // Nested-records list views (EE) nest a leaf level by a self-link column
+    // (fk_self_link_column_id). Deleting that column must RESET the tree —
+    // mirroring how deleting a grid group-by column drops the grouping — so the
+    // level falls back to a flat list instead of pointing at a dead column
+    // (which otherwise leaves a dangling ref and stale nested output). No-op in
+    // CE. Only the self-link (tree) ref is reset here; between-level links are
+    // handled by the list view's own level lifecycle.
+    const nestedLevels = await ncMeta.metaList2(
+      context.workspace_id,
+      context.base_id,
+      MetaTable.LIST_VIEW_LEVELS,
+      { condition: { fk_self_link_column_id: id } },
+    );
+    for (const level of nestedLevels) {
+      await ncMeta.metaUpdate(
+        context.workspace_id,
+        context.base_id,
+        MetaTable.LIST_VIEW_LEVELS,
+        { fk_self_link_column_id: null, enable_nested_records: false },
+        level.id,
+      );
+      // Patched, not evicted: `deepDel` would unlink the level from its view's
+      // list, which `ListViewLevel.list` only rebuilds once that list is empty.
+      await NocoCache.update(
+        context,
+        `${CacheScope.LIST_VIEW_LEVEL}:${level.id}`,
+        { fk_self_link_column_id: null, enable_nested_records: false },
+      );
     }
 
     // Get LTAR columns in which current column is referenced as foreign key
@@ -1295,7 +1570,9 @@ export default class Column<T = any> implements ColumnType {
 
     // Delete LTAR columns in which current column is referenced as foreign key
     for (const ltarColumn of ltarColumns) {
+      await beforeRelatedColumnDelete?.(context, ltarColumn.fk_column_id);
       await Column.delete(context, ltarColumn.fk_column_id, ncMeta);
+      await afterRelatedColumnDelete?.(context, ltarColumn.fk_column_id);
     }
 
     // Delete FileReference
@@ -1309,9 +1586,29 @@ export default class Column<T = any> implements ColumnType {
       col.id,
     );
     await NocoCache.deepDel(
+      context,
       `${CacheScope.COLUMN}:${col.id}`,
       CacheDelDirection.CHILD_TO_PARENT,
     );
+
+    // Column row first: these writes are not atomic, and an interruption must
+    // not leave a live column whose colOptions is null.
+    if (colOptionTableName && cacheScopeName) {
+      await ncMeta.metaDelete(
+        context.workspace_id,
+        context.base_id,
+        colOptionTableName,
+        {
+          fk_column_id: col.id,
+        },
+      );
+      await afterRelatedColumnDelete?.(context, col.id);
+      await NocoCache.deepDel(
+        context,
+        `${cacheScopeName}:${col.id}`,
+        CacheDelDirection.CHILD_TO_PARENT,
+      );
+    }
 
     // on column delete, delete any optimised single query cache
     {
@@ -1323,6 +1620,37 @@ export default class Column<T = any> implements ColumnType {
     });
   }
 
+  // Option rows an interrupted delete left behind after removing the column row.
+  private static async deleteOptionsOfMissingColumn(
+    context: NcContext,
+    columnId: string,
+    ncMeta = Noco.ncMeta,
+  ) {
+    for (const [colOptionTableName, cacheScopeName] of [
+      [MetaTable.COL_ROLLUP, CacheScope.COL_ROLLUP],
+      [MetaTable.COL_LOOKUP, CacheScope.COL_LOOKUP],
+      [MetaTable.COL_RELATIONS, CacheScope.COL_RELATION],
+      [MetaTable.COL_SELECT_OPTIONS, CacheScope.COL_SELECT_OPTION],
+      [MetaTable.COL_FORMULA, CacheScope.COL_FORMULA],
+      [MetaTable.COL_BUTTON, CacheScope.COL_BUTTON],
+      [MetaTable.COL_QRCODE, CacheScope.COL_QRCODE],
+      [MetaTable.COL_BARCODE, CacheScope.COL_BARCODE],
+      [MetaTable.COL_LONG_TEXT, CacheScope.COL_LONG_TEXT],
+    ]) {
+      await ncMeta.metaDelete(
+        context.workspace_id,
+        context.base_id,
+        colOptionTableName,
+        { fk_column_id: columnId },
+      );
+      await NocoCache.deepDel(
+        context,
+        `${cacheScopeName}:${columnId}`,
+        CacheDelDirection.CHILD_TO_PARENT,
+      );
+    }
+  }
+
   static async update(
     context: NcContext,
     colId: string,
@@ -1330,10 +1658,81 @@ export default class Column<T = any> implements ColumnType {
     ncMeta = Noco.ncMeta,
     skipFormulaInvalidate = false,
   ) {
+    return this.update2(
+      context,
+      { colId, column, skipFormulaInvalidate },
+      ncMeta,
+    );
+  }
+
+  static async update2(
+    context: NcContext,
+    param: {
+      colId: string;
+      column: Partial<Column> & Partial<Pick<ColumnReqType, 'column_order'>>;
+      skipFormulaInvalidate?: boolean;
+      isSimpleUpdate?: boolean;
+    },
+    ncMeta = Noco.ncMeta,
+  ) {
+    const { colId, column, skipFormulaInvalidate = false } = param;
+
+    // Simple update path: only title/description — persist and clear cache
+    if (param.isSimpleUpdate) {
+      const oldCol = await Column.get(context, { colId }, ncMeta);
+      if (!oldCol) NcError.get(context).fieldNotFound(colId);
+
+      const updateObj = extractProps(column, [
+        'title',
+        'description',
+        'readonly',
+      ]);
+
+      await ncMeta.metaUpdate(
+        context.workspace_id,
+        context.base_id,
+        MetaTable.COLUMNS,
+        updateObj,
+        colId,
+      );
+
+      await NocoCache.update(
+        context,
+        `${CacheScope.COLUMN}:${colId}`,
+        updateObj,
+      );
+
+      // clear single query cache for the column's model
+      await View.clearSingleQueryCache(
+        context,
+        oldCol.fk_model_id,
+        null,
+        ncMeta,
+      );
+
+      // title/description are part of the EE base schema snapshot
+      cleanBaseSchemaCacheForBase(context.base_id).catch(() => {
+        logger.error('Failed to clean base schema cache');
+      });
+
+      return this.get(context, { colId }, ncMeta);
+    }
+
     const oldCol = await Column.get(context, { colId }, ncMeta);
+
+    // Column.get returns null for a missing or soft-deleted column.
+    if (!oldCol) NcError.get(context).fieldNotFound(colId);
+
+    // insertColOption() dispatches on the incoming uidt, so without one the
+    // delete below would drop colOptions it can never rebuild. Same `||`
+    // fallback as that dispatch.
+    const incomingUidt =
+      column.uidt || (column as { ui_data_type?: UITypes }).ui_data_type;
+
     const requiredColAvail =
-      !requiredColumnsToRecreate[oldCol.uidt] ||
-      requiredColumnsToRecreate[oldCol.uidt].every((k) => column[k]);
+      !!incomingUidt &&
+      (!requiredColumnsToRecreate[oldCol.uidt] ||
+        requiredColumnsToRecreate[oldCol.uidt].every((k) => column[k]));
 
     if (requiredColAvail) {
       switch (oldCol.uidt) {
@@ -1349,6 +1748,7 @@ export default class Column<T = any> implements ColumnType {
             },
           );
           await NocoCache.deepDel(
+            context,
             `${CacheScope.COL_LOOKUP}:${colId}`,
             CacheDelDirection.CHILD_TO_PARENT,
           );
@@ -1364,6 +1764,7 @@ export default class Column<T = any> implements ColumnType {
             },
           );
           await NocoCache.deepDel(
+            context,
             `${CacheScope.COL_ROLLUP}:${colId}`,
             CacheDelDirection.CHILD_TO_PARENT,
           );
@@ -1381,6 +1782,7 @@ export default class Column<T = any> implements ColumnType {
             },
           );
           await NocoCache.deepDel(
+            context,
             `${CacheScope.COL_RELATION}:${colId}`,
             CacheDelDirection.CHILD_TO_PARENT,
           );
@@ -1397,6 +1799,7 @@ export default class Column<T = any> implements ColumnType {
           );
 
           await NocoCache.deepDel(
+            context,
             `${CacheScope.COL_FORMULA}:${colId}`,
             CacheDelDirection.CHILD_TO_PARENT,
           );
@@ -1404,6 +1807,15 @@ export default class Column<T = any> implements ColumnType {
         }
 
         case UITypes.Button: {
+          // Visibility-condition filters are keyed on the (stable) column id, so
+          // they survive this colOption rebuild. Only wipe them when the column
+          // is being converted away from Button — otherwise the delta-based
+          // filter CRUD in the column-update service (applyFilterCrud) would drop
+          // every filter that wasn't re-sent with a create/update/delete status.
+          if (incomingUidt !== UITypes.Button) {
+            await Filter.deleteAllByButtonColumn(context, colId, ncMeta);
+          }
+
           await ncMeta.metaDelete(
             context.workspace_id,
             context.base_id,
@@ -1414,6 +1826,7 @@ export default class Column<T = any> implements ColumnType {
           );
 
           await NocoCache.deepDel(
+            context,
             `${CacheScope.COL_BUTTON}:${colId}`,
             CacheDelDirection.CHILD_TO_PARENT,
           );
@@ -1431,6 +1844,7 @@ export default class Column<T = any> implements ColumnType {
           );
 
           await NocoCache.deepDel(
+            context,
             `${CacheScope.COL_QRCODE}:${colId}`,
             CacheDelDirection.CHILD_TO_PARENT,
           );
@@ -1448,6 +1862,7 @@ export default class Column<T = any> implements ColumnType {
           );
 
           await NocoCache.deepDel(
+            context,
             `${CacheScope.COL_BARCODE}:${colId}`,
             CacheDelDirection.CHILD_TO_PARENT,
           );
@@ -1466,6 +1881,7 @@ export default class Column<T = any> implements ColumnType {
           );
 
           await NocoCache.deepDel(
+            context,
             `${CacheScope.COL_SELECT_OPTION}:${colId}:list`,
             CacheDelDirection.PARENT_TO_CHILD,
           );
@@ -1483,6 +1899,7 @@ export default class Column<T = any> implements ColumnType {
           );
 
           await NocoCache.deepDel(
+            context,
             `${CacheScope.COL_LONG_TEXT}:${colId}`,
             CacheDelDirection.CHILD_TO_PARENT,
           );
@@ -1517,6 +1934,7 @@ export default class Column<T = any> implements ColumnType {
       'system',
       'validate',
       'meta',
+      'internal_meta', // Internal field for constraint metadata (not exposed via API)
       'readonly',
     ]);
 
@@ -1527,7 +1945,12 @@ export default class Column<T = any> implements ColumnType {
     }
 
     // get qr code columns and delete if target type is not supported by QR code column type
-    if (!AllowedColumnTypesForQrAndBarcodes.includes(updateObj.uidt)) {
+    // An absent uidt means "type unchanged", not "unsupported" — without the
+    // guard a description-only update drops every dependent QR/Barcode column.
+    if (
+      updateObj.uidt &&
+      !AllowedColumnTypesForQrAndBarcodes.includes(updateObj.uidt)
+    ) {
       const qrCodeCols = await ncMeta.metaList2(
         context.workspace_id,
         context.base_id,
@@ -1559,227 +1982,99 @@ export default class Column<T = any> implements ColumnType {
       const viewColumn = (
         await View.getColumns(context, column.column_order.view_id, ncMeta)
       ).find((col) => col.fk_column_id === column.id);
-      await View.updateColumn(
-        context,
-        column.column_order.view_id,
-        viewColumn.id,
-        {
-          order: column.column_order.order,
-        },
-        ncMeta,
+      // viewColumn can be undefined when column_order.view_id references a
+      // deleted view, or when this column has no row in that view's columns
+      // table. Skip the order update silently — there's nothing to update.
+      if (viewColumn) {
+        await View.updateColumn(
+          context,
+          column.column_order.view_id,
+          viewColumn.id,
+          {
+            order: column.column_order.order,
+          },
+          ncMeta,
+        );
+      }
+    }
+
+    if (updateObj.internal_meta !== undefined) {
+      updateObj.internal_meta = withAttachmentCleanupMark(
+        updateObj.internal_meta,
+        oldCol.internal_meta?.attachment_cleanup_pending,
       );
     }
 
+    // Validate internal_meta if present
     if (
-      column.uidt &&
-      oldCol.uidt === UITypes.Attachment &&
-      oldCol.uidt !== column.uidt
+      updateObj.internal_meta &&
+      typeof updateObj.internal_meta === 'object'
     ) {
-      // Set Gallery & Kanban view `fk_cover_image_col_id` value to null
-      await Column.deleteCoverImageColumnId(context, colId, ncMeta);
+      const { validateColumnInternalMeta } = await import(
+        '~/types/column-internal-meta'
+      );
+      validateColumnInternalMeta(updateObj.internal_meta);
     }
 
-    // set meta
+    // set meta and internal_meta (internal_meta is internal, not exposed via API)
     await ncMeta.metaUpdate(
       context.workspace_id,
       context.base_id,
       MetaTable.COLUMNS,
-      prepareForDb(updateObj),
+      prepareForDb(updateObj, ['meta', 'internal_meta']),
       colId,
     );
 
     await NocoCache.update(
+      context,
       `${CacheScope.COLUMN}:${colId}`,
-      prepareForResponse(updateObj),
+      prepareForResponse(updateObj, ['meta', 'internal_meta']),
     );
 
     // insert new col options only if existing colOption meta is deleted
-    if (requiredColAvail)
+    if (requiredColAvail) {
       await this.insertColOption(context, column, colId, ncMeta);
+    }
 
     // on column update, delete any optimised single query cache
     await View.clearSingleQueryCache(context, oldCol.fk_model_id, null, ncMeta);
 
     const updatedColumn = await Column.get(context, { colId }, ncMeta);
     if (!skipFormulaInvalidate) {
-      // invalidate formula/button parsed-tree in which current column is used
-      // whenever a new request comes for that formula, it will be populated again
-      getFormulasReferredTheColumn(
+      // reset the trees of formulas/buttons over this column, in this table
+      // and in others, and of those over them: a tree carries types read from
+      // the trees it references
+      // (awaited: the dependency handlers that run next re-derive these trees)
+      await Column.resetDependentFormulaTrees(
         context,
-        {
-          column: updatedColumn,
-          columns: await Column.list(
-            context,
-            { fk_model_id: oldCol.fk_model_id },
-            ncMeta,
-          ),
-        },
+        updatedColumn,
         ncMeta,
-      )
-        .then(async (formulas) => {
-          for (const formula of formulas) {
-            if (formula.uidt === UITypes.Formula) {
-              await FormulaColumn.update(
-                context,
-                formula.id,
-                {
-                  parsed_tree: null,
-                },
-                ncMeta,
-              );
-            } else if (formula.uidt === UITypes.Button) {
-              await ButtonColumn.update(
-                context,
-                formula.id,
-                {
-                  parsed_tree: null,
-                },
-                ncMeta,
-              );
-            }
-          }
-        })
-        // ignore the error and continue, if formula/button is no longer valid it will be captured in the next run
-        .catch((err) => {
-          logger.error(err);
-        });
+      ).catch((err) => {
+        // a formula that no longer fits reports that on its next read
+        logger.error(err);
+      });
     }
 
-    const refTableIds = new Set<string>();
-
-    // clear any related table cache if updating a FK column
-    {
-      // Get LTAR columns in which current column is referenced as foreign key
-      const ltarColumns = await ncMeta.metaList2(
-        context.workspace_id,
-        context.base_id,
-        MetaTable.COL_RELATIONS,
-        {
-          xcCondition: {
-            _and: [
-              {
-                _or: [
-                  { fk_child_column_id: { eq: colId } },
-                  { fk_parent_column_id: { eq: colId } },
-                  { fk_mm_child_column_id: { eq: colId } },
-                  { fk_mm_parent_column_id: { eq: colId } },
-                ],
-              },
-              {
-                fk_related_model_id: { neq: oldCol.fk_model_id },
-              },
-            ],
-          },
-        },
+    // Other models' compiled single-query SQL can embed this column (via FK,
+    // Lookup, or Rollup). A physical column RENAME changes the column name baked
+    // into that SQL — including for transitive multi-hop Lookup/Rollup chains —
+    // so walk the full dependency graph. Non-rename updates can't have stale
+    // transitive referrers, so the cheap one-hop scan is enough.
+    if (oldCol.column_name !== updatedColumn.column_name) {
+      await clearSingleQueryCacheForRenamedColumnReferences(
+        context,
+        oldCol,
+        ncMeta,
       );
-
-      for (const linkCol of ltarColumns) {
-        refTableIds.add((linkCol as LinksColumn).fk_related_model_id);
-      }
-    }
-
-    const relationColIds = new Set<string>();
-
-    // get LTAR relation columns
-    {
-      if (oldCol.pv) {
-        // Get LTAR columns in which current column is referenced as foreign key
-        const ltarColumns = await ncMeta.metaList2(
-          context.workspace_id,
-          context.base_id,
-          MetaTable.COL_RELATIONS,
-          {
-            xcCondition: {
-              _and: [
-                {
-                  fk_related_model_id: { eq: oldCol.fk_model_id },
-                },
-              ],
-            },
-          },
-        );
-
-        for (const ltarCol of ltarColumns) {
-          relationColIds.add(ltarCol.fk_column_id);
-        }
-      }
-    }
-
-    // get LTAR/Links relation column id of Lookup
-    {
-      const lkColumns = await ncMeta.metaList2(
-        context.workspace_id,
-        context.base_id,
-        MetaTable.COL_LOOKUP,
-        {
-          xcCondition: {
-            _and: [
-              {
-                fk_lookup_column_id: { eq: oldCol.id },
-              },
-            ],
-          },
-        },
-      );
-
-      for (const lkCol of lkColumns) {
-        relationColIds.add((lkCol as LookupType).fk_relation_column_id);
-      }
-    }
-
-    // get LTAR/Links relation column id of Rollup
-    {
-      const rlColumns = await ncMeta.metaList2(
-        context.workspace_id,
-        context.base_id,
-        MetaTable.COL_ROLLUP,
-        {
-          xcCondition: {
-            _and: [
-              {
-                fk_rollup_column_id: { eq: oldCol.id },
-              },
-            ],
-          },
-        },
-      );
-
-      for (const rlCol of rlColumns) {
-        relationColIds.add((rlCol as LookupType).fk_relation_column_id);
-      }
-    }
-
-    if (relationColIds.size > 0) {
-      const ltarColumns = await ncMeta.metaList2(
-        context.workspace_id,
-        context.base_id,
-        MetaTable.COLUMNS,
-        {
-          xcCondition: {
-            _and: [
-              {
-                id: { in: [...relationColIds] },
-              },
-            ],
-          },
-        },
-      );
-
-      for (const linkCol of ltarColumns) {
-        refTableIds.add(linkCol.fk_model_id);
-      }
-    }
-
-    // remove self link
-    refTableIds.delete(oldCol.fk_model_id);
-
-    for (const modelId of [...refTableIds]) {
-      await View.clearSingleQueryCache(context, modelId, null, ncMeta);
+    } else {
+      await clearSingleQueryCacheForColumnReferences(context, oldCol, ncMeta);
     }
 
     cleanBaseSchemaCacheForBase(context.base_id).catch(() => {
       logger.error('Failed to clean base schema cache');
     });
+
+    return this.get(context, { colId }, ncMeta);
   }
 
   static async updateCustomIndexName(
@@ -1798,7 +2093,7 @@ export default class Column<T = any> implements ColumnType {
       colId,
     );
 
-    await NocoCache.update(`${CacheScope.COLUMN}:${colId}`, {
+    await NocoCache.update(context, `${CacheScope.COLUMN}:${colId}`, {
       custom_index_name: customIndexName,
     });
   }
@@ -1866,10 +2161,14 @@ export default class Column<T = any> implements ColumnType {
     );
     // update the caches to reflect new columns
     await NocoCache.update(
+      context,
       `${CacheScope.COLUMN}:${formulaColumn.id}`,
       prepareForResponse(updateObj),
     );
-    await NocoCache.del(`${CacheScope.COLUMN}:${destinationColumn.id}`);
+    await NocoCache.del(
+      context,
+      `${CacheScope.COLUMN}:${destinationColumn.id}`,
+    );
   }
 
   static async updateAlias(
@@ -1889,7 +2188,7 @@ export default class Column<T = any> implements ColumnType {
       colId,
     );
 
-    await NocoCache.update(`${CacheScope.COLUMN}:${colId}`, { title });
+    await NocoCache.update(context, `${CacheScope.COLUMN}:${colId}`, { title });
 
     const column = await Column.get(context, { colId }, ncMeta);
 
@@ -1904,8 +2203,8 @@ export default class Column<T = any> implements ColumnType {
     return null;
   }
 
-  async delete(context: NcContext, ncMeta = Noco.ncMeta) {
-    return await Column.delete(context, this.id, ncMeta);
+  async delete(ncMeta = Noco.ncMeta) {
+    return await Column.delete(this.context, this.id, ncMeta);
   }
 
   static async checkTitleAvailable(
@@ -1917,6 +2216,8 @@ export default class Column<T = any> implements ColumnType {
     }: { column_name; fk_model_id; exclude_id? },
     ncMeta = Noco.ncMeta,
   ) {
+    // Physical column_name must be unique including soft-deleted columns
+    // (the physical DB column still exists even when trashed)
     return !(await ncMeta.metaGet2(
       context.workspace_id,
       context.base_id,
@@ -1944,7 +2245,13 @@ export default class Column<T = any> implements ColumnType {
         fk_model_id,
       },
       null,
-      exclude_id && { id: { neq: exclude_id } },
+      {
+        _and: [
+          ...(exclude_id ? [{ id: { neq: exclude_id } }] : []),
+          // Exclude soft-deleted columns from uniqueness check
+          { _or: [{ deleted: { eq: false } }, { deleted: { eq: null } }] },
+        ],
+      },
     ));
   }
 
@@ -1965,7 +2272,9 @@ export default class Column<T = any> implements ColumnType {
       colId,
     );
 
-    await NocoCache.update(`${CacheScope.COLUMN}:${colId}`, { system });
+    await NocoCache.update(context, `${CacheScope.COLUMN}:${colId}`, {
+      system,
+    });
   }
 
   static getMaxColumnNameLength(sqlClientType: string) {
@@ -1975,6 +2284,14 @@ export default class Column<T = any> implements ColumnType {
       fieldLengthLimit = 64;
     } else if (sqlClientType === 'pg') {
       fieldLengthLimit = 59;
+    } else if (sqlClientType === 'mssql') {
+      // T-SQL identifiers map to sysname (nvarchar(128)); 128 is the hard
+      // cap. Without this branch the validator passes 129–255 char names
+      // that knex then fails to CREATE/ALTER.
+      fieldLengthLimit = 128;
+    } else if (sqlClientType === 'oracledb') {
+      // Oracle 12.2+ identifiers cap at 128 bytes.
+      fieldLengthLimit = 128;
     }
     return fieldLengthLimit;
   }
@@ -1994,8 +2311,45 @@ export default class Column<T = any> implements ColumnType {
     );
 
     await NocoCache.update(
+      context,
       `${CacheScope.COLUMN}:${colId}`,
       prepareForResponse({ meta }),
+    );
+
+    // Meta is baked into the compiled single-query plans (this model and any
+    // Lookup/Rollup referrer) and into the EE base schema snapshot.
+    const col = await Column.get(context, { colId }, ncMeta);
+    await View.clearSingleQueryCache(context, col.fk_model_id, null, ncMeta);
+    await clearSingleQueryCacheForColumnReferences(context, col, ncMeta);
+
+    cleanBaseSchemaCacheForBase(context.base_id).catch(() => {
+      logger.error('Failed to clean base schema cache');
+    });
+  }
+
+  static async setAttachmentCleanupPending(
+    context: NcContext,
+    { colId, pending }: { colId: string; pending: boolean },
+    ncMeta = Noco.ncMeta,
+  ) {
+    const column = await Column.get(context, { colId }, ncMeta);
+    if (!column) NcError.get(context).fieldNotFound(colId);
+
+    const internal_meta = withAttachmentCleanupMark(
+      column.internal_meta,
+      pending,
+    );
+    await ncMeta.metaUpdate(
+      context.workspace_id,
+      context.base_id,
+      MetaTable.COLUMNS,
+      prepareForDb({ internal_meta }, 'internal_meta'),
+      colId,
+    );
+    await NocoCache.update(
+      context,
+      `${CacheScope.COLUMN}:${colId}`,
+      prepareForResponse({ internal_meta }, 'internal_meta'),
     );
   }
 
@@ -2013,7 +2367,9 @@ export default class Column<T = any> implements ColumnType {
       colId,
     );
 
-    await NocoCache.update(`${CacheScope.COLUMN}:${colId}`, { validate });
+    await NocoCache.update(context, `${CacheScope.COLUMN}:${colId}`, {
+      validate,
+    });
   }
 
   static async updateTargetView(
@@ -2033,9 +2389,89 @@ export default class Column<T = any> implements ColumnType {
       },
     );
 
-    await NocoCache.update(`${CacheScope.COL_RELATION}:${colId}`, {
+    await NocoCache.update(context, `${CacheScope.COL_RELATION}:${colId}`, {
       fk_target_view_id,
     });
+  }
+
+  static async updateDisplayValueColumn(
+    context: NcContext,
+    {
+      colId,
+      fk_display_value_column_id,
+    }: { colId: string; fk_display_value_column_id: string | null },
+    ncMeta = Noco.ncMeta,
+  ) {
+    await ncMeta.metaUpdate(
+      context.workspace_id,
+      context.base_id,
+      MetaTable.COL_RELATIONS,
+      {
+        fk_display_value_column_id,
+      },
+      {
+        fk_column_id: colId,
+      },
+    );
+
+    await NocoCache.update(context, `${CacheScope.COL_RELATION}:${colId}`, {
+      fk_display_value_column_id,
+    });
+  }
+
+  // Clear fk_display_value_column_id on every LTAR row that points at `colId`.
+  // Direct knex (not metaList2) catches cross-base LTAR references; scoped by
+  // fk_workspace_id for tenant safety. The lookup is backed by the
+  // nc_col_relations_v2_fk_display_value_column_id_index added in
+  // nc_202605050000_ltar_display_value_column.
+  static async clearDisplayValueColumnReferences(
+    context: NcContext,
+    colId: string,
+    ncMeta = Noco.ncMeta,
+  ) {
+    const links = await ncMeta
+      .knex(MetaTable.COL_RELATIONS)
+      .select('fk_column_id', 'base_id', 'fk_workspace_id')
+      .where({
+        fk_display_value_column_id: colId,
+        fk_workspace_id: context.workspace_id,
+      });
+
+    for (const link of links) {
+      const linkContext = {
+        ...context,
+        workspace_id: link.fk_workspace_id,
+        base_id: link.base_id,
+      };
+      await Column.updateDisplayValueColumn(
+        linkContext,
+        {
+          colId: link.fk_column_id,
+          fk_display_value_column_id: null,
+        },
+        ncMeta,
+      );
+      // A display value link's compiled reads embedded the override; so do its referrers'
+      const owner = await ncMeta.metaGet2(
+        linkContext.workspace_id,
+        linkContext.base_id,
+        MetaTable.COLUMNS,
+        link.fk_column_id,
+      );
+      if (owner?.pv) {
+        await View.clearSingleQueryCache(
+          linkContext,
+          owner.fk_model_id,
+          null,
+          ncMeta,
+        );
+        await clearSingleQueryCacheForReferencingModels(
+          linkContext,
+          owner.fk_model_id,
+          ncMeta,
+        );
+      }
+    }
   }
 
   static async bulkInsert(
@@ -2052,9 +2488,24 @@ export default class Column<T = any> implements ColumnType {
     const columns = [];
 
     // add fk_model_id
-    for (const column of param.columns) {
+    const inReplay = isReplay();
+    const sandboxColumnIds = inReplay
+      ? getReplay('sandboxColumnIds')
+      : undefined;
+    const presetIds = param.columns.map(
+      (column) =>
+        (inReplay && column.id) ||
+        sandboxColumnIds?.[column.column_name] ||
+        sandboxColumnIds?.[column.title],
+    );
+    const newIds = await ncMeta.genNanoids(
+      MetaTable.COLUMNS,
+      presetIds.filter((id) => !id).length,
+    );
+    let nextId = 0;
+    for (const [i, column] of param.columns.entries()) {
       // pre-populate column meta to use while inserting colOptions
-      const id = await ncMeta.genNanoid(MetaTable.COLUMNS);
+      const id = presetIds[i] || newIds[nextId++];
       const colWithId = {
         ...column,
         id,
@@ -2094,11 +2545,27 @@ export default class Column<T = any> implements ColumnType {
         'source_id',
         'system',
         'meta',
+        'internal_meta',
         'readonly',
       ]);
 
       if (column.meta && typeof column.meta === 'object') {
         insertObj.meta = JSON.stringify(column.meta);
+      }
+
+      if (insertObj.internal_meta) {
+        insertObj.internal_meta = withAttachmentCleanupMark(
+          insertObj.internal_meta,
+          false,
+        );
+      }
+
+      if (
+        insertObj.internal_meta &&
+        typeof insertObj.internal_meta === 'object'
+      ) {
+        validateColumnInternalMeta(insertObj.internal_meta);
+        insertObj.internal_meta = JSON.stringify(insertObj.internal_meta);
       }
 
       if (column.validate) {
@@ -2160,6 +2627,8 @@ export default class Column<T = any> implements ColumnType {
 
             fk_rollup_column_id: column.fk_rollup_column_id,
             rollup_function: column.rollup_function,
+            rollup_formula: column.rollup_formula,
+            parsed_tree: stringifyMetaProp(column, 'parsed_tree', null),
           });
           break;
         }
@@ -2172,9 +2641,13 @@ export default class Column<T = any> implements ColumnType {
             fk_child_column_id: column.fk_child_column_id,
             fk_parent_column_id: column.fk_parent_column_id,
 
+            fk_display_value_column_id: column.fk_display_value_column_id,
+
             fk_mm_model_id: column.fk_mm_model_id,
             fk_mm_child_column_id: column.fk_mm_child_column_id,
             fk_mm_parent_column_id: column.fk_mm_parent_column_id,
+            fk_mm_child_order_column_id: column.fk_mm_child_order_column_id,
+            fk_mm_parent_order_column_id: column.fk_mm_parent_order_column_id,
 
             ur: column.ur,
             dr: column.dr,
@@ -2359,65 +2832,5 @@ export default class Column<T = any> implements ColumnType {
           break;
       }
     }
-  }
-
-  private static async deleteCoverImageColumnId(
-    context: NcContext,
-    id: string,
-    ncMeta = Noco.ncMeta,
-  ) {
-    const promises = [];
-
-    // Gallery views
-    const galleryViews: GalleryView[] = await ncMeta.metaList2(
-      context.workspace_id,
-      context.base_id,
-      MetaTable.GALLERY_VIEW,
-      {
-        condition: {
-          fk_cover_image_col_id: id,
-        },
-      },
-    );
-
-    for (const galleryView of galleryViews) {
-      promises.push(
-        GalleryView.update(
-          context,
-          galleryView.fk_view_id,
-          {
-            fk_cover_image_col_id: null,
-          },
-          ncMeta,
-        ),
-      );
-    }
-
-    // Kanban views
-    const kanbanViews: KanbanView[] = await ncMeta.metaList2(
-      context.workspace_id,
-      context.base_id,
-      MetaTable.KANBAN_VIEW,
-      {
-        condition: {
-          fk_cover_image_col_id: id,
-        },
-      },
-    );
-
-    for (const kanbanView of kanbanViews) {
-      promises.push(
-        KanbanView.update(
-          context,
-          kanbanView.fk_view_id,
-          {
-            fk_cover_image_col_id: null,
-          },
-          ncMeta,
-        ),
-      );
-    }
-
-    await Promise.all(promises);
   }
 }

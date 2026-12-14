@@ -1,4 +1,6 @@
 import type { UserType } from 'nocodb-sdk'
+import { decode as decodeHtmlEntities } from 'html-entities'
+import { imgTagsToMarkdown } from '~/helpers/tiptap-markdown/util/imgTag'
 
 type MarkdownStyle = 'bold' | 'italic' | 'underline' | 'strikethrough' | 'link' | 'mention'
 
@@ -24,7 +26,10 @@ export interface Marker {
 
 const markers: Marker[] = [
   { open: '**', close: '**', style: 'bold' },
+  // '*' must come after '**' so '**bold**' resolves to bold, not italic-italic.
+  { open: '*', close: '*', style: 'italic' },
   { open: '_', close: '_', style: 'italic' },
+  { open: '~~', close: '~~', style: 'strikethrough' },
   { open: '<u>', close: '</u>', style: 'underline' },
   { open: '<s>', close: '</s>', style: 'strikethrough' },
   {
@@ -63,7 +68,11 @@ const markers: Marker[] = [
 
         activeStyles.push('link')
 
-        return { tokens: [{ styles: activeStyles, value: mergedText, url }], newIndex: index }
+        // markdown-it also decodes entities in link destinations (`&amp;` -> `&`)
+        return {
+          tokens: [{ styles: activeStyles, value: mergedText, url: decodeHtmlEntities(url, { scope: 'strict' }) }],
+          newIndex: index,
+        }
       } else {
         return {
           tokens: [{ styles: activeStyles, value: `[${linkTextTokens.map((t) => t.value).join('')}]` }],
@@ -96,7 +105,7 @@ const markers: Marker[] = [
 
       const newStyles: MarkdownStyle[] = [...activeStyles, 'mention']
 
-      const displayValue = displayName && displayName.length > 0 ? displayName : email
+      const displayValue = extractUserDisplayNameOrEmail({ display_name: displayName, email })
 
       return {
         tokens: [
@@ -128,7 +137,11 @@ function parseTokens(
 
   const flushText = () => {
     if (currentText) {
-      tokens.push({ styles: [...activeStyles], value: currentText })
+      // markdown-it (used by the DOM/expand renderer) decodes HTML character
+      // references such as `&#39;` -> `'` in text. Mirror that here so the
+      // canvas grid preview doesn't show raw entities for rich-mode values.
+      // `scope: 'strict'` requires the trailing `;`, same as CommonMark/markdown-it.
+      tokens.push({ styles: [...activeStyles], value: decodeHtmlEntities(currentText, { scope: 'strict' }) })
       currentText = ''
     }
   }
@@ -206,8 +219,71 @@ const blockMarkers: BlockMarker[] = [
   { open: '- ', type: 'list-item' },
   { open: '* ', type: 'list-item' },
   { open: '+ ', type: 'list-item' },
-  { open: /\d+\. /, type: 'numbered-list-item' },
+  { open: /^\d+\. /, type: 'numbered-list-item' },
 ]
+
+const tableRowRegex = /^\s*\|.*\|\s*$/
+
+const tableDelimiterCellRegex = /^\s*:?-+:?\s*$/
+
+const isTableRow = (line: string) => tableRowRegex.test(line)
+
+/** Split on unescaped pipes, as GFM does (inline code included). */
+const splitTableRow = (line: string): string[] => {
+  const cells: string[] = []
+  let current = ''
+
+  const body = line.trim().slice(1, -1)
+  for (let i = 0; i < body.length; i++) {
+    const char = body[i]!
+    if (char === '\\' && body[i + 1] === '|') {
+      // The cell text holds a plain pipe, as GFM does; a mention's `id|email|name` needs it bare
+      current += '|'
+      i++
+      continue
+    }
+    if (char === '|') {
+      cells.push(current)
+      current = ''
+      continue
+    }
+    current += char
+  }
+  cells.push(current)
+
+  return cells.map((cell) => cell.trim())
+}
+
+const isTableDelimiterRow = (line: string) =>
+  isTableRow(line) && splitTableRow(line).every((cell) => tableDelimiterCellRegex.test(cell))
+
+/** A table row as one line: cells split by a gap and a bar, the header row in bold. */
+const tableRowTokens = (
+  line: string,
+  isHeader: boolean,
+  options?: {
+    users?: Partial<UserType | User>[]
+    currentUser?: Partial<UserType | User> | null
+  },
+): Token[] => {
+  const tokens: Token[] = []
+
+  splitTableRow(line).forEach((cell, index) => {
+    if (index) tokens.push({ styles: [], value: '  |  ' })
+
+    const cellTokens = tokenizeLine(cell.replace(/<br\s*\/?>/gi, ' '), options)
+    tokens.push(
+      ...(isHeader
+        ? cellTokens.map((token) => ({
+            ...token,
+            styles: token.styles.includes('bold') ? token.styles : [...token.styles, 'bold' as MarkdownStyle],
+          }))
+        : cellTokens),
+    )
+  })
+
+  return tokens
+}
 
 export const parseMarkdown = (
   text: string,
@@ -216,12 +292,30 @@ export const parseMarkdown = (
     currentUser?: Partial<UserType | User> | null
   },
 ): Block[] => {
-  const lines = text.split('\n')
+  // Whole text at once, so lines inside a code fence are known
+  const lines = imgTagsToMarkdown(text).split('\n')
   const blocks: Block[] = []
   const { users = [], currentUser = null } = options || {}
 
-  for (const line of lines) {
-    if (!line.trim()) continue
+  // A table is a header row, a delimiter row, then rows up to the first line that isn't one
+  let inTable = false
+
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i]!
+    if (!line.trim()) {
+      inTable = false
+      continue
+    }
+
+    const isHeader = isTableRow(line) && !!lines[i + 1] && isTableDelimiterRow(lines[i + 1]!)
+    inTable = isHeader || (inTable && isTableRow(line))
+
+    if (inTable) {
+      if (!isHeader && isTableDelimiterRow(line)) continue
+
+      blocks.push({ type: 'paragraph', tokens: tableRowTokens(line, isHeader, options) })
+      continue
+    }
 
     const customProps: Record<string, any> = {}
     let blockType: BlockType = 'paragraph'
@@ -271,6 +365,12 @@ export const getFontForToken = (
 ): string => {
   const { baseFontSize, fontFamily } = props
 
+  // Callers may pass a full font shorthand (e.g. '500 13px Inter') instead of
+  // just a family name. Strip any leading weight + size so the recombined
+  // string below stays a valid CSS font shorthand — otherwise canvas silently
+  // rejects the assignment and bold/italic never apply.
+  const familyOnly = fontFamily.replace(/^(?:\d+\s+)?\d+(?:\.\d+)?(?:px|pt|em|rem)\s+/, '')
+
   const fontParts: string[] = []
   const fontSize = baseFontSize
 
@@ -283,7 +383,7 @@ export const getFontForToken = (
   }
 
   fontParts.push(`${fontSize}px`)
-  fontParts.push(fontFamily)
+  fontParts.push(familyOnly)
   return fontParts.join(' ')
 }
 
@@ -300,7 +400,7 @@ function updateMentionsWithUserData(
       if (foundUser) {
         return {
           ...token,
-          value: `${foundUser.display_name || foundUser.email || id}`,
+          value: `${extractUserDisplayNameOrEmail(foundUser) || id}`,
           mentionData: {
             ...token.mentionData,
             email: foundUser.email,

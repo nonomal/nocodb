@@ -1,63 +1,85 @@
-<h1 align="center" style="border-bottom: none">
-    <b>
-        <a href="https://www.nocodb.com">NocoDB </a><br>
-    </b>
-    ✨ Airtable 的开源替代品 ✨ <br>
-</h1>
 <p align="center">
-将 MySQL、PostgreSQL、SQL Server、SQLite 或 MariaDB 转换为智能电子表格。
+  <a href="https://www.nocodb.com">
+    <img src="../assets/banner.png" alt="NocoDB：构建支撑业务运转的软件。数据库、内部应用、自动化与 AI 智能体。">
+  </a>
 </p>
-<div align="center">
 
-[![Build Status](https://travis-ci.org/dwyl/esta.svg?branch=master)](https://travis-ci.com/github/NocoDB/NocoDB)
-[![Node version](https://img.shields.io/badge/node-%3E%3D%2014.18.0-brightgreen)](http://nodejs.org/download/)
-[![Conventional Commits](https://img.shields.io/badge/Conventional%20Commits-1.0.0-green.svg)](https://conventionalcommits.org)
-
-</div>
+<h1 align="center">NocoDB</h1>
 
 <p align="center">
-    <a href="http://www.nocodb.com"><b>官网</b></a> •
-    <a href="https://discord.gg/5RgZmkW"><b>Discord</b></a> •
+集数据库、内部应用、自动化与 AI 智能体于一体的无代码平台。<br>
+既可使用我们的云服务，也可部署在你自己的服务器上。
+</p>
+
+<p align="center">
+    <a href="https://www.nocodb.com"><b>官网</b></a> •
+    <a href="https://discord.gg/c7GEYrvFtT"><b>Discord</b></a> •
+    <a href="https://community.nocodb.com/"><b>社区</b></a> •
     <a href="https://twitter.com/nocodb"><b>Twitter</b></a> •
     <a href="https://www.reddit.com/r/NocoDB/"><b>Reddit</b></a> •
-    <a href="https://docs.nocodb.com/"><b>文档</b></a>
+    <a href="https://nocodb.com/docs"><b>文档</b></a>
 </p>
 
-![OpenSourceAirtableAlternative](https://user-images.githubusercontent.com/5435402/133762127-e94da292-a1c3-4458-b09a-02cd5b57be53.png)
+<p align="center"><a href="../../../README.md"><b>English</b></a> • <a href="README.md"><b>其他语言 »</b></a></p>
 
-<img src="https://static.scarf.sh/a.png?x-pxid=c12a77cc-855e-4602-8a0f-614b2d0da56a" />
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="../assets/grid-dark.webp">
+  <img src="../assets/grid.webp" alt="NocoDB 中的销售 CRM Base，正以网格视图展示商机">
+</picture>
 
-<p align="center">
-    <a href="https://www.producthunt.com/posts/nocodb?utm_source=badge-featured&utm_medium=badge&utm_souce=badge-nocodb" target="_blank"><img src="https://api.producthunt.com/widgets/embed-image/v1/featured.svg?post_id=297536&theme=dark" alt="NocoDB - 开源的 Airtable 替代品 | Product Hunt" style="width: 250px; height: 54px;" width="250" height="54" /></a>
-</p>
+# NocoDB 是什么？
 
-# 快速尝试
+大多数内部工具最初都只是一张电子表格，用着用着就不够用了。NocoDB 让团队一层一层地搭建出它的替代品：
 
+- **数据库。** 从一张表开始，与其他表建立关联，再用网格、看板、日历、画廊或表单等视图查看同一批记录。变的是视图，数据始终如一。
+- **内部应用。** 在数据表之上为实际使用者搭建页面和仪表盘，图表直接读取实时记录。
+- **自动化。** 由你决定每条记录该如何流转：Webhook、工作流和脚本替你处理繁琐的重复劳动。
+- **AI。** 用自然语言描述需求，NocoAI 就会为你创建数据表、工作流和仪表盘，执行任何破坏性操作前都会先征得你的同意。你自己的智能体也能通过内置的 MCP 服务器访问同一份数据。
 
-<img src="https://user-images.githubusercontent.com/35857179/163672964-00ef5d62-0434-447d-ac01-3ebb780099b9.png" width="520px"/>
+已经在用 PostgreSQL 或 MySQL？无需导入：直接连接数据库，在真实的表上构建。它依然是唯一的数据源。
 
-## Node 应用程序
+GitHub 上 65k Star，深受 40,000+ 家企业信赖。
 
-我们提供了一个简单的 NodeJS 应用程序以供入门。
+# 加入我们的社区
+
+<a href="https://discord.gg/c7GEYrvFtT" target="_blank">
+<img src="https://discordapp.com/api/guilds/661905455894888490/widget.png?style=banner3" alt="">
+</a>
+
+# 安装
+
+想免安装体验 NocoDB，可以[在 NocoDB Cloud 上免费开始使用](https://www.nocodb.com)。
+
+## 一条命令，部署到你的服务器
+
+Auto-upstall 可在 Linux 服务器上完成面向生产环境的 NocoDB 部署。如果尚未安装 Docker，它会自动安装，并生成一套包含 PostgreSQL 和 Redis 的 Docker Compose 配置。
 
 ```bash
-git clone https://github.com/nocodb/nocodb-seed
-cd nocodb-seed
-npm install
-npm start
+bash <(curl -sSL https://install.nocodb.com/noco.sh) --quick
 ```
 
-## Docker 部署
+这条命令无需任何交互，直接在 8080 端口启动 NocoDB。如需在自己的域名上启用 HTTPS，并使用可自动续期的 Let's Encrypt 证书：
 
 ```bash
-# 如果使用 SQLite 的话
+bash <(curl -sSL https://install.nocodb.com/noco.sh) --quick \
+  --domain=nocodb.example.com --acme-email=ops@example.com
+```
+
+去掉 `--quick`，安装程序会询问域名，以及是使用内置的 PostgreSQL 和 Redis 还是你已有的实例。之后再次运行同一条命令即可升级。脚本及其全部参数见 [docker-compose/1_Auto_Upstall](../../../docker-compose/1_Auto_Upstall)，适用于托管数据库、自定义证书和私有 CA 的现成 Compose 文件见 [docker-compose/examples](../../../docker-compose/examples)。
+
+## 使用 Docker 和 SQLite
+
+```bash
 docker run -d \
   --name noco \
   -v "$(pwd)"/nocodb:/usr/app/data/ \
   -p 8080:8080 \
   nocodb/nocodb:latest
+```
 
-# 如果使用 PostgreSQL 的话
+## 使用 Docker 和 PostgreSQL
+
+```bash
 docker run -d \
   --name noco \
   -v "$(pwd)"/nocodb:/usr/app/data/ \
@@ -65,160 +87,106 @@ docker run -d \
   -e NC_DB="pg://host.docker.internal:5432?u=root&p=password&d=d1" \
   -e NC_AUTH_JWT_SECRET="569a1821-0a93-45e8-87ab-eb857f20a010" \
   nocodb/nocodb:latest
-  ```
-
-> 你可以通过在 0.10.6 以上的版本中挂载 `/usr/app/data/` 来持久化数据，否则你的数据会在重新创建容器后完全丢失。
-
-> 如果你打算输入一些特殊字符，你可能需要在创建数据库时改变字符集和排序。请查看[MySQL Docker](https://github.com/nocodb/nocodb/issues/1340#issuecomment-1049481043)的例子。
-
-## Docker Compose
-
-我们在[这个目录](https://github.com/nocodb/nocodb/tree/master/docker-compose)下提供了不同的 docker-compose.yml 文件。下面是一些例子：
-
-```bash
-git clone https://github.com/nocodb/nocodb
-# 如果使用 PostgreSQL 的话
-cd nocodb/docker-compose/2_pg
 ```
 
-> 你可以通过在 0.10.6 以上的版本中挂载 `/usr/app/data/` 来持久化数据，否则你的数据会在重新创建容器后完全丢失。
+## 其他方式
 
-> 如果你打算输入一些特殊字符，你可能需要在创建数据库时改变字符集和排序。请查看[MySQL Docker Compose](https://github.com/nocodb/nocodb/issues/1313#issuecomment-1046625974)的例子。
+更多安装方式请参阅[我们的文档](https://nocodb.com/docs/self-hosting)
 
-# GUI
-
-点击 [http://localhost:8080/dashboard](http://localhost:8080/dashboard) 打开仪表盘。
-
-# 加入我们的社区
-
-<a href="https://discord.gg/5RgZmkW" target="_blank">
-<img src="https://discordapp.com/api/guilds/661905455894888490/widget.png?style=banner3" alt="">
-</a>
+> 在本地运行时，可通过以下地址访问 NocoDB：[http://localhost:8080/dashboard](http://localhost:8080/dashboard)
 
 # 截图
 
-![1](https://user-images.githubusercontent.com/86527202/136066713-5408634f-5469-40eb-94c9-7eafae5e179c.png)
-<br>
+<table>
+  <tr>
+    <td width="50%"><picture>  <source media="(prefers-color-scheme: dark)" srcset="../assets/kanban-dark.webp">  <img src="../assets/kanban.webp" alt="看板"></picture><br><b>看板</b></td>
+    <td width="50%"><picture>  <source media="(prefers-color-scheme: dark)" srcset="../assets/calendar-dark.webp">  <img src="../assets/calendar.webp" alt="日历"></picture><br><b>日历</b></td>
+  </tr>
+  <tr>
+    <td width="50%"><picture>  <source media="(prefers-color-scheme: dark)" srcset="../assets/gallery-dark.webp">  <img src="../assets/gallery.webp" alt="画廊"></picture><br><b>画廊</b></td>
+    <td width="50%"><picture>  <source media="(prefers-color-scheme: dark)" srcset="../assets/form-dark.webp">  <img src="../assets/form.webp" alt="表单"></picture><br><b>表单</b></td>
+  </tr>
+  <tr>
+    <td width="50%"><picture>  <source media="(prefers-color-scheme: dark)" srcset="../assets/dashboard-dark.webp">  <img src="../assets/dashboard.webp" alt="仪表盘"></picture><br><b>仪表盘</b></td>
+    <td width="50%"><picture>  <source media="(prefers-color-scheme: dark)" srcset="../assets/gantt-dark.webp">  <img src="../assets/gantt.webp" alt="甘特图"></picture><br><b>甘特图</b></td>
+  </tr>
+</table>
 
-![2](https://user-images.githubusercontent.com/86527202/168545293-b48a4237-8646-4f9a-a56b-56d5c55adc79.jpg)
-<br>
+# 功能特性
 
-![5](https://user-images.githubusercontent.com/86527202/136066734-3f25aecc-bb7e-4db7-81c4-00b368d799d3.png)
-<br>
+### 数据库
 
-![6](https://user-images.githubusercontent.com/86527202/168545527-3948125d-1640-4c07-ac80-15db9a85f66f.jpg)
-<br>
+- **视图。** 网格、画廊、表单、看板、日历、地图、列表、时间线和甘特图，每个视图都有独立的筛选、排序、分组和隐藏字段设置。可以锁定视图，也可以公开分享并按需设置密码。
+- **字段类型。** 文本、长文本与富文本、数字、货币、百分比、时长、评分、日期、单选与多选、附件、用户、复选框、邮箱、电话、URL、JSON、条形码和二维码。
+- **关联。** 跨表关联记录，再通过查找（Lookup）引用字段值，并用汇总（Rollup）和公式进行统计。
+- **计算字段。** 配有丰富函数库的公式、可打开 URL 或触发 Webhook 的按钮，以及每条记录的创建时间和最后修改时间。
+- **表格式编辑。** 复制粘贴单元格区域、拖拽填充、批量更新多条记录、撤销与重做，每一列底部还能查看汇总。
+- **表单。** 分享表单来收集记录，通过链接预填内容，或切换到问卷模式，一次只问一个问题。
+- **角色。** 所有者、创建者、编辑者、评论者和查看者，可按 Base 分别设置。
+- **协作。** 记录评论、可追溯谁改了什么的变更历史，以及通知。
+- **分享。** 通过公开链接分享整个 Base 或单个视图，任何视图都可以下载为 CSV 或 Excel。
+- **导入。** 从 Airtable、CSV、Excel 或 JSON 导入数据。
+- **结构工具。** 涵盖所有数据表的关系图，以及数据表和 Base 的一键复制。
+- **日常体验。** 在视图内搜索，用命令面板快速跳转到任何位置，支持浅色与深色模式和 40 种语言。
 
-![7](https://user-images.githubusercontent.com/86527202/168545772-dfbffe13-bcf6-4a49-8a10-1bc8a933d77e.jpg)
-<br>
+### 内部应用
 
-![8](https://user-images.githubusercontent.com/86527202/168545839-0ba950a4-400f-45b2-b2db-b22b1853af4a.jpg)
-<br>
+- **界面。** 在数据表之上为每个使用它们的团队搭建页面，并决定谁能看到什么。
+- **仪表盘。** 数字卡片以及柱状图、折线图、饼图和环形图，直接读取实时记录。
+- **文档。** 文档就写在它所描述的数据表旁边。
 
-![9](https://user-images.githubusercontent.com/86527202/168545872-c2a4b63a-9dc9-4c12-add7-69d5f4d0a6e1.jpg)
-<br>
+### 你自己的数据库
 
-![9a](https://user-images.githubusercontent.com/86527202/136066745-9797775d-7db0-4681-ab10-d7ecbbd972ef.png)
-<br>
+- 将 PostgreSQL、MySQL、SQL Server 或 Oracle 作为数据源接入，直接操作其中的实时数据表，与 NocoDB 托管的表并肩使用。
 
-![9b](https://user-images.githubusercontent.com/86527202/136066750-7b566ec3-0983-47ed-9a4e-f895239f1ea4.png)
-<br>
+### 自动化与集成
 
-![10](https://user-images.githubusercontent.com/86527202/136066753-6dcda2cf-e7a3-4024-a897-f2b7044a64f4.png)
-<br>
+- **工作流和脚本。** 无需写代码即可串联触发器与动作，需要更多掌控时再编写脚本。
+- **Webhook**：在记录新增、更新和删除时触发。
+- **聊天：** Slack、Discord、Mattermost、Microsoft Teams、Twilio 和 WhatsApp。
+- **邮件：** SMTP、AWS SES 和 MailerSend。
+- **存储：** AWS S3、Google Cloud Storage、MinIO、Cloudflare R2、Backblaze B2 以及其他兼容 S3 的服务。
 
-![11](https://user-images.githubusercontent.com/86527202/136066756-fc203c2c-570e-4514-b9f4-2a41ac24e5dd.png)
-<br>
+### API 与 AI 智能体
 
-# 功能
+- **NocoAI。** 用自然语言描述需求，它就会为你创建数据表、工作流和仪表盘，执行任何破坏性操作前都会先征得你的同意。
+- **MCP 服务器**：让 Claude、Cursor 等 AI 智能体可以读写你的 Base。
+- **REST API**：每张表都有，并附带自动生成的 Swagger 文档和 API 令牌。
+- **NocoDB SDK**：支持 JavaScript 和 TypeScript。
 
-### 丰富的电子表格功能
+### 安全与管理
 
-- ⚡ 基本操作：对表、列和行进行增删改查
-- ⚡ 字段操作：排序、过滤、隐藏/取消隐藏列
-- ⚡ 多种视图：网格（默认）、画廊和表单视图
-- ⚡ 视图权限：协作视图和锁定的视图
-- ⚡ 分享基础/视图：公开或私人（有密码保护）
-- ⚡ 多种单元格类型：ID、链接到另一记录、查找、滚动、单行文本、附件、货币、公式等
-- ⚡ 基于角色的访问控制：不同层次的精细化地控制访问
-- ⚡ 以及更多......
+- **权限。** 在角色之上提供表级、字段级和行级权限。
+- **SSO 和审计日志。** 单点登录，以及记录谁做了什么的日志。
 
-### 工作流程自动化的应用商店
+### 移动应用（即将推出）
 
-我们在三个主要类别中提供不同的集成。详见<a href="https://docs.nocodb.com/account-settings/oss-specific-details/#app-store" target="_blank">App Store</a>。
+NocoDB 即将登陆 iOS 和 Android：所有视图、所有记录和 NocoAI 尽在掌中，NocoDB Cloud 和自有服务器均可使用。
 
-- ⚡ 聊天：Slack、Discord、Mattermost 等
-- ⚡ 电子邮件: AWS SES，SMTP，MailerSend 等
-- ⚡ 存储：AWS S3，Google Cloud Storage，Minio 等
+<img src="../assets/mobile.png" alt="两部手机上的 NocoDB，分别显示看板和表格视图。即将登陆 iOS 和 Android。" width="720">
 
-### 使用 API 编程访问
+# 参与贡献
 
-我们提供以下方式让用户以编程方式调用操作。 您可以使用 Token（JWT 或 Social Auth）来签署您对 NocoDB 授权的请求。
+请参阅[贡献指南](https://github.com/nocodb/nocodb/blob/master/.github/CONTRIBUTING.md)。
 
-- ⚡ &nbsp;REST APIs
-- ⚡ &nbsp;NocoDB SDK
+# 我们为什么要做这件事？
 
-### 架构同步
+大多数互联网企业都会借助电子表格或数据库来满足业务需求。每天有超过十亿人在电子表格上协作。然而，数据库在计算方面远比电子表格强大，我们在数据库上的协作效率却远远达不到同样的水平。用 SaaS 产品来解决这个问题的种种尝试，换来的却是糟糕的访问控制、厂商锁定、数据锁定、突如其来的价格调整，以及最要命的一点：为未来的可能性设下了一层看不见的天花板。
 
-如果您在 NocoDB GUI 之外进行了更改，我们允许您同步架构更改。 但是，必须注意的是，您必须附有自己的迁移架构才能从一个环境迁移到其他环境。 有关详细信息，请参阅 <a href="https://docs.nocodb.com/data-sources/sync-with-data-source" target="_blank">同步架构</a>。
+# 我们的使命
 
-### 审计
+我们的使命是为数据库提供最强大的无代码界面，让全世界每一家互联网企业都能用上。我们希望以公平且可持续的模式让这一能力得到广泛普及，从而让强大的计算工具不再是少数人的专利，并帮助超过十亿人在互联网上获得大胆探索与动手创造的能力。
 
-我们将所有用户操作日志保存在一起。 有关详细信息，请参阅 <a href="https://docs.nocodb.com/data-sources/actions-on-data-sources/#audit-logs" target="_blank">审计</a>。
+# 许可证
 
-# 生产部署
+<p>
+本项目基于 <a href="../../../LICENSE.md">Sustainable Use License</a> 授权。
+</p>
 
-默认情况下使用 SQLite 存储元数据。你也可以指定你自己的数据库。这个数据库的连接参数可以在 `NC_DB` 环境变量中指定。此外，我们还提供以下环境变量进行配置：
+# 贡献者
 
-## 环境变量
+感谢你们的贡献！我们由衷感谢社区的每一份付出。
 
-参见[环境变量](https://docs.nocodb.com/getting-started/self-hosted/environment-variables)
-
-# 开发
-
-## 拉取项目
-
-```shell
-git clone https://github.com/nocodb/nocodb
-cd nocodb
-```
-## 构建SDK
-
-```shell
-cd packages/nocodb-sdk
-pnpm install
-pnpm run build
-```
-## 本地运行后端
-
-```shell
-cd packages/nocodb
-pnpm install
-pnpm run watch:run
-# 在浏览器中打开 localhost:8080/dashboard
-```
-
-## 本地运行前端
-
-```shell
-cd packages/nc-gui
-pnpm install
-pnpm run dev
-# 在浏览器中打开 localhost:3000/dashboard
-```
-
-修改代码后会自动重新启动。
-
-> nocodb/packages/nocodb 包括 nc-lib-gui，它是 pnpm 源中托管的 nc-gui 的预构建版本。如果您只想修改后端，则可以在本地启动后端后在浏览器中访问 localhost:8000/dashboard
-
-# 贡献
-
-参见[贡献指南](https://github.com/nocodb/nocodb/blob/master/.github/CONTRIBUTING.md).
-
-# 我们为什么要做这个？
-
-大多数互联网企业都为自己配备了电子表格或数据库来解决他们的业务需求。每天有十亿多人协作使用电子表格。然而，我们在数据库上以类似的效率工作还有很长的路要走，这些数据库在计算方面是更强大的工具。使用 SaaS 产品解决这个问题意味着可怕的访问控制、供应商锁定、数据锁定、突然的价格变化以及最重要的是未来可能出现的玻璃天花板。
-
-# 我们的任务
-
-我们的使命是为数据库提供最强大的无代码接口，并向世界上每一个互联网企业开放源代码。这不仅能让这个强大的计算工具开放给每个人，而且10亿或更多的人将会在互联网上拥有激进的修补和建设能力。
+<a href="https://github.com/nocodb/nocodb/graphs/contributors">
+  <img src="https://contrib.rocks/image?repo=nocodb/nocodb" />
+</a>

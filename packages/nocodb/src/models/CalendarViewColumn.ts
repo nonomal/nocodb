@@ -4,6 +4,7 @@ import View from '~/models/View';
 import Noco from '~/Noco';
 import NocoCache from '~/cache/NocoCache';
 import { extractProps } from '~/helpers/extractProps';
+import { replayedViewColumnId } from '~/helpers/viewColumnReplay';
 import { deserializeJSON } from '~/utils/serialize';
 import { CacheGetType, CacheScope, MetaTable } from '~/utils/globals';
 
@@ -33,6 +34,7 @@ export default class CalendarViewColumn {
     let viewColumn =
       calendarViewColumnId &&
       (await NocoCache.get(
+        context,
         `${CacheScope.CALENDAR_VIEW_COLUMN}:${calendarViewColumnId}`,
         CacheGetType.TYPE_OBJECT,
       ));
@@ -50,6 +52,7 @@ export default class CalendarViewColumn {
             : viewColumn.meta;
 
         await NocoCache.set(
+          context,
           `${CacheScope.CALENDAR_VIEW_COLUMN}:${calendarViewColumnId}`,
           viewColumn,
         );
@@ -74,6 +77,11 @@ export default class CalendarViewColumn {
       'bold',
       'italic',
     ]);
+    const replayId = replayedViewColumnId(
+      insertObj.fk_view_id,
+      insertObj.fk_column_id,
+    );
+    if (replayId) insertObj.id = replayId;
 
     insertObj.order = await ncMeta.metaGetNextOrder(
       MetaTable.CALENDAR_VIEW_COLUMNS,
@@ -83,7 +91,12 @@ export default class CalendarViewColumn {
     );
 
     if (!insertObj.source_id) {
-      const viewRef = await View.get(context, insertObj.fk_view_id, ncMeta);
+      const viewRef = await View.get(
+        context,
+        insertObj.fk_view_id,
+        false,
+        ncMeta,
+      );
       insertObj.source_id = viewRef.source_id;
     }
 
@@ -95,17 +108,20 @@ export default class CalendarViewColumn {
     );
 
     {
-      const view = await View.get(context, column.fk_view_id, ncMeta);
-      await View.clearSingleQueryCache(
-        context,
-        view.fk_model_id,
-        [view],
-        ncMeta,
-      );
+      const view = await View.get(context, column.fk_view_id, false, ncMeta);
+      if (view) {
+        await View.clearSingleQueryCache(
+          context,
+          view.fk_model_id,
+          [view],
+          ncMeta,
+        );
+      }
     }
 
     return this.get(context, id, ncMeta).then(async (viewColumn) => {
       await NocoCache.appendToList(
+        context,
         CacheScope.CALENDAR_VIEW_COLUMN,
         [column.fk_view_id],
         `${CacheScope.CALENDAR_VIEW_COLUMN}:${id}`,
@@ -120,6 +136,7 @@ export default class CalendarViewColumn {
     ncMeta = Noco.ncMeta,
   ): Promise<CalendarViewColumn[]> {
     const cachedList = await NocoCache.getList(
+      context,
       CacheScope.CALENDAR_VIEW_COLUMN,
       [viewId],
     );
@@ -145,6 +162,7 @@ export default class CalendarViewColumn {
       }
 
       await NocoCache.setList(
+        context,
         CacheScope.CALENDAR_VIEW_COLUMN,
         [viewId],
         viewColumns,
@@ -182,6 +200,7 @@ export default class CalendarViewColumn {
     );
 
     await NocoCache.update(
+      context,
       `${CacheScope.CALENDAR_VIEW_COLUMN}:${columnId}`,
       updateObj,
     );
@@ -189,8 +208,12 @@ export default class CalendarViewColumn {
     // on view column update, delete any optimised single query cache
     {
       const viewCol = await this.get(context, columnId, ncMeta);
-      const view = await View.get(context, viewCol.fk_view_id, ncMeta);
-      await View.clearSingleQueryCache(context, view.fk_model_id, [view]);
+      if (viewCol?.fk_view_id) {
+        const view = await View.get(context, viewCol.fk_view_id, false, ncMeta);
+        if (view) {
+          await View.clearSingleQueryCache(context, view.fk_model_id, [view]);
+        }
+      }
     }
 
     return res;

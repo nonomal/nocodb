@@ -49,19 +49,7 @@ module.exports = {
   },
 
   optimization: {
-    minimize: true, //Update this to true or false
-    minimizer: [
-      new rspack.SwcJsMinimizerRspackPlugin({
-        minimizerOptions: {
-          compress: {
-            keep_classnames: true,
-          },
-          mangle: {
-            keep_classnames: true,
-          },
-        },
-      }),
-    ],
+    minimize: false,
     nodeEnv: false,
   },
   externals: [

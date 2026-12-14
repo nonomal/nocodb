@@ -1,12 +1,12 @@
 import {
   isLinksOrLTAR,
+  isLTARType,
   isSelfLinkCol,
   RelationTypes,
-  UITypes,
 } from 'nocodb-sdk';
 import type { LinkToAnotherRecordColumn } from '~/models';
 import type { SwaggerColumn } from '../getSwaggerColumnMetas';
-import type { SwaggerView } from '~/services/api-docs/swaggerV2/getSwaggerJSONV2';
+import type { SwaggerView } from '~/services/api-docs/shared/swaggerUtils';
 import type { NcContext } from '~/interface/config';
 
 export const recordIdParam = {
@@ -55,7 +55,7 @@ export const limitParam = {
   in: 'query',
   name: 'limit',
   description:
-    'The `limit` parameter used for pagination, the response collection size depends on limit value with default value `25` and maximum value `1000`, which can be overridden by environment variables `DB_QUERY_LIMIT_DEFAULT` and `DB_QUERY_LIMIT_MAX` respectively.',
+    'The `limit` parameter used for pagination, the response collection size depends on limit value with default value `25` and maximum value `1000`, which can be overridden by environment variables `NC_DB_QUERY_LIMIT_DEFAULT` and `NC_DB_QUERY_LIMIT_MAX` respectively.',
   example: 25,
 };
 export const offsetParam = {
@@ -127,9 +127,7 @@ export const viewIdParams = (views: SwaggerView[]) => {
 
   for (const { view } of views) {
     viewIds.push(view.id);
-    description.push(
-      `* ${view.id} - ${view.is_default ? 'Default view' : view.title}`,
-    );
+    description.push(`* ${view.id} - ${view.title}`);
   }
 
   return {
@@ -226,10 +224,8 @@ export const getNestedParams = async (
   columns: SwaggerColumn[],
 ): Promise<any[]> => {
   return await columns.reduce(async (paramsArr, { column }) => {
-    if (column.uidt === UITypes.LinkToAnotherRecord && !column.system) {
-      const colOpt = await column.getColOptions<LinkToAnotherRecordColumn>(
-        context,
-      );
+    if (isLTARType(column) && !column.system) {
+      const colOpt = await column.getColOptions<LinkToAnotherRecordColumn>();
       if (colOpt.type !== RelationTypes.BELONGS_TO) {
         return [
           ...(await paramsArr),

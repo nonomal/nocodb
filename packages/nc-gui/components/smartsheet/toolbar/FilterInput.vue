@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { UITypes } from 'nocodb-sdk'
+import { DATE_RANGE_SUB_OP, UITypes } from 'nocodb-sdk'
 import type { ColumnType } from 'nocodb-sdk'
 import SingleSelect from '~/components/cell/SingleSelect/index.vue'
 import MultiSelect from '~/components/cell/MultiSelect/index.vue'
@@ -15,6 +15,8 @@ import Integer from '~/components/cell/Integer/index.vue'
 import Float from '~/components/cell/Float/index.vue'
 import Text from '~/components/cell/Text/index.vue'
 import User from '~/components/cell/User/index.vue'
+import ColourFilter from '~/components/cell/Colour/FilterInput.vue'
+import DateRangeInput from '~/components/smartsheet/toolbar/Filter/DateRangeInput.vue'
 
 interface Props {
   // column could be possibly undefined when the filter is created
@@ -39,7 +41,16 @@ const readOnly = ref(props.filter.readOnly || props.disabled)
 
 provide(ColumnInj, column)
 
-provide(EditModeInj, readonly(editEnabled))
+// Cell components reset edit mode on blur, but a filter input must stay editable.
+// A writable computed with a no-op setter swallows those writes; `readonly()` would
+// make every blur log "Set operation on key 'value' failed: target is readonly".
+provide(
+  EditModeInj,
+  computed({
+    get: () => editEnabled.value,
+    set: () => {},
+  }),
+)
 
 provide(ReadonlyInj, readOnly)
 
@@ -62,6 +73,7 @@ const checkTypeFunctions: Record<string, (column: ColumnType, abstractType?: str
   isLinks: (col: ColumnType) => col.uidt === UITypes.Links,
   isUser,
   isReadonlyUser,
+  isColour,
 }
 
 type FilterType = keyof typeof checkTypeFunctions
@@ -70,7 +82,7 @@ const baseStore = useBase()
 
 const sqlUi = computed(() => baseStore.getSqlUiBySourceId(column.value?.source_id))
 
-const abstractType = computed(() => column.value && sqlUi.value.getAbstractType(column.value))
+const abstractType = computed(() => column.value && sqlUi.value?.getAbstractType(column.value))
 
 const checkType = (filterType: FilterType) => {
   const checkTypeFunction = checkTypeFunctions[filterType]
@@ -91,6 +103,8 @@ const filterInput = computed({
   },
 })
 
+const isDateRange = computed(() => props.filter.comparison_sub_op === DATE_RANGE_SUB_OP)
+
 const booleanOptions = [
   { value: true, label: 'true' },
   { value: false, label: 'false' },
@@ -106,7 +120,22 @@ const renderSingleSelect = (op: string) => {
 }
 
 const renderDateFilterInput = (sub_op: string) => {
-  if (['daysAgo', 'daysFromNow', 'pastNumberOfDays', 'nextNumberOfDays'].includes(sub_op)) {
+  if (
+    [
+      'daysAgo',
+      'daysFromNow',
+      'pastNumberOfDays',
+      'nextNumberOfDays',
+      'hoursAgo',
+      'hoursFromNow',
+      'minutesAgo',
+      'minutesFromNow',
+      'pastNumberOfHours',
+      'nextNumberOfHours',
+      'pastNumberOfMinutes',
+      'nextNumberOfMinutes',
+    ].includes(sub_op)
+  ) {
     return Decimal
   }
   return DatePicker
@@ -131,6 +160,7 @@ const componentMap: Partial<Record<FilterType, any>> = computed(() => {
     isLinks: Integer,
     isUser: User,
     isReadonlyUser: User,
+    isColour: ColourFilter,
   }
 })
 
@@ -212,15 +242,31 @@ const isSingleOrMultiSelect = computed(() => {
   />
   <div
     v-else
-    class="bg-white border-1 flex flex-grow min-w-0 min-h-4 h-full px-1 items-center nc-filter-input-wrapper !rounded-lg"
-    :class="{ 'px-2': hasExtraPadding, 'border-brand-500': isInputBoxOnFocus, '!max-w-100': isSingleOrMultiSelect }"
+    class="bg-nc-bg-default border-1 flex flex-grow min-w-0 min-h-4 h-full px-1 items-center nc-filter-input-wrapper !rounded-lg"
+    :class="{
+      'px-2': hasExtraPadding,
+      'border-nc-border-brand': isInputBoxOnFocus,
+      '!max-w-100': isSingleOrMultiSelect,
+      '!min-w-60': isDateRange,
+    }"
     @mouseup.stop
   >
+    <DateRangeInput
+      v-if="isDateRange"
+      :model-value="filter.value"
+      :column="column"
+      :disabled="props.disabled"
+      :read-only="filter.readOnly"
+      @update:model-value="emit('updateFilterValue', $event)"
+      @focus="isInputBoxOnFocus = true"
+      @blur="isInputBoxOnFocus = false"
+    />
     <component
       :is="filterType ? componentMap[filterType] : Text"
+      v-else
       v-model="filterInput"
       :disabled="filter.readOnly || props.disabled"
-      placeholder="Enter a value"
+      :placeholder="$t('placeholder.enterAValue')"
       :column="column"
       class="flex !rounded-lg"
       :class="{
@@ -244,6 +290,6 @@ const isSingleOrMultiSelect = computed(() => {
 }
 
 :deep(.nc-cell-field) {
-  @apply items-center;
+  @apply flex items-center;
 }
 </style>

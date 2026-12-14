@@ -1,5 +1,7 @@
 <script setup lang="ts">
 import { onKeyDown } from '@vueuse/core'
+import type { ColumnType } from 'nocodb-sdk'
+import { getAttachmentAnnotationKey } from 'nocodb-sdk'
 import { useProvideAttachmentCell } from './utils'
 import { useSortable } from './sort'
 
@@ -66,21 +68,67 @@ const {
   removeFile,
   updateAttachmentTitle,
   isEditAllowed,
+  isSharedForm,
+  isUploading,
 } = useProvideAttachmentCell(updateModelValue)
 
 const { dragging } = useSortable(sortableRef, visibleItems, updateModelValue, isReadonly)
 
 const showAllAttachments = ref(false)
 
+// Host-tuned card display (interface record layouts) — all cards, larger tiles.
+const attachmentDisplay = inject(AttachmentCellDisplayInj, ref(null))
+
 const { width: sortableRefWidth } = useElementSize(sortableRef)
 
+/** Below two of these side by side, the large tiles go one per row. */
+const LARGE_CARD_MIN_WIDTH = 200
+
+// Record layouts cap at TWO tiles per row — comment badges + hover actions and
+// captions need the room, and the 2-up scale matches hero/carousel. A field
+// cell too narrow for two (a side-label row, the record-review detail column)
+// drops to ONE full-width tile instead of halving: the preview keeps its tall
+// crop either way, so a half-width tile in a narrow cell renders as a sliver.
+// Unmeasured (0) stays 2-up — the roomy case is the common one, so only
+// genuinely narrow cells reflow after the first measurement.
+const cardsPerRow = computed(() => {
+  if (attachmentDisplay.value?.largeTiles) {
+    return sortableRefWidth.value && sortableRefWidth.value < LARGE_CARD_MIN_WIDTH * 2 + 8 ? 1 : 2
+  }
+
+  return Math.floor((sortableRefWidth.value + 8) / (124 + 8))
+})
+
+const cardWidthStyle = computed(() => {
+  if (!attachmentDisplay.value?.largeTiles) return '124px'
+
+  return cardsPerRow.value === 1 ? '100%' : 'calc(50% - 4px)'
+})
+
+// Per-attachment comment counts (annotation threads: root + replies) — only
+// where the host allows viewer comments (record layouts with Comments on) and
+// a row-comments scope exists in the tree.
+const rowCommentsCtx = useRowComments()
+
+const attachmentCommentCounts = computed(() =>
+  attachmentDisplay.value?.allowComments && rowCommentsCtx ? buildAttachmentCommentCounts(rowCommentsCtx.comments.value) : null,
+)
+
+function attachmentCommentCount(item: any): number {
+  const key = getAttachmentAnnotationKey(item)
+
+  return (key && attachmentCommentCounts.value?.get(key)) || 0
+}
+
 const maxVisibleCards = computed(() => {
-  // min of total visible items and max cards per row * 2
-  return Math.min(visibleItems.value.length, Math.floor((sortableRefWidth.value + 8) / (124 + 8)) * 2)
+  // min of total visible items and two rows of cards — floored at 1 so a
+  // host narrower than one card (record-review's detail column) still shows
+  // the first attachment instead of only a "+ N more" button
+  return Math.min(visibleItems.value.length, Math.max(1, cardsPerRow.value * 2))
 })
 
 const expandedFormVisibelItems = computed(() => {
-  if (showAllAttachments.value) {
+  if (showAllAttachments.value || attachmentDisplay.value?.showAll) {
     return visibleItems.value
   }
 
@@ -96,6 +144,23 @@ const meta = inject(MetaInj, ref())
 if (!isPublic.value && !isForm.value && meta.value) {
   useProvideRowComments(meta, row)
 }
+
+// A comment list outside the carousel (expanded record sidebar) can request
+// focus on an annotated attachment — open this cell's carousel when the
+// request targets our row and one of our files.
+const { request: annotationFocusRequest } = useAnnotationFocusRequest()
+
+watch(annotationFocusRequest, (req) => {
+  if (!req || selectedFile.value) return
+
+  const rowId = extractPkFromRow(row.value?.row, (meta.value?.columns ?? []) as ColumnType[])
+  if (!rowId || rowId !== req.rowId) return
+
+  const match = visibleItems.value.find((item: any) => getAttachmentAnnotationKey(item) === req.attachmentKey)
+  if (match) {
+    selectedFile.value = { ...match }
+  }
+})
 
 const onDropAction = function (...args: any[]) {
   const draggingBool = unref(dragging)
@@ -165,10 +230,13 @@ watch(isNewAttachmentModalOpen, (newVal, oldVal) => {
 })
 
 watch(selectedFile, (newVal, oldVal) => {
-  if (oldVal && !newVal) canvasSelectCell?.trigger()
+  // Opened from the attachment modal: it reopens and re-selects the cell when it closes.
+  if (oldVal && !newVal && !modalRendered.value) canvasSelectCell?.trigger()
 })
 
 const openAttachmentModal = (e: Event) => {
+  if (!isEditAllowed.value) return
+
   e?.stopPropagation()
   isNewAttachmentModalOpen.value = true
 }
@@ -321,27 +389,35 @@ onUnmounted(() => {
 </script>
 
 <template>
-  <div v-if="isExpandedForm || isForm" class="form-attachment-cell">
+  <div
+    v-if="isExpandedForm || isForm"
+    class="form-attachment-cell"
+    :class="{
+      'nc-has-attachments': visibleItems.length,
+    }"
+  >
     <LazyCellAttachmentCarousel v-if="selectedFile" />
     <div v-if="visibleItems.length > 0" ref="sortableRef" class="flex flex-wrap items-stretch mb-2 gap-2">
       <CellAttachmentCard
         v-for="(item, i) in expandedFormVisibelItems"
         :key="`${item?.title}-${i}`"
         v-model:dragging="dragging"
-        class="nc-attachment-item group gap-2 flex border-1 rounded-md border-gray-200 flex-col relative w-[124px] overflow-hidden"
+        class="nc-attachment-item group gap-2 flex border-1 bg-nc-bg-default rounded-md border-nc-border-gray-medium flex-col relative overflow-hidden"
+        :style="{ width: cardWidthStyle }"
         :attachment="item"
         :index="i"
         :allow-selection="false"
         :allow-rename="isEditAllowed"
         :allow-delete="!isReadonly"
-        preview-class-override="!h-20"
+        :comment-count="attachmentCommentCount(item)"
+        :preview-class-override="attachmentDisplay?.largeTiles ? '!h-48' : '!h-20'"
         :rename-inline="false"
         :confirm-to-delete="true"
         @clicked="onFileClick(item)"
-        @on-delete="onRemoveFileClick(item.title, i)"
+        @on-delete="onRemoveFileClick(getAttachmentDisplayTitle(item), i)"
       />
     </div>
-    <div v-if="visibleItems.length > maxVisibleCards" class="mb-2">
+    <div v-if="!attachmentDisplay?.showAll && visibleItems.length > maxVisibleCards" class="mb-2">
       <NcButton type="text" size="small" @click="showAllAttachments = !showAllAttachments">
         {{
           showAllAttachments
@@ -350,9 +426,22 @@ onUnmounted(() => {
         }}
       </NcButton>
     </div>
-    <div class="flex">
-      <NcTooltip :disabled="isEditAllowed || !isAllowed" :title="$t('tooltip.sourceDataIsReadonly')">
+    <div
+      class="flex"
+      :class="{
+        'w-full': !visibleItems.length || isUploading,
+      }"
+    >
+      <NcTooltip
+        :disabled="isEditAllowed || !isAllowed"
+        :title="$t('tooltip.sourceDataIsReadonly')"
+        class="flex items-center justify-between"
+        :class="{
+          'w-full': !visibleItems.length || isUploading,
+        }"
+      >
         <NcButton
+          v-if="visibleItems.length || isUploading"
           data-testid="attachment-cell-file-picker-button"
           type="secondary"
           size="small"
@@ -367,10 +456,66 @@ onUnmounted(() => {
             </span>
           </div>
         </NcButton>
+
+        <div
+          v-else
+          data-testid="attachment-cell-file-picker-button"
+          class="flex-none w-full border-dashed border-2 border-transparent rounded-lg text-center justify-center flex items-center flex-col p-3 text-nc-content-gray-subtle2"
+          :class="{
+            'cursor-not-allowed': !isEditAllowed,
+            'cursor-pointer': isEditAllowed,
+          }"
+          @click="openAttachmentModal"
+        >
+          <GeneralIcon
+            icon="upload"
+            class="flex-none w-6 h-6"
+            :class="{
+              'text-nc-content-gray-muted': !isOverDropZone,
+              'text-nc-content-brand': isOverDropZone && isEditAllowed,
+            }"
+          />
+          <span class="py-3">
+            {{ $t('labels.clickTo') }}
+
+            <span
+              :tabindex="0"
+              class="font-semibold text-nc-content-brand focus:(!outline-none) focus-visible:(outline-none)"
+              @keydown.enter="openAttachmentModal"
+            >
+              {{ $t('labels.browseFiles') }}
+            </span>
+            {{ $t('general.or') }}
+            <span class="font-semibold"> {{ $t('labels.dragFilesHere') }} </span>
+
+            {{ $t('labels.toUpload') }}
+          </span>
+        </div>
+
+        <div
+          v-if="isUploading && !isSharedForm"
+          class="flex items-center gap-1.5 h-full pb-1 text-bodyDefaultSm !text-nc-content-gray-muted"
+        >
+          <GeneralLoader class="!text-inherit" />
+          <div>{{ $t('labels.uploading') }}</div>
+        </div>
       </NcTooltip>
     </div>
 
-    <LazyGeneralDeleteModal
+    <div
+      v-if="isOverDropZone && isEditAllowed && !isReadonly && !dragging && currentCellRef"
+      class="nc-is-over-drop-zone absolute inset-0 flex flex-col items-center justify-center pointer-events-none"
+    >
+      <template v-if="visibleItems.length">
+        <GeneralIcon icon="upload" class="flex-none w-6 h-6 text-nc-content-brand" />
+
+        <div class="p-3">
+          <h1 class="text-nc-content-brand font-bold">{{ $t('labels.dropHere') }}</h1>
+        </div>
+      </template>
+    </div>
+
+    <GeneralDeleteModal
       v-model:visible="isConfirmModalOpen"
       entity-name="File"
       :on-delete="async () => handleFileDelete(filetoDelete.i)"
@@ -390,7 +535,7 @@ onUnmounted(() => {
           </div>
         </span>
       </template>
-    </LazyGeneralDeleteModal>
+    </GeneralDeleteModal>
   </div>
   <div v-else ref="attachmentCellRef" class="nc-attachment-cell relative group color-transition" :data-row-height="rowHeight">
     <LazyCellAttachmentCarousel v-if="selectedFile" />
@@ -403,7 +548,6 @@ onUnmounted(() => {
         data-rec="true"
         class="nc-attachment-cell-dropzone text-white text-lg bg-gray-600/75 flex text-sm items-center justify-center gap-2"
       >
-        <MaterialSymbolsFileCopyOutline />
         {{ $t('labels.dropHere') }}
       </general-overlay>
     </template>
@@ -431,7 +575,7 @@ onUnmounted(() => {
           @click.stop="openAttachmentModal"
         >
           <div class="flex items-center gap-1 justify-center">
-            <GeneralIcon icon="upload" class="text-gray-500 text-[10px] h-3.5 w-3.5" />
+            <GeneralIcon icon="upload" class="text-nc-content-gray-muted text-[10px] h-3.5 w-3.5" />
             <span class="text-[11px]">
               {{ $t('activity.addFiles') }}
             </span>
@@ -457,7 +601,10 @@ onUnmounted(() => {
       >
         <NcTooltip v-for="(item, i) of visibleItems" :key="item.url || item.title" placement="bottom" class="nc-attachment-item">
           <template #title>
-            <div class="text-center w-full">{{ item.title }}</div>
+            <div class="text-center w-full">{{ getAttachmentDisplayTitle(item) }}</div>
+            <div v-if="isAttachmentDownloadFailed(item)" class="text-center w-full mt-1">
+              {{ $t('msg.error.attachmentUrlDownloadFailed') }}
+            </div>
           </template>
           <div
             class="aspect-square"
@@ -467,7 +614,7 @@ onUnmounted(() => {
               'h-[64px]': rowHeight === 4 || rowHeight === 6,
             }"
           >
-            <LazyCellAttachmentPreviewThumbnail
+            <CellAttachmentPreviewThumbnail
               :icon-width="24"
               :icon-height="24"
               class="nc-attachment rounded-lg overflow-hidden"
@@ -502,7 +649,11 @@ onUnmounted(() => {
         >
           <component :is="iconMap.reload" v-if="isLoading" :class="{ 'animate-infinite animate-spin': isLoading }" />
 
-          <component :is="iconMap.maximize" v-else class="transform group-hover:(!text-gray-800) text-gray-700 w-3 h-3" />
+          <component
+            :is="iconMap.maximize"
+            v-else
+            class="transform group-hover:(!text-nc-content-gray) text-nc-content-gray-subtle w-3 h-3"
+          />
         </NcButton>
       </NcTooltip>
 
@@ -524,40 +675,43 @@ onUnmounted(() => {
           class="!p-0 !w-5 !h-5 !min-w-[fit-content] add-files"
           @click.stop="openAttachmentModal"
         >
-          <GeneralIcon icon="ncPaperclip" class="w-3 group-hover:(!text-gray-800) text-nc-content-gray-subtle" />
+          <GeneralIcon icon="ncPaperclip" class="w-3 group-hover:(!text-nc-content-gray) text-nc-content-gray-subtle" />
         </NcButton>
       </NcTooltip>
     </template>
 
     <LazyCellAttachmentModal v-if="modalRendered" />
   </div>
-  <LazyCellAttachmentAttachFile v-if="isNewAttachmentModalOpen" v-model:value="isNewAttachmentModalOpen" />
+  <CellAttachmentAttachFile v-if="isNewAttachmentModalOpen" v-model:value="isNewAttachmentModalOpen" />
 </template>
 
 <style lang="scss">
 .nc-data-cell {
-  &:has(.form-attachment-cell) {
+  &:has(.form-attachment-cell.nc-has-attachments) {
     @apply !border-none pt-1 -mt-1 -ml-1;
     box-shadow: none !important;
 
     &:focus-within:not(.nc-readonly-div-data-cell):not(.nc-system-field) {
       box-shadow: none !important;
     }
+
+    .nc-cell-attachment {
+      @apply !border-none;
+    }
   }
 
-  &:has(.nc-cell-ai-button.is-expanded-form),
-  &:has(.nc-cell-button.is-expanded-form) {
-    @apply -mt-1 -ml-1;
-  }
+  &:has(.form-attachment-cell .nc-is-over-drop-zone) {
+    @apply relative;
 
-  .nc-cell-attachment {
-    @apply !border-none;
+    &::after {
+      @apply content-[''] block absolute inset-0 border-dashed border-2 border-nc-fill-primary rounded-lg pointer-events-none;
+    }
   }
 }
 .nc-cell {
   .nc-attachment-cell {
     .nc-attachment {
-      @apply min-h-5.5 !ring-1 !ring-gray-300 !rounded;
+      @apply min-h-5.5 !ring-1 !ring-nc-border-gray-dark !rounded;
     }
 
     .ghost,

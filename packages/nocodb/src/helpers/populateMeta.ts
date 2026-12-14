@@ -1,24 +1,85 @@
-import { ModelTypes, UITypes, ViewTypes } from 'nocodb-sdk';
-import { isVirtualCol, RelationTypes } from 'nocodb-sdk';
+import { Logger } from '@nestjs/common';
+import { isLTARType, ModelTypes, UITypes, ViewTypes } from 'nocodb-sdk';
+import { isMMOrMMLike, isVirtualCol, RelationTypes } from 'nocodb-sdk';
 import { pluralize, singularize } from 'inflection';
 import { isLinksOrLTAR } from 'nocodb-sdk';
 import { getUniqueColumnAliasName, getUniqueColumnName } from './getUniqueName';
 import type { UserType } from 'nocodb-sdk';
-import type { RollupColumn } from '~/models';
 import type LinkToAnotherRecordColumn from '~/models/LinkToAnotherRecordColumn';
-import type Source from '~/models/Source';
 import type Base from '~/models/Base';
 import type PGClient from '~/db/sql-client/lib/pg/PgClient';
 import type { NcContext } from '~/interface/config';
+import Source from '~/models/Source';
+import { META_COL_NAME } from '~/constants';
+import { getSourceIntrospectionSchema, normalizeDr } from '~/helpers/dbHelpers';
+import { formatLinkDbMapping } from '~/helpers/formatLinkDbMapping';
+import {
+  belongsToLinkTitle,
+  countFksToParent,
+  hasManyLinkTitle,
+} from '~/helpers/linkTitleFromFk';
 import mapDefaultDisplayValue from '~/helpers/mapDefaultDisplayValue';
-import getColumnUiType from '~/helpers/getColumnUiType';
+import getColumnUiType, {
+  getIntrospectedColumnMeta,
+} from '~/helpers/getColumnUiType';
 import getTableNameAlias, { getColumnNameAlias } from '~/helpers/getTableName';
 import View from '~/models/View';
 import NcHelp from '~/utils/NcHelp';
 import NcConnectionMgrv2 from '~/utils/common/NcConnectionMgrv2';
 import Model from '~/models/Model';
 import Column from '~/models/Column';
-import { GridViewColumn } from '~/models';
+import { pluralizeTitle } from '~/helpers/pluralizeTitle';
+
+// System columns of a NocoDB-created table, mapped back to system fields when an
+// external table has them.
+const NC_SYSTEM_COL_UIDT: Record<string, UITypes> = {
+  created_at: UITypes.CreatedTime,
+  updated_at: UITypes.LastModifiedTime,
+  created_by: UITypes.CreatedBy,
+  updated_by: UITypes.LastModifiedBy,
+  nc_order: UITypes.Order,
+  [META_COL_NAME]: UITypes.Meta,
+};
+
+// Every NocoDB-created table has these; nc_row_meta exists only on EE + PG tables.
+const NC_REQUIRED_SYSTEM_COLS = [
+  'created_at',
+  'updated_at',
+  'created_by',
+  'updated_by',
+  'nc_order',
+];
+
+// System types a regular field can become without changing how records are
+// written: the created/modified ones reject API writes and are auto-filled.
+export const NC_CONVERTIBLE_SYSTEM_UIDTS: ReadonlySet<UITypes> = new Set([
+  UITypes.Order,
+  UITypes.Meta,
+]);
+
+/** Column name -> system uidt for a NocoDB-created table, else null. */
+export function getNcSystemColumnUidts(
+  columnNames: Array<string>,
+): Record<string, UITypes> | null {
+  const names = new Set(columnNames);
+  return NC_REQUIRED_SYSTEM_COLS.every((name) => names.has(name))
+    ? NC_SYSTEM_COL_UIDT
+    : null;
+}
+
+/** Marks the NocoDB system columns of a NocoDB-created table as system fields. */
+export function mapNcSystemColumns(
+  columns: Array<{ cn: string; uidt?: UITypes | string; system?: boolean }>,
+) {
+  const systemUidts = getNcSystemColumnUidts(columns.map((c) => c.cn));
+  if (!systemUidts) return;
+  for (const column of columns) {
+    if (systemUidts[column.cn]) {
+      column.uidt = systemUidts[column.cn];
+      column.system = true;
+    }
+  }
+}
 
 export const IGNORE_TABLES = [
   'nc_models',
@@ -55,15 +116,13 @@ async function isMMRelationExist(
 ) {
   let isExist = false;
   const colChildOpt =
-    await belongsToCol.getColOptions<LinkToAnotherRecordColumn>(context);
-  for (const col of await model.getColumns(context)) {
-    if (col.uidt === UITypes.LinkToAnotherRecord) {
-      const colOpt = await col.getColOptions<LinkToAnotherRecordColumn>(
-        context,
-      );
+    await belongsToCol.getColOptions<LinkToAnotherRecordColumn>();
+  for (const col of await model.getColumns()) {
+    if (isLTARType(col)) {
+      const colOpt = await col.getColOptions<LinkToAnotherRecordColumn>();
       if (
         colOpt &&
-        colOpt.type === RelationTypes.MANY_TO_MANY &&
+        isMMOrMMLike(col) &&
         colOpt.fk_mm_model_id === assocModel.id &&
         colOpt.fk_child_column_id === colChildOpt.fk_parent_column_id &&
         colOpt.fk_mm_child_column_id === colChildOpt.fk_child_column_id
@@ -76,13 +135,56 @@ async function isMMRelationExist(
   return isExist;
 }
 
+const relationLogger = new Logger('populateMeta');
+
+// relationListAll returns one row per column pair. A link stores a single column
+// pair, so a multi-column FK constraint gets no link and its columns stay plain.
+export function excludeCompositeFkRelations<
+  T extends { tn: string; cstn?: string; ts?: string },
+>(relations: T[]): T[] {
+  const colCount = new Map<string, number>();
+  const key = (r: T) => `${r.ts ?? ''}\0${r.tn}\0${r.cstn}`;
+  for (const r of relations ?? []) {
+    if (!r.cstn) continue;
+    colCount.set(key(r), (colCount.get(key(r)) ?? 0) + 1);
+  }
+  const warned = new Set<string>();
+  return (relations ?? []).filter((r) => {
+    if (!r.cstn || colCount.get(key(r)) === 1) return true;
+    if (!warned.has(key(r))) {
+      warned.add(key(r));
+      relationLogger.warn(
+        `Skipping composite foreign key '${r.cstn}' on '${r.tn}': links support single-column keys only`,
+      );
+    }
+    return false;
+  });
+}
+
+// Linking inserts only the two FKs, so every other junction column must accept that.
+export function canLinkThroughJunction(
+  normalColumns: Column[],
+  belongsToCols: Column<LinkToAnotherRecordColumn>[],
+) {
+  const fkIds = new Set(
+    belongsToCols.map((c) => c.colOptions?.fk_child_column_id),
+  );
+  return normalColumns.every(
+    (c) =>
+      fkIds.has(c.id) ||
+      !c.rqd ||
+      c.ai ||
+      (c.cdf !== null && c.cdf !== undefined && c.cdf !== ''),
+  );
+}
+
 // @ts-ignore
 export async function extractAndGenerateManyToManyRelations(
   context: NcContext,
   modelsArr: Array<Model>,
 ) {
   for (const assocModel of modelsArr) {
-    await assocModel.getColumns(context);
+    await assocModel.getColumns();
     // check if table is a Bridge table(or Associative Table) by checking
     // number of foreign keys and columns
 
@@ -90,28 +192,30 @@ export async function extractAndGenerateManyToManyRelations(
     const belongsToCols: Column<LinkToAnotherRecordColumn>[] = [];
     for (const col of assocModel.columns) {
       if (col.uidt == UITypes.LinkToAnotherRecord) {
-        const colOpt = await col.getColOptions<LinkToAnotherRecordColumn>(
-          context,
-        );
+        const colOpt = await col.getColOptions<LinkToAnotherRecordColumn>();
         if (colOpt?.type === RelationTypes.BELONGS_TO) belongsToCols.push(col);
       }
     }
 
+    // Wider junctions (extra data columns) get the links but stay visible, so those columns stay reachable.
+    const isHiddenJunction = normalColumns.length < 5;
+
     // todo: impl better method to identify m2m relation
     if (
       belongsToCols?.length === 2 &&
-      normalColumns.length < 5 &&
       assocModel.primaryKeys.length === 2 &&
+      (isHiddenJunction ||
+        canLinkThroughJunction(normalColumns, belongsToCols)) &&
       // check if both belongsToCol target primary keys
       assocModel.primaryKeys.every((pk) =>
         belongsToCols.some((c) => c.colOptions?.fk_child_column_id === pk.id),
       )
     ) {
-      const modelA = await belongsToCols[0].colOptions.getRelatedTable(context);
-      const modelB = await belongsToCols[1].colOptions.getRelatedTable(context);
+      const modelA = await belongsToCols[0].colOptions.getRelatedTable();
+      const modelB = await belongsToCols[1].colOptions.getRelatedTable();
 
-      await modelA.getColumns(context);
-      await modelB.getColumns(context);
+      await modelA.getColumns();
+      await modelB.getColumns();
 
       // check tableA already have the relation or not
       const isRelationAvailInA = await isMMRelationExist(
@@ -128,6 +232,13 @@ export async function extractAndGenerateManyToManyRelations(
       );
 
       if (!isRelationAvailInA) {
+        const fkChildColA = assocModel.columns.find(
+          (c) => c.id === belongsToCols[0].colOptions.fk_child_column_id,
+        );
+        const fkParentColA = assocModel.columns.find(
+          (c) => c.id === belongsToCols[1].colOptions.fk_child_column_id,
+        );
+
         await Column.insert<LinkToAnotherRecordColumn>(context, {
           title: getUniqueColumnAliasName(
             modelA.columns,
@@ -142,14 +253,32 @@ export async function extractAndGenerateManyToManyRelations(
           fk_mm_parent_column_id:
             belongsToCols[1].colOptions.fk_child_column_id,
           type: RelationTypes.MANY_TO_MANY,
-          uidt: UITypes.Links,
+          // mm has a junction table (fk_mm_model_id set), so the version
+          // heuristic resolves LinkToAnotherRecord to LTAR v2.
+          uidt: UITypes.LinkToAnotherRecord,
           meta: {
-            plural: pluralize(modelB.title),
+            plural: pluralizeTitle(modelB.title),
             singular: singularize(modelB.title),
           },
+          description:
+            fkChildColA && fkParentColA
+              ? formatLinkDbMapping({
+                  kind: 'mm',
+                  junctionTable: assocModel.table_name,
+                  fkChildColumn: fkChildColA.column_name,
+                  fkParentColumn: fkParentColA.column_name,
+                })
+              : undefined,
         });
       }
       if (!isRelationAvailInB) {
+        const fkChildColB = assocModel.columns.find(
+          (c) => c.id === belongsToCols[1].colOptions.fk_child_column_id,
+        );
+        const fkParentColB = assocModel.columns.find(
+          (c) => c.id === belongsToCols[0].colOptions.fk_child_column_id,
+        );
+
         await Column.insert<LinkToAnotherRecordColumn>(context, {
           title: getUniqueColumnAliasName(
             modelB.columns,
@@ -164,12 +293,29 @@ export async function extractAndGenerateManyToManyRelations(
           fk_mm_parent_column_id:
             belongsToCols[0].colOptions.fk_child_column_id,
           type: RelationTypes.MANY_TO_MANY,
-          uidt: UITypes.Links,
+          // mm has a junction table (fk_mm_model_id set), so the version
+          // heuristic resolves LinkToAnotherRecord to LTAR v2.
+          uidt: UITypes.LinkToAnotherRecord,
           meta: {
-            plural: pluralize(modelA.title),
+            plural: pluralizeTitle(modelA.title),
             singular: singularize(modelA.title),
           },
+          description:
+            fkChildColB && fkParentColB
+              ? formatLinkDbMapping({
+                  kind: 'mm',
+                  junctionTable: assocModel.table_name,
+                  fkChildColumn: fkChildColB.column_name,
+                  fkParentColumn: fkParentColB.column_name,
+                })
+              : undefined,
         });
+      }
+
+      if (!isHiddenJunction) {
+        if (assocModel.mm)
+          await Model.markAsMmTable(context, assocModel.id, false);
+        continue;
       }
 
       await Model.markAsMmTable(context, assocModel.id, true);
@@ -177,14 +323,12 @@ export async function extractAndGenerateManyToManyRelations(
       // mark has many relation associated with mm as system field in both table
       for (const btCol of [belongsToCols[0], belongsToCols[1]]) {
         const colOpt = await btCol.colOptions;
-        const model = await colOpt.getRelatedTable(context);
+        const model = await colOpt.getRelatedTable();
 
-        for (const col of await model.getColumns(context)) {
+        for (const col of await model.getColumns()) {
           if (!isLinksOrLTAR(col.uidt)) continue;
 
-          const colOpt1 = await col.getColOptions<LinkToAnotherRecordColumn>(
-            context,
-          );
+          const colOpt1 = await col.getColOptions<LinkToAnotherRecordColumn>();
           if (!colOpt1 || colOpt1.type !== RelationTypes.HAS_MANY) continue;
 
           if (
@@ -230,20 +374,39 @@ export async function populateMeta(
 
   const t = process.hrtime();
   const sqlClient = await NcConnectionMgrv2.getSqlClient(source);
+
+  if (!source.is_meta) {
+    try {
+      const dbVersion = (await sqlClient.version())?.data?.object?.version;
+      if (dbVersion && source.meta?.dbVersion !== dbVersion) {
+        const meta = { ...(source.meta || {}), dbVersion };
+        source.meta = meta;
+        await Source.update(context, source.id, { meta });
+      }
+    } catch (e) {
+      logger?.(`Could not determine source DB version: ${e?.message}`);
+    }
+  }
+
   let order = 1;
   const models2: { [tableName: string]: Model } = {};
 
   const virtualColumnsInsert = [];
 
   /* Get all relations */
-  const relations = (
-    await sqlClient.relationListAll({ schema: source.getConfig()?.schema })
-  )?.data?.list;
+  // relationListAll is untyped; keep it loose for the code below
+  const relations: any = excludeCompositeFkRelations(
+    (
+      await sqlClient.relationListAll({
+        schema: getSourceIntrospectionSchema(source),
+      })
+    )?.data?.list,
+  );
 
   info.relationsCount = relations.length;
 
   let tables = (
-    await sqlClient.tableList({ schema: source.getConfig()?.schema })
+    await sqlClient.tableList({ schema: getSourceIntrospectionSchema(source) })
   )?.data?.list
     ?.filter(({ tn }) => !IGNORE_TABLES.includes(tn))
     ?.map((t) => {
@@ -300,7 +463,7 @@ export async function populateMeta(
       > = (
         await sqlClient.columnList({
           tn: table.tn,
-          schema: source.getConfig()?.schema,
+          schema: getSourceIntrospectionSchema(source),
         })
       )?.data?.list;
 
@@ -313,18 +476,33 @@ export async function populateMeta(
           ? []
           : tableRelations.filter((r) => r.tn === table.tn);
 
+      mapNcSystemColumns(columns);
+
+      for (const column of columns) {
+        if (!column.uidt) {
+          column.uidt = getColumnUiType(source, column);
+        }
+      }
+
       mapDefaultDisplayValue(columns);
 
       // add vitual columns
       const virtualColumns = [
         ...hasMany.map((hm) => {
           return {
-            uidt: UITypes.Links,
+            // External-source relations use LinkToAnotherRecord (LTAR), not the
+            // deprecated Links uidt. hm has no junction table, so the version
+            // heuristic in Column.insertColOption resolves this to LTAR v1.
+            uidt: UITypes.LinkToAnotherRecord,
             type: 'hm',
             hm,
-            title: pluralize(hm.title),
+            title: hasManyLinkTitle({
+              childTitle: pluralize(hm.title),
+              fkColumnTitle: getColumnNameAlias(hm.cn, source),
+              fkCountToParent: countFksToParent(relations, hm.tn, hm.rtn),
+            }),
             meta: {
-              plural: pluralize(hm.title),
+              plural: pluralizeTitle(hm.title),
               singular: singularize(hm.title),
             },
           };
@@ -341,7 +519,11 @@ export async function populateMeta(
             uidt: UITypes.LinkToAnotherRecord,
             type: 'bt',
             bt,
-            title: `${bt.rtitle}`,
+            title: belongsToLinkTitle({
+              parentTitle: `${bt.rtitle}`,
+              fkColumnTitle: getColumnNameAlias(bt.cn, source),
+              fkCountToParent: countFksToParent(relations, bt.tn, bt.rtn),
+            }),
           };
         }),
       ];
@@ -376,10 +558,24 @@ export async function populateMeta(
           }
         }
 
+        // MSSQL: a PK that is neither IDENTITY (auto-increment → AI) nor backed
+        // by a DB default (e.g. NEWID()) must be NocoDB-generated (AG). Identity
+        // columns report no column_default, so the !ai guard is required to
+        // avoid mis-tagging them as AG.
+        if (source.type === 'mssql') {
+          if (column.pk && !column.cdf && !column.ai) {
+            column.meta = {
+              ag: 'nc',
+            };
+          }
+        }
+
+        const uidt = column.uidt || getColumnUiType(source, column);
         await Column.insert(context, {
-          uidt: column.uidt || getColumnUiType(source, column),
+          uidt,
           fk_model_id: models2[table.tn].id,
           ...column,
+          meta: getIntrospectedColumnMeta(uidt, column),
           title: getColumnNameAlias(column.cn, source),
           column_name: column.cn,
           order: colOrder++,
@@ -402,14 +598,14 @@ export async function populateMeta(
 
           const rel = column.hm || column.bt;
 
-          const rel_column_id = (
-            await models2?.[rel.tn]?.getColumns(context)
-          )?.find((c) => c.column_name === rel.cn)?.id;
+          const rel_column_id = (await models2?.[rel.tn]?.getColumns())?.find(
+            (c) => c.column_name === rel.cn,
+          )?.id;
 
           const tnId = models2?.[rel.tn]?.id;
 
           const ref_rel_column_id = (
-            await models2?.[rel.rtn]?.getColumns(context)
+            await models2?.[rel.rtn]?.getColumns()
           )?.find((c) => c.column_name === rel.rcn)?.id;
 
           const rtnId = models2?.[rel.rtn]?.id;
@@ -431,11 +627,30 @@ export async function populateMeta(
               fk_parent_column_id: ref_rel_column_id,
               fk_index_name: rel.cstn,
               ur: rel.ur,
-              dr: rel.dr,
+              // persist raw ON DELETE rule from DB
+              // (e.g. 'NO ACTION', 'RESTRICT', 'CASCADE', 'SET NULL', 'SET DEFAULT')
+              dr: normalizeDr(rel.dr),
               order: colOrder++,
               fk_related_model_id: column.hm ? tnId : rtnId,
               system: column.system,
               meta: column.meta,
+              description: formatLinkDbMapping(
+                column.hm
+                  ? {
+                      kind: 'hm',
+                      childTable: rel.tn,
+                      fkColumn: rel.cn,
+                      parentTable: rel.rtn,
+                      parentPk: rel.rcn,
+                    }
+                  : {
+                      kind: 'bt',
+                      childTable: rel.tn,
+                      fkColumn: rel.cn,
+                      parentTable: rel.rtn,
+                      parentPk: rel.rcn,
+                    },
+              ),
             });
 
             // nested relations data apis
@@ -459,7 +674,7 @@ export async function populateMeta(
 
   let views: Array<{ order: number; table_name: string; title: string }> = (
     await sqlClient.viewList({
-      schema: source.getConfig()?.schema,
+      schema: getSourceIntrospectionSchema(source),
     })
   )?.data?.list
     // ?.filter(({ tn }) => !IGNORE_TABLES.includes(tn))
@@ -484,7 +699,7 @@ export async function populateMeta(
       const columns = (
         await sqlClient.columnList({
           tn: table.table_name,
-          schema: source.getConfig()?.schema,
+          schema: getSourceIntrospectionSchema(source),
         })
       )?.data?.list;
 
@@ -511,12 +726,14 @@ export async function populateMeta(
       info.apiCount += 2;
 
       for (const column of columns) {
+        const uidt = getColumnUiType(source, column);
         await Column.insert(context, {
           fk_model_id: models2[table.table_name].id,
           ...column,
+          meta: getIntrospectedColumnMeta(uidt, column),
           title: getColumnNameAlias(column.cn, source),
           order: colOrder++,
-          uidt: getColumnUiType(source, column),
+          uidt,
         });
       }
 
@@ -526,6 +743,11 @@ export async function populateMeta(
 
   await NcHelp.executeOperations(viewMetasInsert, source.type);
 
+  await Model.clearListCache(context, {
+    base_id: base.id,
+    source_id: source.id,
+  });
+
   // fix pv column for created grid views
   const models = await Model.list(context, {
     base_id: base.id,
@@ -533,7 +755,7 @@ export async function populateMeta(
   });
 
   for (const model of models) {
-    const views = await model.getViews(context);
+    const views = await model.getViews();
     for (const view of views) {
       if (view.type === ViewTypes.GRID) {
         await View.fixPVColumnForView(context, view.id);
@@ -549,56 +771,4 @@ export async function populateMeta(
   logger?.(`Populating meta completed in ${t2.toFixed(1)}s`);
 
   return info;
-}
-
-export async function populateRollupColumnAndHideLTAR(
-  context: NcContext,
-  source: Source,
-  base: Base,
-) {
-  for (const model of await Model.list(context, {
-    base_id: base.id,
-    source_id: source.id,
-  })) {
-    const columns = await model.getColumns(context);
-    const hmAndMmLTARColumns = columns.filter(
-      (c) =>
-        c.uidt === UITypes.LinkToAnotherRecord &&
-        c.colOptions.type !== RelationTypes.BELONGS_TO &&
-        !c.system,
-    );
-
-    const views = await model.getViews(context);
-
-    for (const column of hmAndMmLTARColumns) {
-      const relatedModel = await column
-        .getColOptions<LinkToAnotherRecordColumn>(context)
-        .then((colOpt) => colOpt.getRelatedTable(context));
-      await relatedModel.getColumns(context);
-      const pkId =
-        relatedModel.primaryKey?.id ||
-        (await relatedModel.getColumns(context))[0]?.id;
-
-      await Column.insert<RollupColumn>(context, {
-        uidt: UITypes.Links,
-        title: getUniqueColumnAliasName(
-          await model.getColumns(context),
-          `${relatedModel.title}`,
-        ),
-        fk_rollup_column_id: pkId,
-        fk_model_id: model.id,
-        rollup_function: 'count',
-        fk_relation_column_id: column.id,
-        meta: {
-          singular: singularize(relatedModel.title),
-          plural: pluralize(relatedModel.title),
-        },
-      });
-
-      const viewCol = await GridViewColumn.list(context, views[0].id).then(
-        (cols) => cols.find((c) => c.fk_column_id === column.id),
-      );
-      await GridViewColumn.update(context, viewCol.id, { show: false });
-    }
-  }
 }

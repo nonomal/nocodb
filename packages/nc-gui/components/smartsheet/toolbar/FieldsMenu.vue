@@ -1,5 +1,5 @@
 <script lang="ts" setup>
-import type { ColumnType, GalleryType, KanbanType, LookupType } from 'nocodb-sdk'
+import type { ColumnType, GalleryType, KanbanType, ListType, LookupType } from 'nocodb-sdk'
 import { UITypes, ViewTypes, isLinksOrLTAR, isSystemColumn } from 'nocodb-sdk'
 import Draggable from 'vuedraggable'
 
@@ -11,9 +11,9 @@ const meta = inject(MetaInj, ref())
 
 const reloadViewDataHook = inject(ReloadViewDataHookInj, undefined)!
 
-const { isMobileMode } = useGlobal()
+const { isMobileMode, getResponsiveValue } = useGlobal()
 
-const { isUIAllowed } = useRoles()
+const { isUIAllowed, environmentRestrictionReason } = useRoles()
 
 const isLocked = inject(IsLockedInj, ref(false))
 
@@ -30,12 +30,13 @@ const { $e } = useNuxtApp()
 
 const { t } = useI18n()
 
-const { metas, getMeta } = useMetas()
+const { metas, getMeta, getMetaByKey } = useMetas()
 
 const {
   showSystemFields,
   fields,
   filteredFieldList,
+  hasViewFieldDataEditPermission,
   searchBasisIdMap,
   numberOfHiddenFields,
   filterQuery,
@@ -49,26 +50,61 @@ const {
   isLocalMode,
 } = useViewColumnsOrThrow()
 
-const { eventBus, isDefaultView, isSqlView } = useSmartsheetStoreOrThrow()
+const { eventBus, isDefaultView, isSqlView, isViewOperationsAllowed, isList } = useSmartsheetStoreOrThrow()
 
-const isAddingColumnAllowed = computed(() => !readOnly.value && isUIAllowed('fieldAdd') && !isSqlView.value)
+const listViewStore = isList.value ? useListViewStoreOrThrow() : undefined
+const isListConfigured = computed(
+  () => (listViewStore?.isConfigured.value ?? false) && (listViewStore?.levels.value?.length ?? 0) > 1,
+)
+const isFieldsMenuReadOnly = computed(() => {
+  return isLocked.value || !isViewOperationsAllowed.value || (isLocalMode.value && hasViewFieldDataEditPermission.value)
+})
 
-const { addUndo, defineViewScope } = useUndoRedo()
+const isAddingColumnAllowed = computed(
+  () => !readOnly.value && isUIAllowed('fieldAdd') && !isSqlView.value && !isMobileMode.value,
+)
+
+const addFieldReason = computed(() =>
+  !readOnly.value && !isSqlView.value && !isMobileMode.value ? environmentRestrictionReason('fieldAdd') : null,
+)
 
 const viewStore = useViewsStore()
 
 const { updateViewMeta } = viewStore
 
-eventBus.on((event) => {
+// Coalesce bursts of FIELD_RELOAD into one viewColumnList fetch — a single
+// column CUD can emit FIELD_RELOAD from the save site, the useColumnCreateStore
+// path, and the realtime socket. Without this, each emit reissues the same
+// `viewColumnList` call. See nocodb#6778.
+const loadViewColumnsDebounced = useDebounceFn(loadViewColumns, 50)
+
+const eventBusHandler = async (event: SmartsheetStoreEvents, payload?: any) => {
   if (event === SmartsheetStoreEvents.FIELD_RELOAD) {
-    loadViewColumns()
+    if (payload?.tableId && payload.tableId !== meta.value?.id) return
+
+    try {
+      await loadViewColumnsDebounced()
+    } finally {
+      payload?.callback?.()
+    }
   } else if (event === SmartsheetStoreEvents.MAPPED_BY_COLUMN_CHANGE) {
-    loadViewColumns()
+    loadViewColumnsDebounced()
   }
+}
+
+eventBus.on(eventBusHandler)
+
+onBeforeUnmount(() => {
+  eventBus.off(eventBusHandler)
 })
 
 const gridDisplayValueField = computed(() => {
-  if (activeView.value?.type !== ViewTypes.GRID && activeView.value?.type !== ViewTypes.CALENDAR) return null
+  if (
+    activeView.value?.type !== ViewTypes.GRID &&
+    activeView.value?.type !== ViewTypes.CALENDAR &&
+    activeView.value?.type !== ViewTypes.TIMELINE
+  )
+    return null
 
   const pvCol = Object.values(metaColumnById.value)?.find((col) => col?.pv)
 
@@ -76,49 +112,25 @@ const gridDisplayValueField = computed(() => {
 })
 
 const localFilteredFieldList = computed(() => {
-  return filteredFieldList.value.filter((el) =>
-    activeView.value?.type !== ViewTypes.CALENDAR ? el !== gridDisplayValueField.value : true,
+  let list = filteredFieldList.value.filter((el) =>
+    activeView.value?.type !== ViewTypes.CALENDAR && activeView.value?.type !== ViewTypes.TIMELINE
+      ? el !== gridDisplayValueField.value
+      : true,
   )
+
+  // For list view with levels configured, filter by selected level
+  if (isList.value && isListConfigured.value && listViewStore?.selectedLevelId.value) {
+    const levelId = listViewStore.selectedLevelId.value
+    list = list.filter((field: any) => field.fk_level_id === levelId)
+  }
+
+  return list
 })
 
-const onMove = async (_event: { moved: { newIndex: number; oldIndex: number } }, undo = false) => {
+const onMove = async (_event: { moved: { newIndex: number; oldIndex: number } }) => {
   try {
     // todo : sync with server
     if (!fields.value) return
-
-    if (!undo) {
-      addUndo({
-        undo: {
-          fn: () => {
-            if (!fields.value) return
-            const temp = fields.value[_event.moved.newIndex]
-            fields.value[_event.moved.newIndex] = fields.value[_event.moved.oldIndex]
-            fields.value[_event.moved.oldIndex] = temp
-            onMove(
-              {
-                moved: {
-                  newIndex: _event.moved.oldIndex,
-                  oldIndex: _event.moved.newIndex,
-                },
-              },
-              true,
-            )
-          },
-          args: [],
-        },
-        redo: {
-          fn: () => {
-            if (!fields.value) return
-            const temp = fields.value[_event.moved.oldIndex]
-            fields.value[_event.moved.oldIndex] = fields.value[_event.moved.newIndex]
-            fields.value[_event.moved.newIndex] = temp
-            onMove(_event, true)
-          },
-          args: [],
-        },
-        scope: defineViewScope({ view: activeView.value }),
-      })
-    }
 
     if (fields.value.length < 2) return
 
@@ -145,8 +157,8 @@ const onMove = async (_event: { moved: { newIndex: number; oldIndex: number } },
     movedField.order = newOrder
     await saveOrUpdate(movedField, _event.moved.newIndex, true, !!isDefaultView.value)
 
+    // Order doesn't change the rows, so no data reload
     await loadViewColumns()
-    reloadViewDataHook.trigger()
     $e('a:fields:reorder')
   } catch (e) {
     message.error(await extractSdkResponseErrorMsg(e))
@@ -191,18 +203,6 @@ const coverImageColumnId = computed({
   },
   set: async (val) => {
     if (val !== coverImageColumnId.value) {
-      addUndo({
-        undo: {
-          fn: await updateCoverImage,
-          args: [coverImageColumnId.value],
-        },
-        redo: {
-          fn: await updateCoverImage,
-          args: [val],
-        },
-        scope: defineViewScope({ view: activeView.value }),
-      })
-
       await updateCoverImage(val)
     }
   },
@@ -250,18 +250,6 @@ const coverImageObjectFit = computed({
     if (val !== coverImageObjectFit.value) {
       coverImageObjectFitDropdown.value.isSaving = val
 
-      addUndo({
-        undo: {
-          fn: updateCoverImageObjectFit,
-          args: [coverImageObjectFit.value],
-        },
-        redo: {
-          fn: updateCoverImageObjectFit,
-          args: [val],
-        },
-        scope: defineViewScope({ view: activeView.value }),
-      })
-
       await updateCoverImageObjectFit(val)
     }
     coverImageObjectFitDropdown.value.isSaving = null
@@ -269,48 +257,27 @@ const coverImageObjectFit = computed({
   },
 })
 
+const getSelectedLevelId = () => {
+  if (!isList.value || !isListConfigured.value || !listViewStore?.selectedLevelId.value) {
+    return undefined
+  }
+  return listViewStore.selectedLevelId.value
+}
+
 const onShowAll = async () => {
-  addUndo({
-    undo: {
-      fn: async () => {
-        await hideAll()
-      },
-      args: [],
-    },
-    redo: {
-      fn: async () => {
-        await showAll()
-      },
-      args: [],
-    },
-    scope: defineViewScope({ view: activeView.value }),
-  })
-  await showAll()
+  const levelId = getSelectedLevelId()
+  await showAll(undefined, levelId)
 }
 
 const onHideAll = async () => {
-  addUndo({
-    undo: {
-      fn: async () => {
-        await showAll()
-      },
-      args: [],
-    },
-    redo: {
-      fn: async () => {
-        await hideAll()
-      },
-      args: [],
-    },
-    scope: defineViewScope({ view: activeView.value }),
-  })
-  await hideAll()
+  const levelId = getSelectedLevelId()
+  await hideAll(undefined, levelId)
 }
 
 const visibleFields = computed(
   () =>
     fields.value?.filter((field: Field) => {
-      if (!field.initialShow && isLocalMode.value) {
+      if (!field.initialShow && isLocalMode.value && !hasViewFieldDataEditPermission.value) {
         return false
       }
 
@@ -321,6 +288,13 @@ const visibleFields = computed(
       // hide system columns if not enabled
       if (!showSystemFields.value && isSystemColumn(metaColumnById?.value?.[field.fk_column_id!])) {
         return false
+      }
+
+      // For list view with levels, only include selected level's fields
+      if (isList.value && isListConfigured.value && listViewStore?.selectedLevelId.value) {
+        if (field.fk_level_id !== listViewStore.selectedLevelId.value) {
+          return false
+        }
       }
 
       return true
@@ -334,7 +308,7 @@ const isDisabledShowAllColumns = computed(() => {
     !searchCompare(
       fields.value?.map((f) => f.title),
       filterQuery.value,
-    ) || isLocked.value
+    ) || isFieldsMenuReadOnly.value
   )
 })
 
@@ -363,21 +337,6 @@ const showSystemField = computed({
     return showSystemFields.value
   },
   set: (val) => {
-    addUndo({
-      undo: {
-        fn: (v: boolean) => {
-          showSystemFields.value = !v
-        },
-        args: [val],
-      },
-      redo: {
-        fn: (v: boolean) => {
-          showSystemFields.value = v
-        },
-        args: [val],
-      },
-      scope: defineViewScope({ view: activeView.value }),
-    })
     showSystemFields.value = val
   },
 })
@@ -390,6 +349,9 @@ watch(open, (value) => {
   if (!value) return
 
   filterQuery.value = ''
+
+  if (isMobileMode.value) return
+
   setTimeout(() => {
     fieldsMenuSearchRef.value?.focus()
   }, 100)
@@ -403,7 +365,10 @@ watch(
 
     const filterFields =
       newValue
-        .filter((el) => el.fk_column_id && metaColumnById.value[el.fk_column_id].uidt === UITypes.Attachment)
+        .filter(
+          (el) =>
+            el.fk_column_id && [UITypes.Attachment, UITypes.URL].includes(metaColumnById.value[el.fk_column_id]?.uidt as UITypes),
+        )
         .map((field) => {
           return {
             value: field.fk_column_id,
@@ -414,7 +379,7 @@ watch(
     coverOptions.value = [{ value: null, label: t('labels.noImage') }, ...filterFields]
 
     const lookupColumns = newValue
-      .filter((f) => f.fk_column_id && metaColumnById.value[f.fk_column_id].uidt === UITypes.Lookup)
+      .filter((f) => f.fk_column_id && metaColumnById.value[f.fk_column_id]?.uidt === UITypes.Lookup)
       .map((f) => metaColumnById.value[f.fk_column_id!])
 
     const attLookupColumnIds: Set<string> = new Set()
@@ -422,15 +387,16 @@ watch(
     const loadLookupMeta = async (originalCol: ColumnType, column: ColumnType, metaId?: string): Promise<void> => {
       const relationColumn =
         metaId || meta.value?.id
-          ? metas.value[metaId || meta.value?.id]?.columns?.find(
+          ? getMetaByKey(meta.value?.base_id, metaId || meta.value?.id)?.columns?.find(
               (c: ColumnType) => c.id === (column?.colOptions as LookupType)?.fk_relation_column_id,
             )
           : undefined
 
       if (relationColumn?.colOptions?.fk_related_model_id) {
-        await getMeta(relationColumn.colOptions.fk_related_model_id!)
+        const relatedBaseId = (relationColumn.colOptions as any)?.fk_related_base_id || meta.value?.base_id
+        await getMeta({ baseId: relatedBaseId as string, tableIdOrTitle: relationColumn.colOptions.fk_related_model_id! })
 
-        const lookupColumn = metas.value[relationColumn.colOptions.fk_related_model_id]?.columns?.find(
+        const lookupColumn = getMetaByKey(relatedBaseId, relationColumn.colOptions.fk_related_model_id)?.columns?.find(
           (c: any) => c.id === (column?.colOptions as LookupType)?.fk_lookup_column_id,
         ) as ColumnType | undefined
 
@@ -460,6 +426,60 @@ watch(
   },
 )
 
+const prefixColumnOptions = ref<SelectProps['options']>([])
+
+const allowedPrefixTypes = new Set([
+  UITypes.SingleSelect,
+  UITypes.User,
+  UITypes.Checkbox,
+  UITypes.CreatedBy,
+  UITypes.LastModifiedBy,
+])
+
+const updatePrefixColumn = async (val?: string | null) => {
+  if (activeView.value?.type === ViewTypes.LIST && activeView.value?.id && activeView.value?.view) {
+    await updateViewMeta(activeView.value.id, ViewTypes.LIST, {
+      fk_prefix_column_id: val,
+    })
+  }
+}
+
+const prefixColumnId = computed({
+  get: () => {
+    if (activeView.value?.type !== ViewTypes.LIST || !activeView.value?.view) return undefined
+
+    const fk_prefix_column_id = (activeView.value.view as ListType).fk_prefix_column_id
+
+    if (prefixColumnOptions.value?.find((o) => o.value === fk_prefix_column_id)) return fk_prefix_column_id
+    return fk_prefix_column_id === null ? null : undefined
+  },
+  set: async (val) => {
+    if (val !== prefixColumnId.value) {
+      await updatePrefixColumn(val)
+    }
+  },
+})
+
+watch(
+  fields,
+  (newValue) => {
+    if (!newValue || isPublic.value || activeView.value?.type !== ViewTypes.LIST) return
+
+    const filterFields =
+      newValue
+        .filter((el) => el.fk_column_id && allowedPrefixTypes.has(metaColumnById.value[el.fk_column_id]?.uidt as UITypes))
+        .map((field) => ({
+          value: field.fk_column_id,
+          label: field.title,
+        })) ?? []
+
+    prefixColumnOptions.value = [{ value: null, label: t('labels.noPrefix') }, ...filterFields]
+  },
+  {
+    immediate: true,
+  },
+)
+
 const addColumnDropdown = ref(false)
 
 const openSubmenusCount = ref(0)
@@ -477,19 +497,48 @@ const showAddLookupDropdown = (field: Field) => {
   return !!(isAddingColumnAllowed.value && !isLocalMode.value && isLinksOrLTAR(meta.value?.columnsById?.[field.fk_column_id]))
 }
 
+const { confirmHide } = useHideRequiredFieldConfirm()
+
 function conditionalToggleFieldVisibility(field: Field) {
-  if (showAddLookupDropdown(field) || isLocked.value) {
+  if (showAddLookupDropdown(field) || isFieldsMenuReadOnly.value) {
     return
   }
 
-  field.show = !field.show
-  toggleFieldVisibility(field.show, field)
+  // For editor role we just have to show hidden field without giving access to change field visibility
+  if (!field.initialShow && isLocalMode.value && hasViewFieldDataEditPermission.value) {
+    return
+  }
+
+  // Hiding a required NOT-NULL-no-default column would silently break
+  // inline row create (#13838) — warn the user. Showing a hidden field
+  // is always safe; only gate the hide direction.
+  const turningOff = field.show
+  if (turningOff) {
+    const column = meta.value?.columnsById?.[field.fk_column_id!] as ColumnType | undefined
+    confirmHide(column, () => {
+      field.show = false
+      toggleFieldVisibility(false, field)
+    })
+    return
+  }
+
+  field.show = true
+  toggleFieldVisibility(true, field)
 }
 
 function handleFieldVisibilityClick(field: Field) {
   if (isLinksOrLTAR(meta.value?.columnsById?.[field.fk_column_id!])) {
-    field.show = !field.show
-    toggleFieldVisibility(field.show, field)
+    const turningOff = field.show
+    if (turningOff) {
+      const column = meta.value?.columnsById?.[field.fk_column_id!] as ColumnType | undefined
+      confirmHide(column, () => {
+        field.show = false
+        toggleFieldVisibility(false, field)
+      })
+      return
+    }
+    field.show = true
+    toggleFieldVisibility(true, field)
   }
 }
 
@@ -510,75 +559,101 @@ const onFieldsMenuDropdownVisibilityChange = (value: boolean) => {
 const onAddColumnDropdownVisibilityChange = () => {
   addColumnDropdown.value = true
 
-  if (editOrAddProviderRef.value && !editOrAddProviderRef.value?.shouldKeepModalOpen()) {
+  if (editOrAddProviderRef.value && !editOrAddProviderRef.value?.shouldKeepModalOpen?.()) {
     addColumnDropdown.value = false
   }
 }
+
+useFieldsMenuCommands({
+  view: activeView,
+  isPublic,
+  canAddField: computed(() => isAddingColumnAllowed.value && !isLocalMode.value),
+  isReadOnly: isFieldsMenuReadOnly,
+  visibleFields,
+  metaColumnById,
+  openAddField: async () => {
+    open.value = true
+    await nextTick()
+    addColumnDropdown.value = true
+  },
+  toggleField: conditionalToggleFieldVisibility,
+  showAll: onShowAll,
+  hideAll: onHideAll,
+})
 </script>
 
 <template>
-  <NcDropdown
+  <NcDropDrawer
     v-model:visible="open"
     :trigger="['click']"
-    class="!xs:hidden"
     overlay-class-name="nc-dropdown-fields-menu nc-toolbar-dropdown overflow-hidden"
+    drawer-body-class-name="nc-dropdown-fields-menu !px-0 !pb-0 h-full"
+    :scrollable-body="false"
     :auto-close="openSubmenusCount === 0"
     @visible-change="onFieldsMenuDropdownVisibilityChange"
   >
-    <NcTooltip :disabled="!isMobileMode && !isToolbarIconMode" :class="{ 'nc-active-btn': numberOfHiddenFields }">
-      <template #title>
-        {{
-          activeView?.type === ViewTypes.KANBAN || activeView?.type === ViewTypes.GALLERY
-            ? $t('title.editCards')
-            : $t('objects.fields')
-        }}
-      </template>
+    <template #default="{ onClick }">
+      <NcTooltip :disabled="!isMobileMode && !isToolbarIconMode" :class="{ 'nc-active-btn': numberOfHiddenFields }">
+        <template #title>
+          {{
+            activeView?.type === ViewTypes.KANBAN || activeView?.type === ViewTypes.GALLERY
+              ? $t('title.editCards')
+              : $t('objects.fields')
+          }}
+        </template>
 
-      <NcButton
-        v-e="['c:fields']"
-        class="nc-fields-menu-btn nc-toolbar-btn !h-7 !border-0"
-        size="small"
-        type="secondary"
-        :show-as-disabled="isLocked"
-      >
-        <div class="flex items-center gap-1">
-          <div class="flex items-center gap-2 min-h-5">
-            <GeneralIcon
-              v-if="activeView?.type === ViewTypes.KANBAN || activeView?.type === ViewTypes.GALLERY"
-              class="h-4 w-4"
-              icon="creditCard"
-            />
-            <component :is="iconMap.fields" v-else class="h-4 w-4" />
+        <NcButton
+          v-e="['c:fields']"
+          class="nc-fields-menu-btn nc-toolbar-btn !h-7 !border-0"
+          size="small"
+          type="secondary"
+          :show-as-disabled="isFieldsMenuReadOnly"
+          @click="onClick"
+        >
+          <div class="flex items-center gap-1">
+            <div class="flex items-center gap-2 min-h-5">
+              <GeneralIcon
+                v-if="activeView?.type === ViewTypes.KANBAN || activeView?.type === ViewTypes.GALLERY"
+                class="h-4 w-4"
+                icon="creditCard"
+              />
+              <component :is="iconMap.fields" v-else class="h-4 w-4" />
 
-            <!-- Fields -->
-            <span v-if="!isMobileMode && !isToolbarIconMode" class="text-capitalize !text-small1 font-medium">
-              <template v-if="activeView?.type === ViewTypes.KANBAN || activeView?.type === ViewTypes.GALLERY">
-                {{ $t('title.editCards') }}
-              </template>
-              <template v-else>
-                {{ $t('objects.fields') }}
-              </template>
+              <!-- Fields -->
+              <span v-if="!isMobileMode && !isToolbarIconMode" class="text-capitalize !text-small1 font-medium">
+                <template v-if="activeView?.type === ViewTypes.KANBAN || activeView?.type === ViewTypes.GALLERY">
+                  {{ $t('title.editCards') }}
+                </template>
+                <template v-else>
+                  {{ $t('objects.fields') }}
+                </template>
+              </span>
+            </div>
+            <span v-if="numberOfHiddenFields" class="bg-nc-bg-brand text-nc-content-brand nc-toolbar-btn-chip">
+              {{ numberOfHiddenFields }}
             </span>
           </div>
-          <span v-if="numberOfHiddenFields" class="bg-brand-50 text-brand-500 nc-toolbar-btn-chip">
-            {{ numberOfHiddenFields }}
-          </span>
-        </div>
-      </NcButton>
-    </NcTooltip>
-
+        </NcButton>
+      </NcTooltip>
+    </template>
     <template #overlay>
-      <div class="w-[320px] rounded-lg nc-table-toolbar-menu" data-testid="nc-fields-menu" @click.stop>
+      <div
+        class="w-full xs:(h-full flex flex-col) sm:w-[320px] rounded-lg nc-table-toolbar-menu"
+        data-testid="nc-fields-menu"
+        @click.stop
+      >
         <div
           v-if="!isPublic && (activeView?.type === ViewTypes.GALLERY || activeView?.type === ViewTypes.KANBAN)"
-          class="flex items-center gap-2 p-2 w-80 border-b-1 border-gray-100"
+          class="flex items-center gap-2 p-2 sm:w-80 border-b-1 border-nc-border-gray-light"
         >
-          <div class="pl-2 flex text-sm select-none text-gray-600">{{ $t('labels.coverImageField') }}</div>
+          <div class="pl-2 flex text-sm select-none text-nc-content-gray-subtle2 xs:flex-1">
+            {{ $t('labels.coverImageField') }}
+          </div>
 
           <div
-            class="flex-1 nc-dropdown-cover-image-wrapper flex items-stretch border-1 border-gray-200 rounded-lg transition-all duration-0.3s max-w-[206px]"
+            class="flex-1 nc-dropdown-cover-image-wrapper flex items-stretch border-1 border-nc-border-gray-medium rounded-lg transition-all duration-0.3s max-w-[206px] mr-2"
             :class="{
-              'nc-disabled': isLocked,
+              'nc-disabled': isFieldsMenuReadOnly,
             }"
           >
             <a-select
@@ -586,13 +661,13 @@ const onAddColumnDropdownVisibilityChange = () => {
               class="flex-1 max-w-[calc(100%_-_33px)]"
               dropdown-class-name="nc-dropdown-cover-image !rounded-lg"
               :bordered="false"
-              :disabled="isLocked"
+              :disabled="isFieldsMenuReadOnly"
               @click.stop
             >
-              <template #suffixIcon><GeneralIcon class="text-gray-700" icon="arrowDown" /></template>
+              <template #suffixIcon><GeneralIcon class="text-nc-content-gray-subtle" icon="arrowDown" /></template>
 
               <a-select-option v-for="option of coverOptions" :key="option.value" :value="option.value">
-                <div class="w-full flex gap-2 items-center justify-between max-w-[400px]">
+                <div class="w-full h-full flex gap-2 items-center justify-between max-w-[400px]">
                   <div
                     class="flex-1 flex items-center gap-1"
                     :class="{
@@ -618,7 +693,7 @@ const onAddColumnDropdownVisibilityChange = () => {
                     v-if="coverImageColumnId === option.value"
                     id="nc-selected-item-icon"
                     icon="check"
-                    class="flex-none text-primary w-4 h-4"
+                    class="flex-none text-nc-content-brand w-4 h-4"
                   />
                 </div>
               </a-select-option>
@@ -626,18 +701,18 @@ const onAddColumnDropdownVisibilityChange = () => {
             <NcDropdown
               v-if="coverImageObjectFit"
               v-model:visible="coverImageObjectFitDropdown.isOpen"
-              :disabled="isLocked"
+              :disabled="isFieldsMenuReadOnly"
               placement="bottomRight"
             >
               <button
-                class="flex items-center px-2 border-l-1 border-gray-200 disabled:(cursor-not-allowed opacity-80)"
-                :disabled="isLocked"
+                class="flex items-center px-2 border-l-1 border-nc-border-gray-medium disabled:(cursor-not-allowed opacity-80)"
+                :disabled="isFieldsMenuReadOnly"
               >
                 <GeneralIcon
                   icon="settings"
                   class="h-4 w-4"
                   :class="{
-                    '!text-brand-500': coverImageObjectFitDropdown.isOpen,
+                    '!text-nc-content-brand': coverImageObjectFitDropdown.isOpen,
                   }"
                 />
               </button>
@@ -662,7 +737,7 @@ const onAddColumnDropdownVisibilityChange = () => {
                     <GeneralIcon
                       v-else-if="option.value === coverImageObjectFit"
                       icon="check"
-                      class="flex-none text-primary w-4 h-4"
+                      class="flex-none text-nc-content-brand w-4 h-4"
                     />
                   </NcMenuItem>
                 </NcMenu>
@@ -671,6 +746,63 @@ const onAddColumnDropdownVisibilityChange = () => {
           </div>
         </div>
 
+        <div v-if="!isPublic && isList" class="flex items-center gap-2 p-2 w-80 border-b-1 border-nc-border-gray-light">
+          <div class="pl-2 flex text-sm select-none text-nc-content-gray-subtle2">{{ $t('labels.prefixField') }}</div>
+
+          <div
+            class="flex-1 nc-dropdown-prefix-column-wrapper flex items-stretch border-1 border-nc-border-gray-medium rounded-lg transition-all duration-0.3s"
+            :class="{
+              'nc-disabled': isFieldsMenuReadOnly,
+            }"
+          >
+            <a-select
+              v-model:value="prefixColumnId"
+              class="flex-1 w-full"
+              dropdown-class-name="nc-dropdown-prefix-column !rounded-lg"
+              :bordered="false"
+              :disabled="isFieldsMenuReadOnly"
+              @click.stop
+            >
+              <template #suffixIcon><GeneralIcon class="text-nc-content-gray-subtle" icon="arrowDown" /></template>
+
+              <a-select-option v-for="option of prefixColumnOptions" :key="option.value" :value="option.value">
+                <div class="w-full flex gap-2 items-center justify-between max-w-[400px]">
+                  <div
+                    class="flex-1 flex items-center gap-1"
+                    :class="{
+                      'max-w-[calc(100%_-_20px)]': prefixColumnId === option.value,
+                      'max-w-full': prefixColumnId !== option.value,
+                    }"
+                  >
+                    <SmartsheetHeaderIcon
+                      v-if="option.value && metaColumnById[option.value]"
+                      :column="metaColumnById[option.value]"
+                      class="!w-3.5 !h-3.5 !ml-0"
+                      color="text-nc-content-gray-subtle"
+                    />
+
+                    <NcTooltip class="flex-1 max-w-[calc(100%_-_20px)] truncate" show-on-truncate-only>
+                      <template #title>
+                        {{ option.label }}
+                      </template>
+                      <template #default>{{ option.label }}</template>
+                    </NcTooltip>
+                  </div>
+                  <GeneralIcon
+                    v-if="prefixColumnId === option.value"
+                    id="nc-selected-item-icon"
+                    icon="check"
+                    class="flex-none text-nc-content-brand w-4 h-4"
+                  />
+                </div>
+              </a-select-option>
+            </a-select>
+          </div>
+        </div>
+
+        <div v-if="isList && isListConfigured" class="px-2 py-2 border-b-1">
+          <SmartsheetToolbarListLevelSelector />
+        </div>
         <div class="py-2" @click.stop>
           <a-input
             ref="fieldsMenuSearchRef"
@@ -685,7 +817,7 @@ const onAddColumnDropdownVisibilityChange = () => {
                   v-model:checked="showAllColumns"
                   :disabled="isDisabledShowAllColumns"
                   :loading="isLoadingShowAllColumns"
-                  size="xsmall"
+                  :size="getResponsiveValue('small', 'xsmall')"
                   class="!mr-1 nc-fields-toggle-show-all-fields"
                 />
               </div>
@@ -694,27 +826,29 @@ const onAddColumnDropdownVisibilityChange = () => {
         </div>
 
         <div
-          class="flex flex-col nc-scrollbar-thin max-h-[315px] min-h-[240px] p-2 overflow-y-auto border-t-1 border-nc-border-gray-medium"
+          class="flex flex-col nc-scrollbar-thin xs:flex-1 sm:(max-h-[315px] min-h-[240px]) p-2 overflow-y-auto border-t-1 border-nc-border-gray-medium"
           style="scrollbar-gutter: stable !important"
         >
           <div class="nc-fields-list">
             <div
               v-if="!localFilteredFieldList.length"
-              class="px-2 py-6 text-gray-500 flex flex-col items-center gap-6 text-center"
+              class="px-2 py-6 text-nc-content-gray-muted flex flex-col items-center gap-6 text-center"
             >
               <img
                 src="~assets/img/placeholder/no-search-result-found.png"
                 class="!w-[164px] flex-none"
-                alt="No search results found"
+                :alt="$t('title.noSearchResultsFound')"
               />
 
               {{ $t('title.noResultsMatchedYourSearch') }}
             </div>
             <Draggable
+              v-bind="getDraggableAutoScrollOptions({ scrollSensitivity: 40 })"
               v-model="fields"
               item-key="id"
               ghost-class="nc-fields-menu-items-ghost"
-              :disabled="isLocked"
+              :disabled="isFieldsMenuReadOnly || isMobileMode"
+              :filter="isTouchEvent"
               @change="onMove($event)"
               @start="isDragging = true"
               @end="isDragging = false"
@@ -726,16 +860,17 @@ const onAddColumnDropdownVisibilityChange = () => {
                   :data-testid="`nc-fields-menu-${field.title}`"
                   class="nc-fields-menu-item pl-2 flex flex-row items-center rounded-md"
                   :class="{
-                    'hover:bg-gray-100': !isLocked,
+                    'hover:bg-nc-bg-gray-light': !isFieldsMenuReadOnly,
                   }"
                   @click.stop
                 >
                   <component
                     :is="iconMap.drag"
-                    class="!h-3.75 text-gray-600 mr-1"
+                    v-if="!isMobileMode"
+                    class="!h-3.75 text-nc-content-gray-subtle2 mr-1"
                     :class="{
-                      'cursor-not-allowed': isLocked,
-                      'cursor-move': !isLocked,
+                      'cursor-not-allowed': isFieldsMenuReadOnly,
+                      'cursor-move': !isFieldsMenuReadOnly,
                     }"
                   />
                   <SmartsheetToolbarAddLookupsDropdown
@@ -749,9 +884,9 @@ const onAddColumnDropdownVisibilityChange = () => {
                     <template #default="{ isOpened }">
                       <div
                         v-e="['a:fields:show-hide']"
-                        class="flex flex-row items-center w-full truncate ml-1 py-[5px] pr-2"
+                        class="flex flex-row items-center w-full truncate ml-1 py-2 sm:py-[5px] pr-2"
                         :class="{
-                          'cursor-pointer': !isLocked,
+                          'cursor-pointer': !isFieldsMenuReadOnly,
                           'is-opened-add-lookup': isOpened,
                         }"
                         @click="conditionalToggleFieldVisibility(field)"
@@ -796,65 +931,91 @@ const onAddColumnDropdownVisibilityChange = () => {
                           </NcTooltip>
                         </div>
 
-                        <div v-if="activeView.type === ViewTypes.CALENDAR" class="flex mr-2">
+                        <div
+                          v-if="
+                            activeView.type === ViewTypes.CALENDAR ||
+                            activeView.type === ViewTypes.TIMELINE ||
+                            activeView.type === ViewTypes.GANTT
+                          "
+                          class="flex mr-2"
+                        >
                           <NcButton
                             :class="{
-                              '!text-primary !bg-brand-50 hover:!bg-brand-100 active:!bg-brand-200': field.bold,
+                              '!text-nc-content-brand !bg-nc-bg-brand hover:!bg-nc-brand-100 active:!bg-nc-brand-200': field.bold,
                               '!rounded-r-none': field.italic,
                             }"
-                            class="!w-5 !h-5 hover:!bg-gray-200 active:!bg-gray-300 relative"
+                            class="!w-5 !h-5 hover:!bg-nc-bg-gray-medium active:!bg-nc-bg-gray-dark relative"
                             size="xsmall"
                             type="text"
-                            :disabled="isLocked"
+                            :disabled="isFieldsMenuReadOnly"
                             @click.stop="toggleFieldStyles(field, 'bold', !field.bold)"
                           >
                             <component :is="iconMap.bold" class="!w-3.5 !h-3.5" />
                             <div
                               v-if="field.bold"
-                              class="bg-primary w-1.25 h-1.25 rounded-full absolute top-0.25 right-0.5 border-1 border-white"
+                              class="bg-primary w-1.25 h-1.25 rounded-full absolute top-0.25 right-0.5 border-1 border-base-white"
                             />
                           </NcButton>
                           <NcButton
                             :class="{
-                              '!text-primary !bg-brand-50 hover:!bg-brand-100 active:!bg-brand-200': field.italic,
+                              '!text-nc-content-brand !bg-nc-bg-brand hover:!bg-nc-brand-100 active:!bg-nc-brand-200':
+                                field.italic,
                               '!rounded-l-none': field.bold,
                               '!rounded-r-none': field.underline,
                             }"
-                            class="!w-5 !h-5 hover:!bg-gray-200 active:!bg-gray-300 relative"
+                            class="!w-5 !h-5 hover:!bg-nc-bg-gray-medium active:!bg-nc-bg-gray-dark relative"
                             size="xsmall"
                             type="text"
-                            :disabled="isLocked"
+                            :disabled="isFieldsMenuReadOnly"
                             @click.stop="toggleFieldStyles(field, 'italic', !field.italic)"
                           >
                             <component :is="iconMap.italic" class="!w-3.5 !h-3.5" />
                             <div
                               v-if="field.italic"
-                              class="bg-primary w-1.25 h-1.25 rounded-full absolute top-0.25 right-0.5 border-1 border-white"
+                              class="bg-primary w-1.25 h-1.25 rounded-full absolute top-0.25 right-0.5 border-1 border-base-white"
                             />
                           </NcButton>
                           <NcButton
                             :class="{
-                              '!text-primary !bg-brand-50 hover:!bg-brand-100 active:!bg-brand-200': field.underline,
+                              '!text-nc-content-brand !bg-nc-bg-brand hover:!bg-nc-brand-100 active:!bg-nc-brand-200':
+                                field.underline,
                               '!rounded-l-none': field.italic,
                             }"
-                            class="!w-5 !h-5 hover:!bg-gray-200 active:!bg-gray-300 relative"
+                            class="!w-5 !h-5 hover:!bg-nc-bg-gray-medium active:!bg-nc-bg-gray-dark relative"
                             size="xsmall"
                             type="text"
-                            :disabled="isLocked"
+                            :disabled="isFieldsMenuReadOnly"
                             @click.stop="toggleFieldStyles(field, 'underline', !field.underline)"
                           >
                             <component :is="iconMap.underline" class="!w-3.5 !h-3.5" />
                             <div
                               v-if="field.underline"
-                              class="bg-primary w-1.25 h-1.25 rounded-full absolute top-0.25 right-0.5 border-1 border-white"
+                              class="bg-primary w-1.25 h-1.25 rounded-full absolute top-0.25 right-0.5 border-1 border-base-white"
                             />
                           </NcButton>
                         </div>
+
+                        <NcTooltip
+                          v-if="!field.show && isHideBlockingRequired(meta?.columnsById?.[field.fk_column_id!])"
+                          placement="left"
+                          class="flex items-center mr-1.5"
+                        >
+                          <template #title>
+                            {{ $t('msg.warning.hideRequiredField.hiddenBadge') }}
+                          </template>
+                          <GeneralIcon
+                            icon="alertTriangleSolid"
+                            class="!w-3.5 !h-3.5 text-nc-content-yellow-dark"
+                            data-testid="nc-field-hidden-required-warning"
+                            @click.stop
+                          />
+                        </NcTooltip>
+
                         <span class="flex children:flex-none" @click.stop="conditionalToggleFieldVisibility(field)">
                           <NcSwitch
                             :checked="field.show"
-                            :disabled="field.isViewEssentialField || isLocked || isLoadingShowAllColumns"
-                            size="xxsmall"
+                            :disabled="field.isViewEssentialField || isFieldsMenuReadOnly || isLoadingShowAllColumns"
+                            :size="getResponsiveValue('xsmall', 'xxsmall')"
                             @change="$e('a:fields:show-hide')"
                             @click="handleFieldVisibilityClick(field)"
                           />
@@ -871,23 +1032,23 @@ const onAddColumnDropdownVisibilityChange = () => {
         </div>
 
         <div
-          v-if="!isLocalMode && !filterQuery"
+          v-if="!isLocalMode && !filterQuery && !isFieldsMenuReadOnly"
           class="flex px-2 gap-1 py-2 border-t-1 justify-between border-nc-border-gray-medium"
         >
           <NcButton
-            class="nc-fields-show-system-fields !px-2 !font-semibold"
-            size="small"
+            class="nc-fields-show-system-fields !px-2 !font-normal"
+            size="xs"
             type="text"
-            :disabled="isLocked"
+            :aria-pressed="showSystemField"
             @click="showSystemField = !showSystemField"
           >
             <GeneralIcon :icon="showSystemField ? 'eyeSlash' : 'eye'" class="!w-4 !h-4 mr-2" />
             <span> {{ $t('title.systemFields') }} </span>
           </NcButton>
           <NcDropdown
-            v-if="isAddingColumnAllowed"
+            v-if="isAddingColumnAllowed || !!addFieldReason"
             v-model:visible="addColumnDropdown"
-            :trigger="['click']"
+            :trigger="addFieldReason ? [] : ['click']"
             overlay-class-name="nc-dropdown-add-column !bg-transparent !border-none !shadow-none !rounded-2xl"
             placement="right"
             :align="{
@@ -895,10 +1056,19 @@ const onAddColumnDropdownVisibilityChange = () => {
             }"
             @visible-change="onAddColumnDropdownVisibilityChange"
           >
-            <NcButton class="nc-fields-add-new-field !font-semibold !px-2" size="small" type="text">
-              <GeneralIcon icon="ncPlus" class="!w-4 !h-4 mr-1" />
-              <span>{{ t('general.new') }} {{ t('objects.field') }}</span>
-            </NcButton>
+            <NcTooltip :disabled="!addFieldReason">
+              <template #title>{{ addFieldReason ? $t(addFieldReason) : '' }}</template>
+              <NcButton
+                text-color="primary"
+                class="nc-fields-add-new-field !font-normal !px-2"
+                size="xs"
+                type="text"
+                :disabled="!!addFieldReason"
+              >
+                <GeneralIcon icon="ncPlus" class="!w-4 !h-4 mr-1" />
+                <span>{{ $t('general.new') }} {{ $t('objects.field') }}</span>
+              </NcButton>
+            </NcTooltip>
             <template #overlay>
               <div class="nc-edit-or-add-provider-wrapper">
                 <LazySmartsheetColumnEditOrAddProvider
@@ -914,15 +1084,22 @@ const onAddColumnDropdownVisibilityChange = () => {
           </NcDropdown>
         </div>
 
-        <GeneralLockedViewFooter v-if="isLocked" @on-open="open = false" />
+        <GeneralLockedViewFooter
+          v-if="isFieldsMenuReadOnly"
+          :show-icon="isLocked"
+          :show-unlock-button="isLocked"
+          @on-open="open = false"
+        >
+          <template v-if="!isLocked" #title> {{ $t('msg.info.noPermissionToEditView') }} </template>
+        </GeneralLockedViewFooter>
       </div>
     </template>
-  </NcDropdown>
+  </NcDropDrawer>
 </template>
 
 <style lang="scss" scoped>
 :deep(.nc-toolbar-dropdown-search-field-input .ant-input::placeholder) {
-  @apply text-gray-500;
+  @apply text-nc-content-gray-muted;
 }
 :deep(.xxsmall) {
   @apply !min-w-0;
@@ -930,18 +1107,12 @@ const onAddColumnDropdownVisibilityChange = () => {
 
 .nc-fields-menu-item {
   &:has(.is-opened-add-lookup) {
-    @apply bg-gray-100;
+    @apply bg-nc-bg-gray-light;
   }
 }
 
 .nc-fields-menu-items-ghost {
-  @apply bg-gray-50;
-}
-
-.nc-fields-add-new-field {
-  &:not(:disabled) {
-    @apply text-primary hover:text-primary;
-  }
+  @apply bg-nc-bg-gray-extralight;
 }
 
 .nc-cover-image-object-fit-dropdown-menu {
@@ -951,21 +1122,41 @@ const onAddColumnDropdownVisibilityChange = () => {
 }
 .nc-dropdown-cover-image-wrapper {
   @apply h-8;
+
   &:not(.nc-disabled):not(:focus-within) {
     @apply shadow-default hover:shadow-hover;
   }
   &:not(.nc-disabled):focus-within {
-    @apply shadow-selected border-brand-500;
+    @apply shadow-selected border-nc-border-brand;
+  }
+}
+.nc-dropdown-prefix-column-wrapper {
+  @apply h-8;
+
+  &:not(.nc-disabled):not(:focus-within) {
+    @apply shadow-default hover:shadow-hover;
+  }
+  &:not(.nc-disabled):focus-within {
+    @apply shadow-selected border-nc-border-brand;
   }
 }
 
 :deep(.ant-input-affix-wrapper) {
   &:not(.ant-input-affix-wrapper-disabled):not(.ant-input-affix-wrapper-focused):not(:focus) {
-    @apply shadow-default hover:(shadow-hover border-gray-200);
+    @apply shadow-default hover:(shadow-hover border-nc-border-gray-medium);
   }
   &.ant-input-affix-wrapper-focused,
   &:focus {
-    @apply border-brand-500 shadow-selected;
+    @apply border-nc-border-brand shadow-selected;
+  }
+}
+
+:deep(.selector-level) {
+  &:has(.level-three) {
+    @apply max-w-24.5;
+  }
+  &:has(.level-two) {
+    @apply max-w-23;
   }
 }
 </style>

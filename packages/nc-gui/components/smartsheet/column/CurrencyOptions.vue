@@ -40,7 +40,8 @@ const validators = {
   ],
 }
 
-const { setAdditionalValidations, setAvoidShowingToastMsgForValidations, validateInfos, isPg } = useColumnCreateStoreOrThrow()
+const { setAdditionalValidations, setAvoidShowingToastMsgForValidations, validateInfos, isPg, isEdit, column } =
+  useColumnCreateStoreOrThrow()
 
 setAdditionalValidations({
   ...validators,
@@ -66,9 +67,16 @@ function filterOption(input: string, option: { value: string; key: string }) {
   return searchCompare([option.value, option.key], input)
 }
 
+const { defaultCurrency } = useDefaultCurrency()
+
+// A field that was already a currency keeps its saved settings; only a new one starts from the user's default.
+const wasCurrency =
+  isEdit.value && (column.value?.uidt === UITypes.Currency || parseProp(column.value?.meta)?.display_type === UITypes.Currency)
+
 // set default value
 vModel.value.meta = {
   ...ColumnHelper.getColumnDefaultMeta(UITypes.Currency),
+  ...(wasCurrency ? {} : defaultCurrency.value),
   ...(vModel.value.meta || {}),
 }
 
@@ -96,7 +104,7 @@ const onPrecisionChange = (value: number) => {
           :disabled="isMoney && isPg"
           dropdown-class-name="nc-dropdown-currency-cell-locale"
         >
-          <template #suffixIcon> <GeneralIcon icon="arrowDown" class="text-gray-700" /> </template>
+          <template #suffixIcon> <GeneralIcon icon="arrowDown" class="text-nc-content-gray-subtle" /> </template>
 
           <a-select-option v-for="currencyLocale of currencyLocaleList" :key="currencyLocale.text" :value="currencyLocale.value">
             <div class="flex gap-2 w-full truncate items-center">
@@ -109,7 +117,7 @@ const onPrecisionChange = (value: number) => {
                 :is="iconMap.check"
                 v-if="vModel.meta.currency_locale === currencyLocale.value"
                 id="nc-selected-item-icon"
-                class="text-primary w-4 h-4"
+                class="text-nc-content-brand w-4 h-4"
               />
             </div>
           </a-select-option>
@@ -127,7 +135,7 @@ const onPrecisionChange = (value: number) => {
           :disabled="isMoney && isPg"
           dropdown-class-name="nc-dropdown-currency-cell-code"
         >
-          <template #suffixIcon> <GeneralIcon icon="arrowDown" class="text-gray-700" /> </template>
+          <template #suffixIcon> <GeneralIcon icon="arrowDown" class="text-nc-content-gray-subtle" /> </template>
 
           <a-select-option v-for="(currencyCode, i) of currencyList" :key="i" :value="currencyCode">
             <div class="flex gap-2 w-full justify-between items-center">
@@ -136,7 +144,7 @@ const onPrecisionChange = (value: number) => {
                 :is="iconMap.check"
                 v-if="vModel.meta.currency_code === currencyCode"
                 id="nc-selected-item-icon"
-                class="text-primary w-4 h-4"
+                class="text-nc-content-brand w-4 h-4"
               />
             </div>
           </a-select-option>
@@ -150,11 +158,11 @@ const onPrecisionChange = (value: number) => {
           v-if="vModel.meta?.precision || vModel.meta?.precision === 0"
           v-model:value="vModel.meta.precision"
           :disabled="isMoney && isPg"
-          dropdown-class-name="nc-dropdown-decimal-format"
+          dropdown-class-name="nc-dropdown-currency-precision-format"
           @change="onPrecisionChange"
         >
           <template #suffixIcon>
-            <GeneralIcon icon="arrowDown" class="text-gray-700" />
+            <GeneralIcon icon="arrowDown" class="text-nc-content-gray-subtle" />
           </template>
           <a-select-option v-for="(format, i) of precisionFormats" :key="i" :value="format">
             <div class="flex gap-2 w-full justify-between items-center">
@@ -163,12 +171,20 @@ const onPrecisionChange = (value: number) => {
                 :is="iconMap.check"
                 v-if="vModel.meta.precision === format"
                 id="nc-selected-item-icon"
-                class="text-primary w-4 h-4"
+                class="text-nc-content-brand w-4 h-4"
               />
             </div>
           </a-select-option>
         </a-select>
       </a-form-item>
+    </a-col>
+
+    <a-col :span="24" class="mt-4">
+      <SmartsheetColumnAbbreviationSelect
+        v-model:value="vModel.meta.abbreviate"
+        :disabled="isMoney && isPg"
+        dropdown-class-name="nc-dropdown-currency-abbreviation-format"
+      />
     </a-col>
 
     <a-col v-if="isMoney && isPg">

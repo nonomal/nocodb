@@ -28,20 +28,19 @@ import {
   ATTACHMENT_ROOTS,
   isPreviewAllowed,
   localFileExists,
+  sendLocalFile,
 } from '~/helpers/attachmentHelpers';
-import { DataTableService } from '~/services/data-table.service';
 import { TenantContext } from '~/decorators/tenant-context.decorator';
 import { DataApiLimiterGuard } from '~/guards/data-api-limiter.guard';
 import { Acl } from '~/middlewares/extract-ids/extract-ids.middleware';
-import { Column } from '~/models';
-import { NcError } from '~/helpers/catchError';
+import {
+  NC_DATA_IMPORT_FILE_SIZE,
+  NC_MULTIPART_FIELD_LIMITS,
+} from '~/constants';
 
 @Controller()
 export class AttachmentsController {
-  constructor(
-    private readonly attachmentsService: AttachmentsService,
-    private readonly dataTableService: DataTableService,
-  ) {}
+  constructor(private readonly attachmentsService: AttachmentsService) {}
 
   @UseGuards(MetaApiLimiterGuard, GlobalGuard)
   @Post(['/api/v1/db/storage/upload', '/api/v2/storage/upload'])
@@ -82,6 +81,31 @@ export class AttachmentsController {
     return attachments;
   }
 
+  @UseGuards(MetaApiLimiterGuard, GlobalGuard)
+  @Post(['/api/v1/db/data-import/upload'])
+  @HttpCode(200)
+  @UseInterceptors(
+    UploadAllowedInterceptor,
+    AnyFilesInterceptor({
+      limits: {
+        ...NC_MULTIPART_FIELD_LIMITS,
+        fileSize: NC_DATA_IMPORT_FILE_SIZE,
+      },
+    }),
+  )
+  async dataImportUpload(
+    @UploadedFiles() files: Array<FileType>,
+    @Req() req: NcRequest,
+  ) {
+    const attachments = await this.attachmentsService.upload({
+      files,
+      path: req.query?.path?.toString(),
+      req,
+    });
+
+    return attachments;
+  }
+
   // @Get(/^\/download\/(.+)$/)
   // , getCacheMiddleware(), catchError(fileRead));
   @Get('/download/:filename(*)')
@@ -92,9 +116,10 @@ export class AttachmentsController {
     @Query('filename') queryFilename?: string,
   ) {
     try {
-      const file = await this.attachmentsService.getFile({
-        path: path.join('nc', 'uploads', filename),
-      });
+      const filePath = joinUnder(path.join('nc', 'uploads'), filename);
+      if (!filePath) return res.status(404).send('Not found');
+
+      const file = await this.attachmentsService.getFile({ path: filePath });
 
       if (!(await localFileExists(file.path))) {
         return res.status(404).send('File not found');
@@ -107,9 +132,13 @@ export class AttachmentsController {
             contentDisposition(queryFilename, { type: 'attachment' }),
           );
         }
-        res.sendFile(file.path);
+        res.setHeader('X-Content-Type-Options', 'nosniff');
+        await sendLocalFile(res, file.path);
       } else {
-        res.download(file.path, queryFilename);
+        await sendLocalFile(res, file.path, {
+          download: true,
+          filename: queryFilename,
+        });
       }
     } catch (e) {
       res.status(404).send('Not found');
@@ -127,15 +156,13 @@ export class AttachmentsController {
     @Query('filename') queryFilename?: string,
   ) {
     try {
-      const file = await this.attachmentsService.getFile({
-        path: path.join(
-          'nc',
-          param1,
-          param2,
-          'uploads',
-          ...filename.split('/'),
-        ),
-      });
+      const filePath = joinUnder(
+        path.join('nc', param1, param2, 'uploads'),
+        ...filename.split('/'),
+      );
+      if (!filePath) return res.status(404).send('Not found');
+
+      const file = await this.attachmentsService.getFile({ path: filePath });
 
       if (!(await localFileExists(file.path))) {
         return res.status(404).send('File not found');
@@ -148,9 +175,13 @@ export class AttachmentsController {
             contentDisposition(queryFilename, { type: 'attachment' }),
           );
         }
-        res.sendFile(file.path);
+        res.setHeader('X-Content-Type-Options', 'nosniff');
+        await sendLocalFile(res, file.path);
       } else {
-        res.download(file.path, queryFilename);
+        await sendLocalFile(res, file.path, {
+          download: true,
+          filename: queryFilename,
+        });
       }
     } catch (e) {
       res.status(404).send('Not found');
@@ -210,7 +241,11 @@ export class AttachmentsController {
         res.setHeader('Content-Encoding', queryResponseContentEncoding);
       }
 
-      res.sendFile(file.path);
+      // Defense-in-depth: never let the browser MIME-sniff an attachment into an
+      // active document type regardless of the served Content-Type.
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+
+      await sendLocalFile(res, file.path);
     } catch (e) {
       res.status(404).send('Not found');
     }
@@ -226,31 +261,18 @@ export class AttachmentsController {
     @Param('rowId') rowId: string,
     @Query('urlOrPath') urlOrPath: string,
   ) {
-    const column = await Column.get(context, {
-      colId: columnId,
-    });
-
-    if (!column) {
-      NcError.fieldNotFound(columnId);
-    }
-
-    const record = await this.dataTableService.dataRead(context, {
-      baseId: context.base_id,
+    return this.attachmentsService.downloadAttachment(context, {
       modelId,
+      columnId,
       rowId,
-      query: {
-        fields: column.title,
-      },
-    });
-
-    if (!record) {
-      NcError.recordNotFound(rowId);
-    }
-
-    return this.attachmentsService.getAttachmentFromRecord({
-      record,
-      column,
       urlOrPath,
     });
   }
+}
+
+// Route params arrive URL-decoded, so `..%2F` survives as `../` and path.join
+// would climb out of the route's root into the rest of `nc/`.
+function joinUnder(root: string, ...segments: string[]): string | null {
+  const joined = path.join(root, ...segments);
+  return joined.startsWith(root + path.sep) ? joined : null;
 }

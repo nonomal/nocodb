@@ -1,7 +1,9 @@
 import { Injectable } from '@nestjs/common';
+import { getTrueCircularReplacer } from 'nocodb-sdk';
 import type { OnModuleInit } from '@nestjs/common';
 import { QueueService } from '~/modules/jobs/fallback/fallback-queue.service';
 import {
+  DATA_EXPORT_CLEAN_UP_CRON,
   JobStatus,
   JobTypes,
   JobVersions,
@@ -10,21 +12,20 @@ import {
 import { Job } from '~/models';
 import { MetaTable, RootScopes } from '~/utils/globals';
 import Noco from '~/Noco';
+import { ncTrace } from '~/helpers/ncTrace';
 
 @Injectable()
 export class JobsService implements OnModuleInit {
   constructor(private readonly fallbackQueueService: QueueService) {}
 
   async onModuleInit() {
-    // await this.fallbackQueueService.add(
-    //   JobTypes.DataExportCleanUp,
-    //   {},
-    //   {
-    //     jobId: JobTypes.DataExportCleanUp,
-    //     // run every 5 hours
-    //     repeat: { cron: '* * * * *' },
-    //   },
-    // );
+    await this.fallbackQueueService.add(
+      { jobName: JobTypes.DataExportCleanUp },
+      {
+        jobId: JobTypes.DataExportCleanUp,
+        repeat: { cron: DATA_EXPORT_CLEAN_UP_CRON },
+      },
+    );
 
     await this.add(JobTypes.InitMigrationJobs, {});
   }
@@ -47,23 +48,31 @@ export class JobsService implements OnModuleInit {
       ...(data?.context || {}),
     };
 
+    data = JSON.parse(JSON.stringify(data, getTrueCircularReplacer()));
+
+    // Links the job span back to the request that queued it.
+    const traceparent = ncTrace.traceparent();
+    if (traceparent && data && typeof data === 'object') {
+      data.ncTraceParent = traceparent;
+    }
+
     let jobData;
 
     if (options?.jobId) {
-      const existingJob = await Job.get(context, options.jobId);
-      if (existingJob) {
-        jobData = existingJob;
-
-        if (existingJob.status !== JobStatus.WAITING) {
-          await Job.update(context, existingJob.id, {
-            status: JobStatus.WAITING,
-          });
-        }
+      if (SKIP_STORING_JOB_META.includes(name as JobTypes)) {
+        jobData = {
+          id: options.jobId,
+        };
       } else {
-        if (SKIP_STORING_JOB_META.includes(name as JobTypes)) {
-          jobData = {
-            id: options.jobId,
-          };
+        const existingJob = await Job.get(context, options.jobId);
+        if (existingJob) {
+          jobData = existingJob;
+
+          if (existingJob.status !== JobStatus.WAITING) {
+            await Job.update(context, existingJob.id, {
+              status: JobStatus.WAITING,
+            });
+          }
         } else {
           jobData = await Job.insert(context, {
             id: `${options.jobId}`,

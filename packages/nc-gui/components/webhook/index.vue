@@ -1,10 +1,27 @@
 <script setup lang="ts">
 import { diff } from 'deep-object-diff'
-import { type HookReqType, type HookTestReqType, type HookType, PlanLimitTypes, hasInputCalls } from 'nocodb-sdk'
+import { defineAsyncComponent } from 'vue'
+import {
+  type FilterType,
+  type HookReqType,
+  type HookTestReqType,
+  type HookType,
+  PlanLimitTypes,
+  hasInputCalls,
+  removeUndefinedFromObj,
+} from 'nocodb-sdk'
 import type { Ref } from 'vue'
 import { onKeyDown } from '@vueuse/core'
-import { UITypes, isLinksOrLTAR, isSystemColumn, isVirtualCol } from 'nocodb-sdk'
+import { UITypes, isLinksOrLTAR, isSystemColumn, isVirtualCol, pickFields } from 'nocodb-sdk'
 import { extractNextDefaultName } from '~/helpers/parsers/parserHelpers'
+import { jsonThemeDark, jsonThemeLight } from '~/components/monaco/json'
+
+const props = defineProps<Props>()
+
+const emits = defineEmits(['close', 'update:value', 'cancel'])
+
+// Define Monaco Editor as an async component
+const MonacoEditor = defineAsyncComponent(() => import('~/components/monaco/Editor.vue'))
 
 interface Props {
   value: boolean
@@ -13,15 +30,13 @@ interface Props {
   showUpgradeModal?: boolean
   sampleDataV2?: any
   stickyScroll?: boolean
+  initialTab?: string
 }
-
-const props = defineProps<Props>()
-
-const emits = defineEmits(['close', 'update:value', 'cancel'])
 
 enum HookTab {
   Configuration = 'configuration',
   Log = 'log',
+  Settings = 'settings',
 }
 
 const { eventList, showUpgradeModal, sampleDataV2 } = toRefs(props)
@@ -30,11 +45,11 @@ const { t } = useI18n()
 
 const { $e, $api } = useNuxtApp()
 
+const { isDark } = useTheme()
+
 const { api, isLoading: loading } = useApi()
 
 const modalVisible = useVModel(props, 'value')
-
-const { clone } = useUndoRedo()
 
 const { hooks } = storeToRefs(useWebhooksStore())
 
@@ -49,8 +64,6 @@ const { appInfo } = useGlobal()
 const { activeTable } = toRefs(useTablesStore())
 
 const { updateStatLimit, showWebhookLogsFeatureAccessModal } = useEeConfig()
-
-const { activeBaseAutomations } = storeToRefs(useAutomationStore())
 
 const defaultHookName = t('labels.webhook')
 
@@ -98,6 +111,8 @@ let hookRef = reactive<
   Omit<HookType, 'notification'> & {
     notification: Record<string, any> & {
       include_user: boolean
+      trigger_form?: boolean
+      trigger_form_id?: string
     }
     eventOperation?: string
     condition: boolean
@@ -116,32 +131,35 @@ let hookRef = reactive<
       body: '{{ json event }}',
       headers: [
         {
-          enabled: false,
+          enabled: true,
           name: '',
           value: '',
         },
       ],
       parameters: [
         {
-          enabled: false,
+          enabled: true,
           name: '',
           value: '',
         },
       ],
       path: '',
     },
+    trigger_form: false,
+    trigger_form_id: undefined,
   },
   condition: false,
   trigger_field: false,
   trigger_fields: [],
+  comment_config: undefined,
   active: true,
   version: 'v3',
 })
 
-const hasUnsavedChanges = computed(() => {
-  if (!props.hook || !hookRef.id || !oldHookRef.value || !hookRef) return true
-
-  return !ncIsEmptyObject(diff(removeUndefinedFromObj(oldHookRef.value), removeUndefinedFromObj(hookRef)))
+// Default comment-filter config used when switching the source to "Comment".
+const defaultCommentConfig = () => ({
+  mention: { enabled: false, scope: 'anyone' as const, user_ids: [] as string[] },
+  commenter: { enabled: false, mode: 'exclude' as const, user_ids: [] as string[] },
 })
 
 const operationsEnum = computed(() => {
@@ -162,8 +180,6 @@ const operationsEnum = computed(() => {
   return result
 })
 
-const isBodyShown = ref(hookRef.version === 'v1' || isEeUI)
-
 const urlTabKey = ref<'params' | 'headers' | 'body'>('params')
 
 const apps: Record<string, any> = ref()
@@ -179,29 +195,52 @@ const sendMeEverythingChecked = ref(true)
 
 const filterRef = ref()
 
+// Surfaces the "modified by another user" banner. Set when a `hook_update`
+// realtime event arrives for the hook currently being edited; cleared when
+// the user reloads or closes.
+const externallyModified = ref(false)
+// Set to true when another user deletes the hook we're editing — disables
+// further saves and tells the user to close the dialog.
+const externallyDeleted = ref(false)
+
 const isDropdownOpen = ref()
 
 const titleDomRef = ref<HTMLInputElement | undefined>()
 
-const notificationTypes = ref([
-  {
-    type: 'URL',
-    label: 'HTTP Webhook',
-  },
-  {
-    type: 'Script',
-    label: 'Run Script',
-  },
-])
+const hasUnsavedChanges = computed(() => {
+  if (!props.hook || !hookRef.id || !oldHookRef.value || !hookRef || showUpgradeModal.value || filterRef.value?.isFilterUpdated)
+    return true
 
-const automationOptions = computed(() => {
-  return activeBaseAutomations.value
-    .filter((automation) => automation.script && !hasInputCalls(automation.script))
-    .map((automation) => ({
-      label: automation.title,
-      value: automation.id,
-    }))
+  return !ncIsEmptyObject(diff(removeUndefinedFromObj(oldHookRef.value), removeUndefinedFromObj(hookRef)))
 })
+
+const notificationTypes = computed(() => {
+  return [
+    {
+      type: 'URL',
+      label: 'HTTP Webhook',
+    },
+    ...(hookRef.event !== 'view'
+      ? [
+          {
+            type: 'Script',
+            label: t('labels.runScript'),
+          },
+        ]
+      : []),
+  ]
+})
+
+const filterScripts = (script: any) => {
+  if (hasInputCalls(script.script)) {
+    return {
+      ...script,
+      ncItemDisabled: true,
+      ncItemTooltip: `Script with user inputs can't be used with webhooks`,
+    }
+  }
+  return script
+}
 
 const toggleOperation = (operation: string) => {
   const ops = [...hookRef.operation]
@@ -216,9 +255,14 @@ const toggleOperation = (operation: string) => {
     hookRef.trigger_field = false
     hookRef.trigger_fields = []
   }
+  if (!ops.includes('insert')) {
+    hookRef.notification.trigger_form = false
+    hookRef.notification.trigger_form_id = undefined
+  }
   hookRef.operation = ops // this will trigger hookRef.operation watch
-  // event other than 'after' has no 'send me everything'
-  sendMeEverythingChecked.value = hookRef.event === 'after' && ops?.length === operationsEnum.value?.length
+  // event other than 'field', 'view', 'after' has no 'send me everything'
+  sendMeEverythingChecked.value =
+    ['field', 'view', 'after', 'comment'].includes(hookRef.event) && ops?.length === operationsEnum.value?.length
 }
 
 const toggleSendMeEverythingChecked = (_evt: Event) => {
@@ -227,22 +271,33 @@ const toggleSendMeEverythingChecked = (_evt: Event) => {
   if (!sendMeEverythingChecked.value) {
     hookRef.trigger_field = false
     hookRef.trigger_fields = []
+    hookRef.notification.trigger_form = false
+    hookRef.notification.trigger_form_id = undefined
   }
 }
 const handleEventChange = (e: string) => {
   sendMeEverythingChecked.value = false
   hookRef.operation = []
   hookRef.event = e as any
-  if (e !== 'after') {
+  if (!['field', 'view', 'after', 'comment'].includes(e)) {
     hookRef.operation = ['trigger']
     hookRef.trigger_field = false
     hookRef.trigger_fields = []
+    hookRef.notification.trigger_form = false
+    hookRef.notification.trigger_form_id = undefined
+  } else {
+    sendMeEverythingChecked.value = true
+    hookRef.operation = sendMeEverythingChecked.value ? [...operationsEnum.value.map((k) => k.value)] : []
   }
 
   // Automatically set active to true when event type is manual
   if (hookRef.event === 'manual') {
     hookRef.active = true
   }
+
+  // Comment source carries its own filter config; initialise it on switch-in
+  // and clear it when switching away so stale filters aren't persisted.
+  hookRef.comment_config = e === 'comment' ? defaultCommentConfig() : undefined
 }
 
 const formInput = ref({
@@ -374,6 +429,21 @@ const validators = computed(() => {
       'notification.payload.path': [
         fieldRequiredValidator(),
         {
+          // Mirrors the backend: an absolute http(s) url once Handlebars expressions render.
+          // A scheme/host from a template (e.g. `{{ vars.API_BASE }}/orders`) is checked at send time.
+          validator: (_: any, path: string) => {
+            if (!path || /^(?:[^/?#]*\/\/)?[^/?#]*/.exec(path.trim())?.[0].includes('{{')) return Promise.resolve()
+            let valid = false
+            try {
+              const url = new URL(path.trim().replace(/\{\{[\s\S]*?\}\}/g, 'x'))
+              valid = ['http:', 'https:'].includes(url.protocol) && !!url.hostname
+            } catch {
+              valid = false
+            }
+            return valid ? Promise.resolve() : Promise.reject(new Error(t('msg.error.invalidURL')))
+          },
+        },
+        {
           validator: (_: any, path: string) => {
             return new Promise<void>((resolve, reject) => {
               showCyclicCallsWarning.value = false
@@ -409,6 +479,20 @@ const validators = computed(() => {
           },
         },
       ],
+      ...(['POST', 'PUT', 'PATCH'].includes(hookRef.notification.payload?.method) && {
+        'notification.payload.body': [
+          {
+            required: true,
+            validator: (_rule: any, value: any) => {
+              if (typeof value === 'string' ? value.trim().length > 0 : !!value) {
+                return Promise.resolve()
+              }
+              const httpMethod = hookRef.notification.payload?.method?.toUpperCase() ?? ''
+              return Promise.reject(new Error(t('msg.error.webhookBodyEmpty', { method: httpMethod })))
+            },
+          },
+        ],
+      }),
     }),
     ...(hookRef.notification.type === 'Email' && {
       'notification.payload.to': [fieldRequiredValidator()],
@@ -500,9 +584,9 @@ function setHook(newHook: HookType) {
     },
   })
   if (
-    toAssign.event === 'after' &&
+    ['field', 'view', 'after', 'comment'].includes(toAssign.event) &&
     toAssign.operation &&
-    toAssign.operation.length === eventList.value.filter((k) => k.value[0] === 'after').length
+    toAssign.operation.length === eventList.value.filter((k) => k.value[0] === toAssign.event).length
   ) {
     sendMeEverythingChecked.value = true
   } else {
@@ -511,7 +595,11 @@ function setHook(newHook: HookType) {
 
   hookRef.trigger_field = !!hookRef?.trigger_field
 
-  oldHookRef.value = clone(hookRef)
+  if (hookRef.event === 'comment' && !hookRef.comment_config) {
+    hookRef.comment_config = defaultCommentConfig()
+  }
+
+  oldHookRef.value = deepClone(hookRef)
 
   loadSampleData()
 }
@@ -562,6 +650,15 @@ function onEventChange() {
   }
 }
 
+// The condition toggle (`hookRef.condition`) is driven purely by the user switch and the saved
+// hook state — it is NOT coupled to the filter editor's live `filters-length` emits. The editor
+// runs an async loadFilters() after mount that transiently reports 0 filters right after the user
+// enables the toggle / adds a filter; coupling `condition` to that count flipped the toggle back
+// off mid-interaction and tore down the filter UI — the root cause of flaky webhook.spec
+// "Conditional webhooks". Whether a hook is actually conditional is resolved from its filter set at
+// save time (see `effectiveCondition` in saveHooks), which also preserves the auto-clear when the
+// last filter is removed (webhook.spec deleteCondition).
+
 async function loadPluginList() {
   if (isEeUI) return
   try {
@@ -592,7 +689,7 @@ async function loadPluginList() {
 }
 
 const isConditionSupport = computed(() => {
-  return hookRef.event && hookRef.event !== 'manual'
+  return hookRef.event && !['field', 'view', 'manual'].includes(hookRef.event)
 })
 
 async function saveHooks() {
@@ -600,11 +697,33 @@ async function saveHooks() {
   try {
     await validate()
     if (hookRef.operation?.length === 0 && sendMeEverythingChecked.value === false) {
-      message.error('At least one operation need to be selected')
+      message.error(t('msg.error.atLeastOneOperationRequired'))
       throw new Error('At least one operation need to be selected')
+    }
+    if (hookRef.notification.trigger_form && !hookRef.notification.trigger_form_id) {
+      message.error(t('msg.error.triggerFormRequired'))
+      throw new Error('You must select a trigger form')
     }
   } catch (error: any) {
     console.error('validation error', error)
+
+    const fieldErrors = error?.errorFields as Array<{ name?: string | string[]; errors?: string[] }> | undefined
+
+    if (fieldErrors?.length) {
+      const fieldName = (f: { name?: string | string[] }) => (Array.isArray(f?.name) ? f.name.join('.') : f?.name ?? '')
+
+      const hasBodyError = fieldErrors.some((f) => fieldName(f) === 'notification.payload.body')
+
+      if (hasBodyError && hookRef.notification.type === 'URL') {
+        urlTabKey.value = 'body'
+      }
+
+      const firstMsg = fieldErrors.find((f) => f?.errors?.length)?.errors?.[0]
+
+      if (firstMsg) {
+        message.error(firstMsg)
+      }
+    }
 
     loading.value = false
 
@@ -616,26 +735,115 @@ async function saveHooks() {
     operations = eventList.value.filter((k) => k.value[0] === hookRef.event).map((k) => k.value[1])
   }
 
+  const projectFilter = (f: any): any => {
+    const out: any = {
+      id: f.id,
+      fk_column_id: f.fk_column_id,
+      fk_parent_id: f.fk_parent_id,
+      comparison_op: f.comparison_op,
+      comparison_sub_op: f.comparison_sub_op,
+      value: f.value,
+      is_group: f.is_group,
+      logical_op: f.logical_op,
+      order: f.order,
+      enabled: f.enabled,
+      meta: f.meta,
+      fk_value_col_id: f.fk_value_col_id,
+    }
+    if (f.children?.length) {
+      out.children = f.children.filter((c: any) => c.status !== 'delete').map(projectFilter)
+    }
+    return out
+  }
+  let bundledFilters: FilterType[] | undefined
+  if (filterRef.value && isConditionSupport.value && hookRef.condition) {
+    const tree = (filterRef.value.filters?.value ?? filterRef.value.filters ?? []) as Array<
+      FilterType & { status?: string; children?: any[] }
+    >
+    bundledFilters = tree.filter((f) => f.status !== 'delete').map(projectFilter) as FilterType[]
+  } else if (!isConditionSupport.value) {
+    // The condition is forced off (e.g. bulk webhook) — replace-all with
+    // an empty array clears server-side filters.
+    bundledFilters = []
+  }
+
+  // Resolve the persisted `condition` flag from the actual filter set rather than tracking it live
+  // off the editor (which raced with its async loadFilters and flipped the toggle off mid-edit —
+  // flaky webhook.spec "Conditional webhooks"). A hook triggers conditionally iff it actually has
+  // filters: when conditions aren't supported, or the toggle is on but no filters remain, persist
+  // condition=false (this is what webhook.spec deleteCondition relies on — removing the last filter
+  // makes the hook fire unconditionally again).
+  const effectiveCondition = !isConditionSupport.value
+    ? false
+    : bundledFilters !== undefined
+    ? bundledFilters.length > 0
+    : hookRef.condition
+
+  const HOOK_API_FIELDS = [
+    'title',
+    'description',
+    'env',
+    'event',
+    'fk_model_id',
+    'type',
+    'async',
+    'active',
+    'condition',
+    'trigger_field',
+    'trigger_fields',
+    'retries',
+    'retry_interval',
+    'timeout',
+    'version',
+    'url',
+    'headers',
+    'payload',
+    'comment_config',
+    'id',
+  ] as const
+
   try {
     let res
     if (hookRef.id) {
-      res = await api.dbTableWebhook.update(hookRef.id, {
-        ...hookRef,
-        operation: operations,
-        notification: {
-          ...hookRef.notification,
-          payload: hookRef.notification.payload,
+      res = await $api.internal.postOperation(
+        base.value!.fk_workspace_id!,
+        base.value!.id!,
+        {
+          operation: 'hookUpdate',
+          hookId: hookRef.id,
         },
-      })
+        {
+          ...pickFields(hookRef, HOOK_API_FIELDS as unknown as readonly (keyof typeof hookRef)[]),
+          condition: effectiveCondition,
+          title: hookRef.title?.trim(),
+          operation: operations,
+          notification: {
+            ...hookRef.notification,
+            payload: hookRef.notification.payload,
+          },
+          ...(bundledFilters !== undefined ? { filters: bundledFilters } : {}),
+        },
+      )
     } else {
-      res = await api.dbTableWebhook.create(meta.value!.id!, {
-        ...hookRef,
-        operation: operations,
-        notification: {
-          ...hookRef.notification,
-          payload: hookRef.notification.payload,
+      res = await $api.internal.postOperation(
+        base.value!.fk_workspace_id!,
+        base.value!.id!,
+        {
+          operation: 'hookCreate',
+          tableId: meta.value!.id!,
         },
-      } as HookReqType)
+        {
+          ...pickFields(hookRef, HOOK_API_FIELDS as unknown as readonly (keyof typeof hookRef)[]),
+          condition: effectiveCondition,
+          title: hookRef.title?.trim(),
+          operation: operations,
+          notification: {
+            ...hookRef.notification,
+            payload: hookRef.notification.payload,
+          },
+          ...(bundledFilters !== undefined ? { filters: bundledFilters } : {}),
+        } as HookReqType,
+      )
 
       hooks.value.push(res)
       updateStatLimit(PlanLimitTypes.LIMIT_WEBHOOK_PER_WORKSPACE, 1)
@@ -648,11 +856,6 @@ async function saveHooks() {
     if (!hookRef.id && res) {
       hookRef = { ...hookRef, ...res } as any
     }
-
-    if (filterRef.value) {
-      await filterRef.value.applyChanges(hookRef.id, false, isConditionSupport.value)
-    }
-
     // Webhook details updated successfully
     hooks.value = hooks.value.map((h) => {
       if (h.id === hookRef.id) {
@@ -663,19 +866,27 @@ async function saveHooks() {
 
     $e('a:webhook:add', {
       operation: hookRef.operation,
-      condition: hookRef.condition,
+      condition: effectiveCondition,
       notification: hookRef.notification.type,
     })
 
     emits('close', hookRef)
 
     if (showUpgradeModal.value) {
-      message.success('Webhook upgraded to v3 successfully!')
+      message.success(t('msg.success.webhookUpgradedToV3'))
     }
   } catch (e: any) {
+    console.error('[saveHooks] failed', {
+      error: e,
+      message: e?.message,
+      stack: e?.stack,
+      bundledFilters,
+      hookId: hookRef.id,
+      hookCondition: hookRef.condition,
+    })
     message.error(await extractSdkResponseErrorMsg(e))
   } finally {
-    getMeta(activeTable.value.id, true)
+    getMeta({ baseId: activeTable.value.base_id!, tableIdOrTitle: activeTable.value.id, force: true })
     loading.value = false
   }
 }
@@ -690,7 +901,15 @@ const sampleData = ref()
 
 const containerElem = ref()
 
-const activeTab = ref<HookTab>(HookTab.Configuration)
+const resolveInitialTab = (): HookTab => {
+  if (props.initialTab && props.hook) {
+    if (props.initialTab === 'log') return HookTab.Log
+    if (props.initialTab === 'settings') return HookTab.Settings
+  }
+  return HookTab.Configuration
+}
+
+const activeTab = ref<HookTab>(resolveInitialTab())
 
 const [isVisible, toggleVisibility] = useToggle()
 
@@ -708,8 +927,13 @@ async function testWebhook() {
     testConnectionError.value = ''
     testSuccess.value = false
     isTestLoading.value = true
-    await $api.dbTableWebhook.test(
-      meta.value?.id as string,
+    await $api.internal.postOperation(
+      base.value!.fk_workspace_id!,
+      base.value!.id!,
+      {
+        operation: 'hookTest',
+        tableId: meta.value?.id as string,
+      },
       {
         hook: hookRef,
         payload: sampleData.value,
@@ -723,24 +947,13 @@ async function testWebhook() {
   }
 }
 
-const supportedDocs = [
-  {
-    title: 'Getting started',
-    href: 'https://nocodb.com/docs/product-docs/automation/webhook/create-webhook',
+watch(
+  () => hookRef?.event,
+  async () => {
+    await loadSampleData()
   },
-  {
-    title: 'Create webhook',
-    href: 'https://nocodb.com/docs/product-docs/automation/webhook',
-  },
-  {
-    title: 'Custom payload',
-    href: 'https://nocodb.com/docs/product-docs/automation/webhook/create-webhook#webhook-with-custom-payload-',
-  },
-  {
-    title: 'Trigger on condition',
-    href: 'https://nocodb.com/docs/product-docs/automation/webhook/create-webhook#webhook-with-conditions',
-  },
-]
+  { immediate: true },
+)
 
 watch(
   () => hookRef?.operation,
@@ -751,16 +964,14 @@ watch(
 )
 
 async function loadSampleData() {
-  const samplePayload = await $api.dbTableWebhook.samplePayloadGet(
-    meta?.value?.id as string,
-    ((hookRef?.operation && hookRef?.operation[0]) as any) || 'insert',
-    hookRef.version!,
-    {
-      query: {
-        includeUser: (!!hookRef.notification?.include_user).toString(),
-      },
-    },
-  )
+  const samplePayload = await $api.internal.getOperation(base.value!.fk_workspace_id!, base.value!.id!, {
+    operation: 'tableSampleData',
+    tableId: meta?.value?.id as string,
+    hookOperation: ((hookRef?.operation && hookRef?.operation[0]) as any) || 'insert',
+    version: hookRef.version!,
+    includeUser: (!!hookRef.notification?.include_user).toString(),
+    event: hookRef?.event ?? 'after',
+  })
   // if non-URL based hook and version is v2, then return the newRowData as payload
   // this is for backward compatibility
   if (hookRef.notification.type !== 'URL' && ['v2', 'v3'].includes(hookRef.version)) {
@@ -822,8 +1033,16 @@ watch(
   () => props.hook,
   () => {
     if (props.hook) {
-      setHook(props.hook)
-      onEventChange()
+      // Only (re)initialise the editor when opening a *different* hook. Re-running setHook() for
+      // the same hook resets hookRef to the server state (condition=false, etc.) and clobbers the
+      // user's in-progress edits — this fires whenever the hooks list is replaced in the
+      // background (a realtime meta event or refetch hands a fresh object for the same id) and was
+      // a root cause of flaky webhook.spec failures where a just-enabled condition got reset
+      // mid-edit. The explicit "pull remote changes" path is handled by reloadFromRemote().
+      if (props.hook.id !== hookRef.id) {
+        setHook(props.hook)
+        onEventChange()
+      }
     } else {
       // Set the default hook title only when creating a new hook.
       hookRef.title = getDefaultHookName(hooks.value)
@@ -833,7 +1052,16 @@ watch(
   { immediate: true },
 )
 
+const { $eventBus } = useNuxtApp()
+const realtimeListener = (evt: string, payload: any) => {
+  if (!hookRef.id || payload?.id !== hookRef.id) return
+  if (evt === 'hook_update') externallyModified.value = true
+  else if (evt === 'hook_delete') externallyDeleted.value = true
+}
+
 onMounted(async () => {
+  $eventBus.realtimeViewMetaEventBus.on(realtimeListener)
+
   await loadPluginList()
 
   onNotificationTypeChange()
@@ -846,6 +1074,84 @@ onMounted(async () => {
         titleDomRef.value?.select()
       })
   }
+})
+
+onBeforeUnmount(() => {
+  $eventBus.realtimeViewMetaEventBus.off(realtimeListener)
+})
+
+// antd's dialog wrapper swallows Esc (stopPropagation) before NcDropdown's window listener sees it.
+useEventListener(
+  document,
+  'keydown',
+  (e: KeyboardEvent) => {
+    if (e.key !== 'Escape' || !isDropdownOpen.value) return
+
+    e.stopPropagation()
+    isDropdownOpen.value = false
+  },
+  { capture: true },
+)
+
+// Refetch the hook fields from the server, replacing local edits with the
+// authoritative state. Used by the "modified by another user" banner so the
+// user can pull the remote change without losing the editor.
+async function reloadFromRemote() {
+  if (!hookRef.id) return
+  try {
+    const fresh = hooks.value.find((h) => h.id === hookRef.id)
+    if (fresh) {
+      Object.assign(hookRef, fresh)
+      if (typeof hookRef.notification === 'string') {
+        hookRef.notification = JSON.parse(hookRef.notification as any)
+      }
+      oldHookRef.value = JSON.parse(JSON.stringify(hookRef))
+    }
+    externallyModified.value = false
+  } catch (e: any) {
+    message.error(await extractSdkResponseErrorMsg(e))
+  }
+}
+
+// Same limits the backend clamps delivery to (`getWebhookDeliveryPolicy`).
+const WEBHOOK_MAX_RETRIES = 10
+const WEBHOOK_RETRY_INTERVAL_MAX_SECONDS = 3600
+const WEBHOOK_TIMEOUT_MAX_SECONDS = 30
+
+const clampInt = (value: unknown, min: number, max: number, fallback: number) => {
+  const n = Number(value)
+  if (value === null || value === undefined || value === '' || !Number.isFinite(n)) return fallback
+  return Math.min(max, Math.max(min, Math.floor(n)))
+}
+
+// Stored ms as seconds; unset or <= 0 delivers with the default, as the backend does.
+const msToSeconds = (ms: unknown, max: number, fallback: number) => {
+  const n = Number(ms)
+  if (ms === null || ms === undefined || ms === '' || !Number.isFinite(n) || n <= 0) return fallback
+  return clampInt(n / 1000, 1, max, fallback)
+}
+
+const retriesValue = computed({
+  get: () => clampInt(hookRef.retries, 0, WEBHOOK_MAX_RETRIES, 0),
+  set: (value) => {
+    hookRef.retries = clampInt(value, 0, WEBHOOK_MAX_RETRIES, 0)
+  },
+})
+
+const retryIntervalSeconds = computed({
+  get: () => msToSeconds(hookRef.retry_interval, WEBHOOK_RETRY_INTERVAL_MAX_SECONDS, 60),
+  set: (value) => {
+    hookRef.retry_interval = clampInt(value, 1, WEBHOOK_RETRY_INTERVAL_MAX_SECONDS, 60) * 1000
+  },
+})
+
+// Hooks saved before the form had this field hold the column default (60000);
+// they are delivered with the 30 s cap, so that is what they show.
+const timeoutSeconds = computed({
+  get: () => msToSeconds(hookRef.timeout, WEBHOOK_TIMEOUT_MAX_SECONDS, WEBHOOK_TIMEOUT_MAX_SECONDS),
+  set: (value) => {
+    hookRef.timeout = clampInt(value, 1, WEBHOOK_TIMEOUT_MAX_SECONDS, WEBHOOK_TIMEOUT_MAX_SECONDS) * 1000
+  },
 })
 
 const toggleIncludeUser = async () => {
@@ -864,12 +1170,14 @@ const triggerSubType = computed(() => {
 
   const operations = hookRef.operation.map((o) => eventsLabelMap.value[hookRef.event]?.[o]?.text[1])
 
+  const withAfterPrefix = ['after', 'comment'].includes(hookRef.event)
+
   if (operations.length === 1) {
-    return `${hookRef.event === 'after' ? `${t('general.after')} ` : ''}${operations[0]}`
+    return `${withAfterPrefix ? `${t('general.after')} ` : ''}${operations[0]}`
   }
 
   const lastOperation = operations.pop()
-  return `${hookRef.event === 'after' ? `${t('general.after')} ` : ''}${operations.join(', ')} ${t(
+  return `${withAfterPrefix ? `${t('general.after')} ` : ''}${operations.join(', ')} ${t(
     'general.or',
   ).toLowerCase()} ${lastOperation}`
 })
@@ -897,24 +1205,32 @@ const webhookV2AndV3Diff = computed(() => {
 </script>
 
 <template>
-  <NcModal v-model:visible="modalVisible" :show-separator="true" size="large" wrap-class-name="nc-modal-webhook-create-edit">
+  <NcModal
+    v-model:visible="modalVisible"
+    :show-separator="true"
+    size="feature"
+    :width="activeTab === HookTab.Log ? 'min(90vw, 1280px)' : 'min(90vw, 960px)'"
+    nc-modal-class-name="!p-0"
+    wrap-class-name="nc-modal-webhook-create-edit"
+  >
     <template #header>
       <div class="flex w-full items-center pl-4 pr-3 py-3 justify-between">
         <div class="flex items-center gap-3 flex-1">
-          <GeneralIcon class="text-gray-900 h-5 w-5" icon="ncWebhook" />
-          <span class="text-gray-900 font-semibold text-xl">
+          <GeneralIcon class="text-nc-content-gray-emphasis h-5 w-5" icon="ncWebhook" />
+          <span class="text-nc-content-gray-emphasis font-semibold text-xl">
             <template v-if="activeTab === HookTab.Configuration">
               {{ showUpgradeModal ? hookRef.title : !hook ? $t('activity.newWebhook') : 'Webhook Settings' }}
             </template>
-            <template v-else>
+            <template v-else-if="activeTab === HookTab.Log">
               {{ $t('activity.webhookLogs') }}
             </template>
+            <template v-else-if="activeTab === HookTab.Settings"> {{ $t('labels.webhookSettings') }} </template>
           </span>
         </div>
 
         <div
-          v-if="hook && isEeUI && !showUpgradeModal"
-          class="flex flex-row p-1 bg-gray-200 rounded-lg gap-x-0.5 nc-view-sidebar-tab"
+          v-if="hook && appInfo.ee && !showUpgradeModal"
+          class="flex flex-row p-1 bg-nc-bg-gray-medium rounded-lg gap-x-0.5 nc-view-sidebar-tab"
         >
           <div
             v-e="['c:webhook:edit']"
@@ -936,12 +1252,34 @@ const webhookV2AndV3Diff = computed(() => {
           >
             <div class="tab-title nc-tab">{{ $t('general.logs') }}</div>
           </div>
+          <div
+            v-e="['c:webhook:settings']"
+            class="tab"
+            :class="{
+              active: activeTab === HookTab.Settings,
+            }"
+            @click="handleChangeTab(HookTab.Settings)"
+          >
+            <div class="tab-title nc-tab">{{ $t('labels.settings') }}</div>
+          </div>
         </div>
 
         <div class="flex justify-end items-center gap-3 flex-1">
           <template v-if="activeTab === HookTab.Configuration">
+            <a
+              href="https://nocodb.com/docs/product-docs/automation/webhook"
+              target="_blank"
+              rel="noopener noreferrer"
+              class="inline-flex items-center gap-1.5 text-bodyDefaultSm font-medium text-nc-content-gray-subtle hover:text-nc-content-brand !no-underline"
+              data-testid="nc-webhook-docs-link"
+            >
+              {{ $t('title.docs') }}
+              <GeneralIcon icon="ncExternalLink" class="!h-3.5 !w-3.5" />
+            </a>
             <NcTooltip v-if="!showUpgradeModal" :disabled="!testConnectionError && hookRef.notification.type !== 'Script'">
-              <template v-if="hookRef.notification.type === 'Script'" #title> Test webhook is disabled for scripts </template>
+              <template v-if="hookRef.notification.type === 'Script'" #title>
+                {{ $t('tooltip.testWebhookDisabledForScripts') }}
+              </template>
               <template v-else #title>
                 {{ testConnectionError }}
               </template>
@@ -962,7 +1300,7 @@ const webhookV2AndV3Diff = computed(() => {
                   />
                 </template>
                 <span>
-                  {{ testSuccess ? 'Test Successful' : $t('activity.testWebhook') }}
+                  {{ testSuccess ? $t('general.success') : $t('general.test') }}
                 </span>
               </NcButton>
             </NcTooltip>
@@ -974,17 +1312,11 @@ const webhookV2AndV3Diff = computed(() => {
               :loading="loading"
               type="primary"
               size="small"
-              :disabled="!hasUnsavedChanges"
+              :disabled="!hasUnsavedChanges || externallyDeleted"
               data-testid="nc-save-webhook"
               @click.stop="saveHooks"
             >
-              {{
-                showUpgradeModal
-                  ? $t('general.upgrade')
-                  : hook
-                  ? $t('labels.multiField.saveChanges')
-                  : $t('activity.createWebhook')
-              }}
+              {{ showUpgradeModal ? $t('general.upgrade') : hook ? $t('general.save') : $t('general.create') }}
             </NcButton>
           </template>
           <NcButton type="text" size="small" data-testid="nc-close-webhook-modal" @click.stop="closeModal">
@@ -993,11 +1325,11 @@ const webhookV2AndV3Diff = computed(() => {
         </div>
       </div>
     </template>
-    <div v-if="activeTab === HookTab.Configuration" class="flex bg-white rounded-b-2xl h-[calc(100%_-_56px)]">
+    <div v-if="activeTab === HookTab.Configuration" class="flex bg-nc-bg-default rounded-b-2xl h-[calc(100%_-_56px)]">
       <div v-if="showUpgradeModal" class="h-full w-full overflow-auto nc-scrollbar-thin">
         <div class="h-full w-full max-w-[1040] min-w-[640px] px-6 md:px-12 py-6 flex flex-col">
           <div class="flex flex-col gap-2 mb-8">
-            <div class="text-base font-bold text-nc-content-gray-emphasis">Change in webhook response</div>
+            <div class="text-base font-bold text-nc-content-gray-emphasis">{{ $t('labels.webhookResponseChange') }}</div>
             <div class="text-sm font-normal text-nc-content-gray-subtle2">
               For more information on webhooks v3 visit
               <a
@@ -1005,7 +1337,7 @@ const webhookV2AndV3Diff = computed(() => {
                 class="nc-link"
                 target="_blank"
               >
-                NocoDB Docs.
+                {{ $t('labels.nocodbDocs') }}
               </a>
             </div>
           </div>
@@ -1014,35 +1346,42 @@ const webhookV2AndV3Diff = computed(() => {
             <div v-for="(item, idx) of webhookV2AndV3Diff" :key="idx" class="nc-item">
               <div class="nc-item-title">{{ item.title }}</div>
               <div class="nc-item-response">
-                <LazyMonacoEditor
-                  :model-value="item.response"
-                  class="flex-1 min-h-50 resize-y overflow-auto expanded-editor"
-                  hide-minimap
-                  disable-deep-compare
-                  read-only
-                  :monaco-config="{
-                    lineNumbers: 'on',
-                    scrollbar: {
-                      verticalScrollbarSize: 6,
-                      horizontalScrollbarSize: 6,
-                    },
-                    padding: {
-                      top: 12,
-                      bottom: 12,
-                    },
-                    scrollBeyondLastLine: false,
-                  }"
-                  :monaco-custom-theme="{
-                    base: 'vs',
-                    inherit: true,
-                    rules: [],
-                    colors: {
-                      'editor.background': '#f9f9fa',
-                    },
-                  }"
-                  @keydown.enter.stop
-                  @keydown.alt.stop
-                />
+                <Suspense>
+                  <template #default>
+                    <MonacoEditor
+                      :model-value="item.response"
+                      class="flex-1 min-h-50 resize-y overflow-auto expanded-editor"
+                      hide-minimap
+                      disable-deep-compare
+                      read-only
+                      :monaco-config="{
+                        lineNumbers: 'on',
+                        scrollbar: {
+                          verticalScrollbarSize: 6,
+                          horizontalScrollbarSize: 6,
+                        },
+                        padding: {
+                          top: 12,
+                          bottom: 12,
+                        },
+                        scrollBeyondLastLine: false,
+                      }"
+                      :monaco-custom-theme="{
+                        base: 'vs',
+                        inherit: true,
+                        rules: [],
+                        colors: {
+                          'editor.background': '#f9f9fa',
+                        },
+                      }"
+                      @keydown.enter.stop
+                      @keydown.alt.stop
+                    />
+                  </template>
+                  <template #fallback>
+                    <MonacoLoading class="flex-1 min-h-50 w-full" />
+                  </template>
+                </Suspense>
               </div>
             </div>
           </div>
@@ -1055,18 +1394,38 @@ const webhookV2AndV3Diff = computed(() => {
       <template v-else>
         <div
           ref="containerElem"
-          class="h-full flex-1 flex flex-col overflow-y-auto scroll-smooth nc-scrollbar-thin px-6 md:px-12 py-6 mx-auto"
+          class="h-full flex-1 flex flex-col overflow-y-auto scroll-smooth nc-scrollbar-thin px-6 md:px-8 py-6 mx-auto"
         >
-          <div class="max-w-[640px] min-w-[564px] w-full mx-auto gap-8 flex flex-col">
+          <div class="nc-webhook-editor-body max-w-[640px] min-w-[564px] w-full mx-auto gap-8 flex flex-col">
+            <NcAlert
+              v-if="externallyDeleted"
+              type="error"
+              :show-icon="true"
+              :message="$t('msg.webhook.externallyDeletedTitle')"
+              :description="$t('msg.webhook.externallyDeletedDescription')"
+            />
+            <NcAlert
+              v-else-if="externallyModified"
+              type="warning"
+              :show-icon="true"
+              :message="$t('msg.webhook.externallyModifiedTitle')"
+              :description="$t('msg.webhook.externallyModifiedDescription')"
+            >
+              <template #action>
+                <NcButton size="small" type="secondary" @click="reloadFromRemote">
+                  {{ $t('general.reload') }}
+                </NcButton>
+              </template>
+            </NcAlert>
             <a-form-item v-bind="validateInfos.title">
               <div
-                class="flex flex-grow px-2 py-1 title-input items-center border-b-1 rounded-t-md border-gray-200 bg-gray-100"
+                class="flex flex-grow px-2 py-1 title-input items-center border-b-1 rounded-t-md border-nc-border-gray-medium bg-nc-bg-gray-light"
                 @click.prevent="titleDomRef?.focus()"
               >
                 <input
                   ref="titleDomRef"
                   v-model="hookRef.title"
-                  class="flex flex-grow text-lg px-2 font-medium capitalize outline-none bg-inherit nc-text-field-hook-title"
+                  class="flex flex-grow text-base px-2 font-medium capitalize outline-none bg-inherit nc-text-field-hook-title"
                   :placeholder="$t('placeholder.webhookTitle')"
                   :contenteditable="true"
                   @keydown.enter="titleDomRef?.blur()"
@@ -1099,12 +1458,15 @@ const webhookV2AndV3Diff = computed(() => {
                         <a-select-option v-for="event of eventsEnum" :key="event.value"> {{ event.text }}</a-select-option>
                       </NcSelect>
                     </a-form-item>
-                    <NcDropdown v-if="hookRef.event === 'after'" v-model:visible="isDropdownOpen">
+                    <NcDropdown
+                      v-if="['field', 'view', 'after', 'comment'].includes(hookRef.event)"
+                      v-model:visible="isDropdownOpen"
+                    >
                       <div
                         class="rounded-lg border-1 w-full transition-all cursor-pointer flex items-center border-nc-border-gray-medium h-8 py-1 gap-2 px-4 py-2 h-[36px] shadow-default"
                         data-testid="nc-dropdown-hook-operation"
                         :class="{
-                          '!border-brand-500 !shadow-selected': isDropdownOpen,
+                          '!border-nc-border-brand !shadow-selected': isDropdownOpen,
                           '!hover:shadow-hover': !isDropdownOpen,
                         }"
                       >
@@ -1129,7 +1491,7 @@ const webhookV2AndV3Diff = computed(() => {
                           data-testid="nc-dropdown-hook-operation-modal"
                           data-testvalue="send_everything"
                         >
-                          <template v-if="hookRef.event === 'after'">
+                          <template v-if="['field', 'view', 'after', 'comment'].includes(hookRef.event)">
                             <NcMenuItem
                               data-testid="nc-dropdown-hook-operation-option"
                               data-testvalue="sendMeEverything"
@@ -1152,7 +1514,7 @@ const webhookV2AndV3Diff = computed(() => {
                             @click.prevent="toggleOperation(operation.value)"
                           >
                             <div class="flex-1 w-full text-sm">
-                              <template v-if="hookRef.event === 'after'">
+                              <template v-if="['field', 'view', 'after', 'comment'].includes(hookRef.event)">
                                 {{ $t('general.after') }}
                               </template>
                               {{ operation.text }}
@@ -1168,7 +1530,9 @@ const webhookV2AndV3Diff = computed(() => {
                   <div class="w-full flex items-center justify-between h-[28px]">
                     <label class="cursor-pointer flex items-center" @click.prevent="hookRef.condition = !hookRef.condition">
                       <NcSwitch :checked="Boolean(hookRef.condition)" class="nc-check-box-hook-condition">
-                        <span class="!text-gray-700 font-semibold"> Trigger only when conditions match </span>
+                        <span class="!text-nc-content-gray-subtle font-normal">
+                          {{ $t('labels.triggerOnlyWhenConditionsMatch') }}
+                        </span>
                       </NcSwitch>
                     </label>
 
@@ -1219,17 +1583,34 @@ const webhookV2AndV3Diff = computed(() => {
                       :hook-id="hookRef.id"
                       :web-hook="true"
                       action-btn-type="secondary"
-                      @update:filters-length="hookRef.condition = $event > 0"
                     />
                   </div>
 
-                  <div v-if="isEeUI && hookRef.event === 'after' && hookRef.operation?.includes('update')" class="mb-4">
+                  <div v-if="appInfo.ee && hookRef.event === 'after' && hookRef.operation?.includes('update')" class="mb-4">
                     <WebhookTriggerByField
                       v-model:trigger-fields="hookRef.trigger_fields"
                       v-model:trigger-field="hookRef.trigger_field"
                       :columns="triggerByFieldColumns"
                     />
                   </div>
+
+                  <div
+                    v-if="appInfo.ee && meta?.id && hookRef.event === 'after' && hookRef.operation?.includes('insert')"
+                    v-bind="validateInfos['notification.trigger_form_id']"
+                    class="w-full mb-4"
+                  >
+                    <WebhookTriggerByForm
+                      v-model:trigger-form="hookRef.notification.trigger_form"
+                      v-model:trigger-form-id="hookRef.notification.trigger_form_id"
+                      :table-id="meta.id"
+                    />
+                  </div>
+
+                  <WebhookCommentFilters
+                    v-if="isEeUI && hookRef.event === 'comment' && hookRef.comment_config"
+                    v-model="hookRef.comment_config"
+                    class="mb-4"
+                  />
                 </div>
 
                 <div class="text-nc-content-gray text-base mt-6 font-bold leading-6">
@@ -1243,7 +1624,7 @@ const webhookV2AndV3Diff = computed(() => {
                     'rounded-2xl': hookRef.notification.type === 'Script',
                   }"
                 >
-                  <div v-if="isEeUI" class="flex w-full my-3">
+                  <div v-if="appInfo.ee" class="flex w-full my-3">
                     <a-form-item v-bind="validateInfos['notification.type']" class="w-full">
                       <NcSelect
                         v-model:value="hookRef.notification.type"
@@ -1253,7 +1634,7 @@ const webhookV2AndV3Diff = computed(() => {
                       >
                         <a-select-option v-for="type in notificationTypes" :key="type.type" :value="type.type">
                           <div class="flex items-center">
-                            <component :is="iconMap[type.type]" class="text-gray-700 mr-2" />
+                            <component :is="iconMap[type.type]" class="text-nc-content-gray-subtle mr-2" />
                             {{ type.label }}
                           </div>
                         </a-select-option>
@@ -1261,17 +1642,17 @@ const webhookV2AndV3Diff = computed(() => {
                     </a-form-item>
                   </div>
 
-                  <template v-if="isEeUI && hookRef.notification.type === 'Script'">
+                  <template v-if="appInfo.ee && hookRef.notification.type === 'Script'">
                     <a-form-item class="flex w-full my-3" v-bind="validateInfos['notification.payload.scriptId']">
-                      <NcSelect
+                      <NcListScriptSelector
                         v-model:value="hookRef.notification.payload.scriptId"
-                        :options="automationOptions"
-                        class="w-full nc-select-shadow nc-select-hook-scrip-type"
                         data-testid="nc-dropdown-hook-notification-type"
-                        placeholder="Select a script"
-                        show-search
-                        :filter-option="(input, option) => antSelectFilterOption(input, option, ['label'])"
-                      ></NcSelect>
+                        class="nc-select-hook-scrip-type"
+                        :base-id="activeTable?.base_id"
+                        :disable-label="true"
+                        :map-script="filterScripts"
+                        :auto-select="false"
+                      />
                     </a-form-item>
                   </template>
 
@@ -1287,7 +1668,7 @@ const webhookV2AndV3Diff = computed(() => {
                           :filter-option="(input, option) => antSelectFilterOption(input, option, ['value'])"
                         >
                           <template #suffixIcon>
-                            <GeneralIcon icon="arrowDown" class="text-gray-700" />
+                            <GeneralIcon icon="arrowDown" class="text-nc-content-gray-subtle" />
                           </template>
 
                           <a-select-option v-for="(method, i) in methodList" :key="i" :value="method.title">
@@ -1333,53 +1714,62 @@ const webhookV2AndV3Diff = computed(() => {
                       <LazyApiClientHeaders v-model="hookRef.notification.payload.headers" />
                     </a-tab-pane>
 
-                    <a-tab-pane v-if="isBodyShown" key="body" tab="Body">
+                    <a-tab-pane key="body" :tab="$t('labels.body')">
                       <div
-                        style="box-shadow: 0px 0px 4px 0px rgba(0, 0, 0, 0.08), 0px 0px 4px 0px rgba(0, 0, 0, 0.08)"
+                        style="
+                          box-shadow: 0px 0px 4px 0px rgba(var(--rgb-base), 0.08), 0px 0px 4px 0px rgba(var(--rgb-base), 0.08);
+                        "
                         class="my-3 mx-1 rounded-lg overflow-hidden"
                       >
-                        <LazyMonacoEditor
-                          v-model="hookRef.notification.payload.body"
-                          lang="handlebars"
-                          disable-deep-compare
-                          :validate="false"
-                          class="min-h-60 max-h-80 !rounded-lg"
-                          :monaco-config="{
-                            minimap: {
-                              enabled: false,
-                            },
-                            padding: {
-                              top: 8,
-                              bottom: 8,
-                            },
-                            fontSize: 14.5,
-                            overviewRulerBorder: false,
-                            overviewRulerLanes: 0,
-                            hideCursorInOverviewRuler: true,
-                            lineDecorationsWidth: 8,
-                            lineNumbersMinChars: 0,
-                            roundedSelection: false,
-                            selectOnLineNumbers: false,
-                            scrollBeyondLastLine: false,
-                            contextmenu: false,
-                            glyphMargin: false,
-                            folding: false,
-                            bracketPairColorization: {
-                              enabled: false,
-                            },
-                            wordWrap: 'on',
-                            scrollbar: {
-                              horizontal: 'hidden',
-                              verticalScrollbarSize: 6,
-                            },
-                            wrappingStrategy: 'advanced',
-                            renderLineHighlight: 'none',
-                            tabSize: 4,
-                            stickyScroll: {
-                              enabled: props.stickyScroll,
-                            },
-                          }"
-                        />
+                        <Suspense>
+                          <template #default>
+                            <MonacoEditor
+                              v-model="hookRef.notification.payload.body"
+                              lang="handlebars"
+                              disable-deep-compare
+                              :validate="false"
+                              class="min-h-60 max-h-80 !rounded-lg"
+                              :monaco-config="{
+                                minimap: {
+                                  enabled: false,
+                                },
+                                padding: {
+                                  top: 8,
+                                  bottom: 8,
+                                },
+                                fontSize: 14.5,
+                                overviewRulerBorder: false,
+                                overviewRulerLanes: 0,
+                                hideCursorInOverviewRuler: true,
+                                lineDecorationsWidth: 8,
+                                lineNumbersMinChars: 0,
+                                roundedSelection: false,
+                                selectOnLineNumbers: false,
+                                scrollBeyondLastLine: false,
+                                contextmenu: false,
+                                glyphMargin: false,
+                                folding: false,
+                                bracketPairColorization: {
+                                  enabled: false,
+                                },
+                                wordWrap: 'on',
+                                scrollbar: {
+                                  horizontal: 'hidden',
+                                  verticalScrollbarSize: 6,
+                                },
+                                wrappingStrategy: 'advanced',
+                                renderLineHighlight: 'none',
+                                tabSize: 4,
+                                stickyScroll: {
+                                  enabled: props.stickyScroll,
+                                },
+                              }"
+                            />
+                          </template>
+                          <template #fallback>
+                            <MonacoLoading class="min-h-60 max-h-80 !rounded-lg w-full" />
+                          </template>
+                        </Suspense>
                       </div>
                     </a-tab-pane>
                   </NcTabs>
@@ -1392,7 +1782,7 @@ const webhookV2AndV3Diff = computed(() => {
               >
                 <div v-if="hookRef.notification.type === 'Slack'" class="flex flex-col w-full gap-3">
                   <a-form-item v-bind="validateInfos['notification.payload.channels']">
-                    <LazyWebhookChannelMultiSelect
+                    <WebhookChannelMultiSelect
                       v-model="hookRef.notification.payload.channels"
                       :selected-channel-list="hookRef.notification.payload.channels"
                       :available-channel-list="slackChannels"
@@ -1403,7 +1793,7 @@ const webhookV2AndV3Diff = computed(() => {
 
                 <div v-if="hookRef.notification.type === 'Microsoft Teams'" class="flex flex-col w-full gap-3">
                   <a-form-item v-bind="validateInfos['notification.payload.channels']">
-                    <LazyWebhookChannelMultiSelect
+                    <WebhookChannelMultiSelect
                       v-model="hookRef.notification.payload.channels"
                       :selected-channel-list="hookRef.notification.payload.channels"
                       :available-channel-list="teamsChannels"
@@ -1414,7 +1804,7 @@ const webhookV2AndV3Diff = computed(() => {
 
                 <div v-if="hookRef.notification.type === 'Discord'" class="flex flex-col w-full gap-3">
                   <a-form-item v-bind="validateInfos['notification.payload.channels']">
-                    <LazyWebhookChannelMultiSelect
+                    <WebhookChannelMultiSelect
                       v-model="hookRef.notification.payload.channels"
                       :selected-channel-list="hookRef.notification.payload.channels"
                       :available-channel-list="discordChannels"
@@ -1425,7 +1815,7 @@ const webhookV2AndV3Diff = computed(() => {
 
                 <div v-if="hookRef.notification.type === 'Mattermost'" class="flex flex-col w-full gap-3">
                   <a-form-item v-bind="validateInfos['notification.payload.channels']">
-                    <LazyWebhookChannelMultiSelect
+                    <WebhookChannelMultiSelect
                       v-model="hookRef.notification.payload.channels"
                       :selected-channel-list="hookRef.notification.payload.channels"
                       :available-channel-list="mattermostChannels"
@@ -1435,18 +1825,74 @@ const webhookV2AndV3Diff = computed(() => {
                 </div>
               </div>
 
-              <div v-if="isEeUI && hookRef.notification.type !== 'Script'">
+              <div v-if="appInfo.ee && hookRef.notification.type !== 'Script'">
                 <div>
                   <div class="w-full cursor-pointer flex items-center" @click.prevent="toggleIncludeUser">
                     <NcSwitch :checked="Boolean(hookRef.notification.include_user)" class="nc-check-box-include-user">
-                      <span class="!text-gray-700 font-semibold">{{ $t('labels.includeUser') }}</span>
+                      <span class="!text-nc-content-gray-subtle font-normal">{{ $t('labels.includeUser') }}</span>
                     </NcSwitch>
                     <NcTooltip class="flex">
                       <template #title>
                         {{ $t('tooltip.includeUserHint') }}
                       </template>
-                      <GeneralIcon icon="info" class="text-gray-400 ml-1" />
+                      <GeneralIcon icon="info" class="text-nc-content-gray-disabled ml-1" />
                     </NcTooltip>
+                  </div>
+                </div>
+              </div>
+
+              <div v-if="hookRef.notification.type === 'URL'" class="flex flex-col" data-testid="nc-webhook-delivery">
+                <div class="text-nc-content-gray text-base font-bold leading-6">
+                  {{ $t('labels.webhookDelivery') }}
+                </div>
+                <div class="mt-3 p-4 border-1 border-nc-border-gray-medium rounded-2xl flex flex-col gap-4">
+                  <div class="flex items-center gap-3">
+                    <div class="flex-1 flex items-center text-nc-content-gray-subtle">
+                      {{ $t('labels.webhookRetries') }}
+                      <NcTooltip class="flex">
+                        <template #title>
+                          {{ $t('tooltip.webhookRetriesHint') }}
+                        </template>
+                        <GeneralIcon icon="info" class="text-nc-content-gray-disabled ml-1" />
+                      </NcTooltip>
+                    </div>
+                    <a-input-number
+                      v-model:value="retriesValue"
+                      :min="0"
+                      :max="WEBHOOK_MAX_RETRIES"
+                      :precision="0"
+                      class="!w-28 !rounded-lg nc-input-shadow nc-webhook-retries"
+                    />
+                  </div>
+                  <div v-if="retriesValue > 0" class="flex items-center gap-3">
+                    <div class="flex-1 text-nc-content-gray-subtle">
+                      {{ $t('labels.webhookRetryInterval') }}
+                    </div>
+                    <a-input-number
+                      v-model:value="retryIntervalSeconds"
+                      :min="1"
+                      :max="WEBHOOK_RETRY_INTERVAL_MAX_SECONDS"
+                      :precision="0"
+                      class="!w-28 !rounded-lg nc-input-shadow nc-webhook-retry-interval"
+                    />
+                  </div>
+                  <div class="flex items-center gap-3">
+                    <div class="flex-1 flex items-center text-nc-content-gray-subtle">
+                      {{ $t('labels.webhookTimeout') }}
+                      <NcTooltip class="flex">
+                        <template #title>
+                          {{ $t('tooltip.webhookTimeoutHint') }}
+                        </template>
+                        <GeneralIcon icon="info" class="text-nc-content-gray-disabled ml-1" />
+                      </NcTooltip>
+                    </div>
+                    <a-input-number
+                      v-model:value="timeoutSeconds"
+                      :min="1"
+                      :max="WEBHOOK_TIMEOUT_MAX_SECONDS"
+                      :precision="0"
+                      class="!w-28 !rounded-lg nc-input-shadow nc-webhook-timeout"
+                    />
                   </div>
                 </div>
               </div>
@@ -1478,7 +1924,7 @@ const webhookV2AndV3Diff = computed(() => {
                 <div class="flex items-center justify-between -ml-1.5 !mt-[32px]">
                   <NcButton type="text" class="mb-3" size="small" @click="toggleSamplePayload()">
                     <div class="flex items-center gap-3">
-                      Sample Payload
+                      {{ $t('labels.samplePayload') }}
 
                       <GeneralIcon
                         class="transition-transform"
@@ -1491,83 +1937,63 @@ const webhookV2AndV3Diff = computed(() => {
                   </NcButton>
                 </div>
                 <div v-show="isVisible">
-                  <LazyMonacoEditor
-                    v-model="sampleData"
-                    read-only
-                    :monaco-config="{
-                      minimap: {
-                        enabled: false,
-                      },
-                      fontSize: 14.5,
-                      overviewRulerBorder: false,
-                      overviewRulerLanes: 0,
-                      hideCursorInOverviewRuler: true,
-                      lineDecorationsWidth: 12,
-                      lineNumbersMinChars: 0,
-                      scrollBeyondLastLine: false,
-                      renderLineHighlight: 'none',
-                      lineNumbers: 'off',
-                      glyphMargin: false,
-                      folding: false,
-                      bracketPairColorization: { enabled: false },
-                      wordWrap: 'on',
-                      scrollbar: {
-                        horizontal: 'hidden',
-                        verticalScrollbarSize: 6,
-                      },
-                      wrappingStrategy: 'advanced',
-                      tabSize: 4,
-                      readOnly: true,
-                    }"
-                    :monaco-custom-theme="{
-                      base: 'vs',
-                      inherit: true,
-                      rules: [
-                        { token: 'key', foreground: '#B33771', fontStyle: 'bold' },
-                        { token: 'string', foreground: '#2B99CC', fontStyle: 'semibold' },
-                        { token: 'number', foreground: '#1FAB51', fontStyle: 'semibold' },
-                        { token: 'boolean', foreground: '#1FAB51', fontStyle: 'semibold' },
-                        { token: 'delimiter', foreground: '#15171A', fontStyle: 'semibold' },
-                      ],
-                      colors: {},
-                    }"
-                    class="transition-all border-1 rounded-lg"
-                    style="box-shadow: 0px 0px 4px 0px rgba(0, 0, 0, 0.08), 0px 0px 4px 0px rgba(0, 0, 0, 0.08)"
-                    :class="{
-                      'w-0 min-w-0': !isVisible,
-                      'min-h-60 max-h-80': isVisible,
-                    }"
-                  />
+                  <Suspense>
+                    <template #default>
+                      <MonacoEditor
+                        v-model="sampleData"
+                        read-only
+                        :monaco-config="{
+                          minimap: {
+                            enabled: false,
+                          },
+                          fontSize: 14.5,
+                          overviewRulerBorder: false,
+                          overviewRulerLanes: 0,
+                          hideCursorInOverviewRuler: true,
+                          lineDecorationsWidth: 12,
+                          lineNumbersMinChars: 0,
+                          scrollBeyondLastLine: false,
+                          renderLineHighlight: 'none',
+                          lineNumbers: 'off',
+                          glyphMargin: false,
+                          folding: false,
+                          bracketPairColorization: { enabled: false },
+                          wordWrap: 'on',
+                          scrollbar: {
+                            horizontal: 'hidden',
+                            verticalScrollbarSize: 6,
+                          },
+                          wrappingStrategy: 'advanced',
+                          tabSize: 4,
+                          readOnly: true,
+                        }"
+                        :monaco-custom-theme="isDark ? jsonThemeDark : jsonThemeLight"
+                        class="transition-all border-1 rounded-lg"
+                        style="
+                          box-shadow: 0px 0px 4px 0px rgba(var(--rgb-base), 0.08), 0px 0px 4px 0px rgba(var(--rgb-base), 0.08);
+                        "
+                        :class="{
+                          'w-0 min-w-0': !isVisible,
+                          'min-h-60 max-h-80': isVisible,
+                        }"
+                      />
+                    </template>
+                    <template #fallback>
+                      <MonacoLoading class="min-h-60 max-h-80 w-full" />
+                    </template>
+                  </Suspense>
                 </div>
               </div>
             </a-form>
-          </div>
-        </div>
-
-        <div class="h-full bg-gray-50 border-l-1 w-80 p-5 rounded-br-2xl border-gray-200">
-          <div class="w-full flex flex-col gap-3">
-            <h2 class="text-sm text-gray-700 font-semibold !my-0">{{ $t('labels.supportDocs') }}</h2>
-            <div>
-              <div v-for="(doc, idx) of supportedDocs" :key="idx" class="flex items-center gap-1">
-                <div class="h-7 w-7 flex items-center justify-center">
-                  <GeneralIcon icon="bookOpen" class="flex-none w-4 h-4 text-gray-500" />
-                </div>
-                <NuxtLink
-                  :href="doc.href"
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  class="!text-gray-500 text-sm !no-underline !hover:underline"
-                >
-                  {{ doc.title }}
-                </NuxtLink>
-              </div>
-            </div>
           </div>
         </div>
       </template>
     </div>
     <div v-else-if="activeTab === HookTab.Log" class="h-[calc(100%_-_57px)]">
       <WebhookCallLog :hook="hook" />
+    </div>
+    <div v-else-if="appInfo.ee && activeTab === HookTab.Settings" class="h-[calc(100%_-_57px)]">
+      <WebhookErrorNotifications v-if="hook?.id" :hook-id="hook.id" />
     </div>
   </NcModal>
 </template>
@@ -1576,16 +2002,24 @@ const webhookV2AndV3Diff = computed(() => {
 .nc-modal-webhook-create-edit {
   z-index: 1050;
   a:not(.nc-link) {
-    @apply !no-underline !text-gray-700 !hover:text-primary;
+    @apply !no-underline !text-nc-content-gray-subtle !hover:text-primary;
   }
-  .nc-modal {
-    @apply !p-0;
-    height: min(calc(100vh - 100px), 1024px);
-    max-height: min(calc(100vh - 100px), 1024px) !important;
-  }
-
   .nc-modal-header {
     @apply !mb-0 !pb-0;
+  }
+
+  // Match the 13px body text of the surrounding settings shell
+  .nc-webhook-editor-body {
+    font-size: 13px;
+
+    .ant-select,
+    .ant-input,
+    .ant-input-affix-wrapper,
+    .ant-tabs-tab,
+    .ant-form-item-label > label,
+    .ant-checkbox-wrapper {
+      font-size: 13px;
+    }
   }
 
   .webhook-event-select div.ant-select-selector {
@@ -1605,8 +2039,8 @@ const webhookV2AndV3Diff = computed(() => {
     .monaco-editor,
     .monaco-diff-editor,
     .monaco-component {
-      --vscode-editor-background: #f9f9fa;
-      --vscode-editorGutter-background: #f9f9fa;
+      --vscode-editor-background: var(--color-gray-50);
+      --vscode-editorGutter-background: var(--color-gray-50);
     }
   }
 }
@@ -1625,8 +2059,8 @@ const webhookV2AndV3Diff = computed(() => {
 
 .title-input {
   &:focus-within {
-    @apply transition-all duration-0.3s border-b-brand-500;
-    box-shadow: 0px 2px 0px 0px rgba(51, 102, 255, 0.24);
+    @apply transition-all duration-0.3s border-b-nc-border-brand;
+    box-shadow: 0px 2px 0px 0px rgba(var(--nc-brand-accent-rgb), 0.24);
   }
 }
 
@@ -1647,11 +2081,11 @@ const webhookV2AndV3Diff = computed(() => {
   }
 
   &:not(.ant-radio-wrapper-disabled):not(:hover):not(:focus-within):not(.shadow-selected) {
-    box-shadow: 0px 0px 4px 0px rgba(0, 0, 0, 0.08);
+    box-shadow: 0px 0px 4px 0px rgba(var(--rgb-base), 0.08);
   }
 
   &:hover:not(:focus-within):not(.ant-radio-wrapper-disabled) {
-    box-shadow: 0px 0px 4px 0px rgba(0, 0, 0, 0.24);
+    box-shadow: 0px 0px 4px 0px rgba(var(--rgb-base), 0.24);
   }
 }
 
@@ -1671,12 +2105,12 @@ const webhookV2AndV3Diff = computed(() => {
 
     &:not(.ant-select-disabled):not(:hover):not(.ant-select-focused) .ant-select-selector,
     &:not(.ant-select-disabled):hover.ant-select-disabled .ant-select-selector {
-      box-shadow: 0px 0px 4px 0px rgba(0, 0, 0, 0.08);
+      box-shadow: 0px 0px 4px 0px rgba(var(--rgb-base), 0.08);
     }
 
     &:hover:not(.ant-select-focused):not(.ant-select-disabled) .ant-select-selector {
-      @apply border-gray-300;
-      box-shadow: 0px 0px 4px 0px rgba(0, 0, 0, 0.24);
+      @apply border-nc-border-gray-dark;
+      box-shadow: 0px 0px 4px 0px rgba(var(--rgb-base), 0.24);
     }
 
     &.ant-select-disabled .ant-select-selector {
@@ -1686,7 +2120,7 @@ const webhookV2AndV3Diff = computed(() => {
 }
 
 :deep(.ant-form-item-label > label) {
-  @apply !text-small !leading-[18px] mb-2 text-gray-700 flex;
+  @apply !text-small !leading-[18px] mb-2 text-nc-content-gray-subtle flex;
 
   &.ant-form-item-required:not(.ant-form-item-required-mark-optional)::before {
     @apply content-[''] m-0;
@@ -1694,7 +2128,7 @@ const webhookV2AndV3Diff = computed(() => {
 }
 
 :deep(.ant-form-item-label) {
-  @apply !pb-0 text-small leading-[18px] text-gray-700;
+  @apply !pb-0 text-small leading-[18px] text-nc-content-gray-subtle;
 }
 
 :deep(.ant-form-item-control-input) {
@@ -1725,11 +2159,11 @@ const webhookV2AndV3Diff = computed(() => {
   @apply !rounded-lg !bg-transparent !border-none !p-0;
 
   .ant-alert-message {
-    @apply text-sm text-gray-800 font-weight-600;
+    @apply text-sm text-nc-content-gray font-weight-600;
   }
 
   .ant-alert-description {
-    @apply text-small text-gray-500 font-weight-500;
+    @apply text-small text-nc-content-gray-muted font-weight-500;
   }
 }
 
@@ -1741,7 +2175,7 @@ const webhookV2AndV3Diff = computed(() => {
 
 :deep(input::placeholder),
 :deep(textarea::placeholder) {
-  @apply text-gray-500;
+  @apply text-nc-content-gray-muted;
 }
 :deep(.nc-tabs .ant-tabs-nav) {
   @apply pl-0;
@@ -1753,12 +2187,8 @@ const webhookV2AndV3Diff = computed(() => {
   vertical-align: 0px !important;
 }
 
-:deep(.mtk1) {
-  @apply text-[#000000D9];
-}
-
 .tab {
-  @apply flex flex-row items-center h-6 justify-center px-2 py-1 rounded-md gap-x-2 text-gray-600 hover:text-black cursor-pointer transition-all duration-300 select-none;
+  @apply flex flex-row items-center h-6 justify-center px-2 py-1 rounded-md gap-x-2 text-nc-content-gray-subtle2 hover:text-nc-content-gray-extreme cursor-pointer transition-all duration-300 select-none;
 }
 
 .tab-icon {
@@ -1766,7 +2196,7 @@ const webhookV2AndV3Diff = computed(() => {
   @apply w-4;
 }
 .tab .tab-title {
-  @apply min-w-0 text-sm;
+  @apply min-w-0 text-small;
   word-break: keep-all;
   white-space: nowrap;
   display: inline;
@@ -1774,7 +2204,7 @@ const webhookV2AndV3Diff = computed(() => {
 }
 
 .active {
-  @apply bg-white text-brand-600 hover:text-brand-600;
+  @apply bg-nc-bg-default text-nc-content-brand-disabled hover:text-nc-content-brand-disabled;
 
   box-shadow: 0px 3px 1px -2px rgba(0, 0, 0, 0.06), 0px 5px 3px -2px rgba(0, 0, 0, 0.02);
 }

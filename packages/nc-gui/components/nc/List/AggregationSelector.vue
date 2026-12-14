@@ -1,8 +1,9 @@
 <script setup lang="ts">
-import { CommonAggregations, UITypes, getAvailableAggregations } from 'nocodb-sdk'
+import { CommonAggregations, getColumnAggregations } from 'nocodb-sdk'
 import type { ColumnType } from 'nocodb-sdk'
 
 interface Props {
+  baseId?: string
   tableId?: string
   columnId?: string
   value?: string
@@ -52,7 +53,7 @@ const loadAggregationList = async () => {
   try {
     isLoading.value = true
 
-    const tableMeta = await getMeta(props.tableId, undefined, undefined, undefined, true)
+    const tableMeta = await getMeta({ baseId: props.baseId, tableIdOrTitle: props.tableId, disableError: true })
     if (!tableMeta) {
       aggregationList.value = []
       return
@@ -66,15 +67,8 @@ const loadAggregationList = async () => {
 
     column.value = columnMeta
 
-    let availableAggregations: string[]
-    if (columnMeta.uidt === UITypes.Formula && columnMeta.colOptions && 'parsed_tree' in columnMeta.colOptions) {
-      availableAggregations = getAvailableAggregations(columnMeta.uidt, (columnMeta.colOptions as any).parsed_tree)
-    } else {
-      availableAggregations = getAvailableAggregations(columnMeta.uidt!)
-    }
-
     // Filter out None aggregation
-    availableAggregations = availableAggregations.filter((agg) => agg !== CommonAggregations.None)
+    let availableAggregations = getColumnAggregations(columnMeta).filter((agg) => agg !== CommonAggregations.None)
 
     // Apply custom filter if provided
     if (props.filterAggregation) {
@@ -179,7 +173,9 @@ defineExpose({
           >
             {{ selectedAggregation?.label }}
           </span>
-          <span v-else class="text-sm flex-1 truncate text-nc-content-gray-muted">-- Select aggregation --</span>
+          <span v-else class="text-sm flex-1 truncate text-nc-content-gray-muted">{{
+            $t('placeholder.selectAggregationDashed')
+          }}</span>
 
           <template #title>
             {{ selectedAggregation?.label || 'Select aggregation' }}
@@ -202,64 +198,8 @@ defineExpose({
           @update:value="handleValueUpdate"
           @escape="onEsc"
         >
-          <template #item="{ item }">
-            <div class="w-full flex items-center gap-2">
-              <NcTooltip class="flex-1 truncate" show-on-truncate-only>
-                <template #title>{{ item.label }}</template>
-                <span>{{ item.label }}</span>
-              </NcTooltip>
-              <component
-                :is="iconMap.check"
-                v-if="modelValue === item.value"
-                id="nc-selected-item-icon"
-                class="flex-none text-primary w-4 h-4"
-              />
-            </div>
-          </template>
         </NcList>
       </template>
     </NcListDropdown>
   </a-form-item>
 </template>
-
-<style lang="scss">
-.nc-aggregation-selector.ant-form-item {
-  &.nc-force-layout-vertical {
-    @apply !flex-col;
-
-    & > .ant-form-item-label {
-      @apply pb-2 text-left;
-
-      &::after {
-        @apply hidden;
-      }
-
-      & > label {
-        @apply !h-auto;
-        &::after {
-          @apply !hidden;
-        }
-      }
-    }
-  }
-
-  &.nc-force-layout-horizontal {
-    @apply !flex-row;
-
-    & > .ant-form-item-label {
-      @apply !w-auto !min-w-20 !flex-none;
-
-      &::after {
-        @apply hidden;
-      }
-
-      & > label {
-        @apply !h-auto;
-        &::after {
-          @apply !hidden;
-        }
-      }
-    }
-  }
-}
-</style>

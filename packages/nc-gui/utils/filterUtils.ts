@@ -1,647 +1,108 @@
+import dayjs from 'dayjs'
 import {
   ClientType,
   SqlUiFactory,
   UITypes,
+  ViewTypes,
+  comparisonOpList,
+  comparisonSubOpList,
+  deleteFilterWithSub,
   getEquivalentUIType,
-  isDateMonthFormat,
-  isNumericCol,
+  getFilterCount,
+  getPlaceholderNewRow,
+  getRollupResultUidt,
+  isBtLikeV2Junction,
+  isComparisonOpAllowed,
+  isDateType,
+  isLinksOrLTAR,
   isSystemColumn,
   isVirtualCol,
-  numericUITypes,
+  ncIsString,
+  parseProp,
 } from 'nocodb-sdk'
 import type {
-  Api,
-  type ColumnType,
-  type FilterType,
-  type LinkToAnotherRecordType,
-  type LookupType,
-  type TableType,
+  ColumnType,
+  ColumnTypeForFilter,
+  ComparisonOpUiType,
+  FilterGroupChangeEvent,
+  FilterRowChangeEvent,
+  FilterType,
+  LinkToAnotherRecordType,
+  LookupType,
+  TableType,
 } from 'nocodb-sdk'
+import type { GetMetaParams } from '~/composables/useMetas'
 
 export const MAX_NESTED_LEVEL = 5
 export const excludedFilterColUidt = [UITypes.QrCode, UITypes.Barcode, UITypes.Button]
 
-export interface ComparisonOpUiType {
-  text: string
-  value: string
-  ignoreVal: boolean
-  includedTypes?: UITypes[]
-  excludedTypes?: UITypes[]
+// Re-export types from nocodb-sdk for backward compatibility
+export type { ComparisonOpUiType, FilterGroupChangeEvent, FilterRowChangeEvent, ColumnTypeForFilter }
+
+// Re-export functions from nocodb-sdk for backward compatibility
+export {
+  isDateType,
+  comparisonOpList,
+  comparisonSubOpList,
+  getPlaceholderNewRow,
+  isComparisonOpAllowed,
+  getFilterCount,
+  deleteFilterWithSub,
 }
 
-export interface FilterGroupChangeEvent {
-  filters: ColumnFilterType[]
-  filter: ColumnFilterType | null
-  type: 'row_changed' | 'add' | 'delete'
-  parentFilter?: ColumnFilterType
-  fk_parent_id?: string
-  prevValue?: any
-  value: any
-  index: number
-}
+// Text-like fields default to the "is like" (substring match) operator since
+// partial matching is the most common intent when filtering free text. All other
+// field types fall back to the first allowed operator in the list.
+const TEXT_LIKE_FILTER_DEFAULT_TYPES = new Set<UITypes>([
+  UITypes.SingleLineText,
+  UITypes.LongText,
+  UITypes.Email,
+  UITypes.URL,
+  UITypes.PhoneNumber,
+])
 
-export interface FilterRowChangeEvent {
-  filter: ColumnFilterType
-  type:
-    | 'logical_op'
-    | 'fk_column_id'
-    | 'fk_value_col_id'
-    | 'comparison_op'
-    | 'comparison_sub_op'
-    | 'value'
-    | 'dynamic'
-    | 'child_add'
-    | 'child_delete'
-  prevValue: any
-  value: any
-  index: number
-}
-
-export type ColumnTypeForFilter = ColumnType & {
-  btLookupColumn?: ColumnTypeForFilter
-  filterUidt?: UITypes
-}
-
-export function isDateType(uidt: UITypes) {
-  return [UITypes.Date, UITypes.DateTime, UITypes.CreatedTime, UITypes.LastModifiedTime].includes(uidt)
-}
-
-const getEqText = (fieldUiType: UITypes) => {
-  if (isNumericCol(fieldUiType) || fieldUiType === UITypes.Time) {
-    return '='
-  } else if (
-    [
-      UITypes.SingleSelect,
-      UITypes.Collaborator,
-      UITypes.LinkToAnotherRecord,
-      UITypes.Date,
-      UITypes.CreatedTime,
-      UITypes.LastModifiedTime,
-      UITypes.DateTime,
-    ].includes(fieldUiType)
-  ) {
-    return 'is'
-  }
-  return 'is equal'
-}
-
-const getNeqText = (fieldUiType: UITypes) => {
-  if (isNumericCol(fieldUiType) || fieldUiType === UITypes.Time) {
-    return '!='
-  } else if (
-    [
-      UITypes.SingleSelect,
-      UITypes.Collaborator,
-      UITypes.LinkToAnotherRecord,
-      UITypes.Date,
-      UITypes.CreatedTime,
-      UITypes.LastModifiedTime,
-      UITypes.DateTime,
-    ].includes(fieldUiType)
-  ) {
-    return 'is not'
-  }
-  return 'is not equal'
-}
-
-const getLikeText = (fieldUiType: UITypes) => {
-  if (fieldUiType === UITypes.Attachment) {
-    return 'filenames contain'
-  }
-  return 'is like'
-}
-
-const getNotLikeText = (fieldUiType: UITypes) => {
-  if (fieldUiType === UITypes.Attachment) {
-    return "filenames don't contain"
-  }
-  return 'is not like'
-}
-
-const getGtText = (fieldUiType: UITypes) => {
-  if ([UITypes.Date, UITypes.DateTime, UITypes.CreatedTime, UITypes.LastModifiedTime].includes(fieldUiType)) {
-    return 'is after'
-  }
-  return '>'
-}
-
-const getLtText = (fieldUiType: UITypes) => {
-  if ([UITypes.Date, UITypes.DateTime, UITypes.CreatedTime, UITypes.LastModifiedTime].includes(fieldUiType)) {
-    return 'is before'
-  }
-  return '<'
-}
-
-const getGteText = (fieldUiType: UITypes) => {
-  if ([UITypes.Date, UITypes.DateTime, UITypes.CreatedTime, UITypes.LastModifiedTime].includes(fieldUiType)) {
-    return 'is on or after'
-  }
-  return '>='
-}
-
-const getLteText = (fieldUiType: UITypes) => {
-  if ([UITypes.Date, UITypes.DateTime, UITypes.CreatedTime, UITypes.LastModifiedTime].includes(fieldUiType)) {
-    return 'is on or before'
-  }
-  return '<='
-}
-
-export const comparisonOpList = (
-  fieldUiType: UITypes,
-  // eslint-disable-next-line @typescript-eslint/no-unused-vars
-  dateFormat?: string,
-): ComparisonOpUiType[] => [
-  {
-    text: 'is checked',
-    value: 'checked',
-    ignoreVal: true,
-    includedTypes: [UITypes.Checkbox],
-  },
-  {
-    text: 'is not checked',
-    value: 'notchecked',
-    ignoreVal: true,
-    includedTypes: [UITypes.Checkbox],
-  },
-  {
-    text: getEqText(fieldUiType),
-    value: 'eq',
-    ignoreVal: false,
-    excludedTypes: [
-      UITypes.Checkbox,
-      UITypes.MultiSelect,
-      UITypes.Attachment,
-      UITypes.User,
-      UITypes.CreatedBy,
-      UITypes.LastModifiedBy,
-    ],
-  },
-  {
-    text: getNeqText(fieldUiType),
-    value: 'neq',
-    ignoreVal: false,
-    excludedTypes: [
-      UITypes.Checkbox,
-      UITypes.MultiSelect,
-      UITypes.Attachment,
-      UITypes.User,
-      UITypes.CreatedBy,
-      UITypes.LastModifiedBy,
-    ],
-  },
-  {
-    text: getLikeText(fieldUiType),
-    value: 'like',
-    ignoreVal: false,
-    excludedTypes: [
-      UITypes.Checkbox,
-      UITypes.SingleSelect,
-      UITypes.MultiSelect,
-      UITypes.User,
-      UITypes.CreatedBy,
-      UITypes.LastModifiedBy,
-      UITypes.Collaborator,
-      UITypes.Date,
-      UITypes.DateTime,
-      UITypes.CreatedTime,
-      UITypes.LastModifiedTime,
-      UITypes.Time,
-      ...numericUITypes,
-    ],
-  },
-  {
-    text: getNotLikeText(fieldUiType),
-    value: 'nlike',
-    ignoreVal: false,
-    excludedTypes: [
-      UITypes.Checkbox,
-      UITypes.SingleSelect,
-      UITypes.MultiSelect,
-      UITypes.User,
-      UITypes.CreatedBy,
-      UITypes.LastModifiedBy,
-      UITypes.Collaborator,
-      UITypes.Date,
-      UITypes.DateTime,
-      UITypes.CreatedTime,
-      UITypes.LastModifiedTime,
-      UITypes.Time,
-      ...numericUITypes,
-    ],
-  },
-  {
-    text: 'is empty',
-    value: 'empty',
-    ignoreVal: true,
-    excludedTypes: [
-      UITypes.Checkbox,
-      UITypes.SingleSelect,
-      UITypes.MultiSelect,
-      UITypes.User,
-      UITypes.CreatedBy,
-      UITypes.LastModifiedBy,
-      UITypes.Collaborator,
-      UITypes.Attachment,
-      UITypes.LinkToAnotherRecord,
-      UITypes.Lookup,
-      UITypes.Date,
-      UITypes.DateTime,
-      UITypes.CreatedTime,
-      UITypes.LastModifiedTime,
-      UITypes.Time,
-      ...numericUITypes,
-    ],
-  },
-  {
-    text: 'is not empty',
-    value: 'notempty',
-    ignoreVal: true,
-    excludedTypes: [
-      UITypes.Checkbox,
-      UITypes.SingleSelect,
-      UITypes.MultiSelect,
-      UITypes.User,
-      UITypes.CreatedBy,
-      UITypes.LastModifiedBy,
-      UITypes.Collaborator,
-      UITypes.Attachment,
-      UITypes.LinkToAnotherRecord,
-      UITypes.Lookup,
-      UITypes.Date,
-      UITypes.DateTime,
-      UITypes.CreatedTime,
-      UITypes.LastModifiedTime,
-      UITypes.Time,
-      ...numericUITypes,
-    ],
-  },
-  {
-    text: 'is null',
-    value: 'null',
-    ignoreVal: true,
-    excludedTypes: [
-      ...numericUITypes,
-      UITypes.Checkbox,
-      UITypes.SingleSelect,
-      UITypes.MultiSelect,
-      UITypes.User,
-      UITypes.CreatedBy,
-      UITypes.LastModifiedBy,
-      UITypes.Collaborator,
-      UITypes.Attachment,
-      UITypes.LinkToAnotherRecord,
-      UITypes.Lookup,
-      UITypes.Date,
-      UITypes.DateTime,
-      UITypes.CreatedTime,
-      UITypes.LastModifiedTime,
-      UITypes.Time,
-    ],
-  },
-  {
-    text: 'is not null',
-    value: 'notnull',
-    ignoreVal: true,
-    excludedTypes: [
-      ...numericUITypes,
-      UITypes.Checkbox,
-      UITypes.SingleSelect,
-      UITypes.MultiSelect,
-      UITypes.User,
-      UITypes.CreatedBy,
-      UITypes.LastModifiedBy,
-      UITypes.Collaborator,
-      UITypes.Attachment,
-      UITypes.LinkToAnotherRecord,
-      UITypes.Lookup,
-      UITypes.Date,
-      UITypes.DateTime,
-      UITypes.CreatedTime,
-      UITypes.LastModifiedTime,
-      UITypes.Time,
-    ],
-  },
-  {
-    text: 'contains all of',
-    value: 'allof',
-    ignoreVal: false,
-    includedTypes: [UITypes.MultiSelect, UITypes.User, UITypes.CreatedBy, UITypes.LastModifiedBy],
-  },
-  {
-    text: 'contains any of',
-    value: 'anyof',
-    ignoreVal: false,
-    includedTypes: [UITypes.MultiSelect, UITypes.SingleSelect, UITypes.User, UITypes.CreatedBy, UITypes.LastModifiedBy],
-  },
-  {
-    text: 'does not contain all of',
-    value: 'nallof',
-    ignoreVal: false,
-    includedTypes: [UITypes.MultiSelect, UITypes.User, UITypes.CreatedBy, UITypes.LastModifiedBy],
-  },
-  {
-    text: 'does not contain any of',
-    value: 'nanyof',
-    ignoreVal: false,
-    includedTypes: [UITypes.MultiSelect, UITypes.SingleSelect, UITypes.User, UITypes.CreatedBy, UITypes.LastModifiedBy],
-  },
-  {
-    text: getGtText(fieldUiType),
-    value: 'gt',
-    ignoreVal: false,
-    includedTypes: [
-      ...numericUITypes,
-      UITypes.Date,
-      UITypes.DateTime,
-      UITypes.LastModifiedTime,
-      UITypes.CreatedTime,
-      UITypes.Time,
-    ],
-  },
-  {
-    text: getLtText(fieldUiType),
-    value: 'lt',
-    ignoreVal: false,
-    includedTypes: [
-      ...numericUITypes,
-      UITypes.Date,
-      UITypes.DateTime,
-      UITypes.LastModifiedTime,
-      UITypes.CreatedTime,
-      UITypes.Time,
-    ],
-  },
-  {
-    text: getGteText(fieldUiType),
-    value: 'gte',
-    ignoreVal: false,
-    includedTypes: [
-      ...numericUITypes,
-      UITypes.Date,
-      UITypes.DateTime,
-      UITypes.LastModifiedTime,
-      UITypes.CreatedTime,
-      UITypes.Time,
-    ],
-  },
-  {
-    text: getLteText(fieldUiType),
-    value: 'lte',
-    ignoreVal: false,
-    includedTypes: [
-      ...numericUITypes,
-      UITypes.Date,
-      UITypes.DateTime,
-      UITypes.Time,
-      UITypes.CreatedTime,
-      UITypes.LastModifiedTime,
-    ],
-  },
-  {
-    text: 'is within',
-    value: 'isWithin',
-    ignoreVal: true,
-    includedTypes: [UITypes.Date, UITypes.DateTime, UITypes.LastModifiedTime, UITypes.CreatedTime],
-  },
-  {
-    text: 'is blank',
-    value: 'blank',
-    ignoreVal: true,
-    excludedTypes: [UITypes.Checkbox, UITypes.Links, UITypes.Rollup],
-  },
-  {
-    text: 'is not blank',
-    value: 'notblank',
-    ignoreVal: true,
-    excludedTypes: [UITypes.Checkbox, UITypes.Links, UITypes.Rollup],
-  },
-]
-
-export const comparisonSubOpList = (
-  // TODO: type
-  comparison_op: string,
-  dateFormat?: string,
-): ComparisonOpUiType[] => {
-  const isDateMonth = dateFormat && isDateMonthFormat(dateFormat)
-
-  if (comparison_op === 'isWithin') {
-    return [
-      {
-        text: 'the past week',
-        value: 'pastWeek',
-        ignoreVal: true,
-        includedTypes: [UITypes.Date, UITypes.DateTime, UITypes.LastModifiedTime, UITypes.CreatedTime],
-      },
-      {
-        text: 'the past month',
-        value: 'pastMonth',
-        ignoreVal: true,
-        includedTypes: [UITypes.Date, UITypes.DateTime, UITypes.LastModifiedTime, UITypes.CreatedTime],
-      },
-      {
-        text: 'the past year',
-        value: 'pastYear',
-        ignoreVal: true,
-        includedTypes: [UITypes.Date, UITypes.DateTime, UITypes.LastModifiedTime, UITypes.CreatedTime],
-      },
-      {
-        text: 'the next week',
-        value: 'nextWeek',
-        ignoreVal: true,
-        includedTypes: [UITypes.Date, UITypes.DateTime, UITypes.LastModifiedTime, UITypes.CreatedTime],
-      },
-      {
-        text: 'the next month',
-        value: 'nextMonth',
-        ignoreVal: true,
-        includedTypes: [UITypes.Date, UITypes.DateTime, UITypes.LastModifiedTime, UITypes.CreatedTime],
-      },
-      {
-        text: 'the next year',
-        value: 'nextYear',
-        ignoreVal: true,
-        includedTypes: [UITypes.Date, UITypes.DateTime, UITypes.LastModifiedTime, UITypes.CreatedTime],
-      },
-      {
-        text: 'the next number of days',
-        value: 'nextNumberOfDays',
-        ignoreVal: false,
-        includedTypes: [UITypes.Date, UITypes.DateTime, UITypes.LastModifiedTime, UITypes.CreatedTime],
-      },
-      {
-        text: 'the past number of days',
-        value: 'pastNumberOfDays',
-        ignoreVal: false,
-        includedTypes: [UITypes.Date, UITypes.DateTime, UITypes.LastModifiedTime, UITypes.CreatedTime],
-      },
-    ]
-  }
-  return [
-    {
-      text: 'today',
-      value: 'today',
-      ignoreVal: true,
-      includedTypes: [...(isDateMonth ? [] : [UITypes.Date, UITypes.DateTime, UITypes.LastModifiedTime, UITypes.CreatedTime])],
-    },
-    {
-      text: 'tomorrow',
-      value: 'tomorrow',
-      ignoreVal: true,
-      includedTypes: [...(isDateMonth ? [] : [UITypes.Date, UITypes.DateTime, UITypes.LastModifiedTime, UITypes.CreatedTime])],
-    },
-    {
-      text: 'yesterday',
-      value: 'yesterday',
-      ignoreVal: true,
-      includedTypes: [...(isDateMonth ? [] : [UITypes.Date, UITypes.DateTime, UITypes.LastModifiedTime, UITypes.CreatedTime])],
-    },
-    {
-      text: 'one week ago',
-      value: 'oneWeekAgo',
-      ignoreVal: true,
-      includedTypes: [...(isDateMonth ? [] : [UITypes.Date, UITypes.DateTime, UITypes.LastModifiedTime, UITypes.CreatedTime])],
-    },
-    {
-      text: 'one week from now',
-      value: 'oneWeekFromNow',
-      ignoreVal: true,
-      includedTypes: [...(isDateMonth ? [] : [UITypes.Date, UITypes.DateTime, UITypes.LastModifiedTime, UITypes.CreatedTime])],
-    },
-    {
-      text: 'one month ago',
-      value: 'oneMonthAgo',
-      ignoreVal: true,
-      includedTypes: [UITypes.Date, UITypes.DateTime, UITypes.LastModifiedTime, UITypes.CreatedTime],
-    },
-    {
-      text: 'one month from now',
-      value: 'oneMonthFromNow',
-      ignoreVal: true,
-      includedTypes: [UITypes.Date, UITypes.DateTime, UITypes.LastModifiedTime, UITypes.CreatedTime],
-    },
-    {
-      text: 'number of days ago',
-      value: 'daysAgo',
-      ignoreVal: false,
-      includedTypes: [...(isDateMonth ? [] : [UITypes.Date, UITypes.DateTime, UITypes.LastModifiedTime, UITypes.CreatedTime])],
-    },
-    {
-      text: 'number of days from now',
-      value: 'daysFromNow',
-      ignoreVal: false,
-      includedTypes: [...(isDateMonth ? [] : [UITypes.Date, UITypes.DateTime, UITypes.LastModifiedTime, UITypes.CreatedTime])],
-    },
-    {
-      text: isDateMonth ? 'exact month' : 'exact date',
-      value: 'exactDate',
-      ignoreVal: false,
-      includedTypes: [UITypes.Date, UITypes.DateTime, UITypes.LastModifiedTime, UITypes.CreatedTime],
-    },
-  ]
-}
-
-export const getPlaceholderNewRow = (
-  filters: Filter[],
-  columns: ColumnType[],
-  option?: {
-    currentUser?: {
-      email: string
-      id: string
-    }
-  },
-) => {
-  if (filters.some((filter) => filter.logical_op === 'or')) {
-    return {}
-  }
-  const placeholderNewRow: Record<string, any> = {}
-  for (const eachFilter of filters) {
-    if (['checked', 'notchecked', 'allof', 'eq'].includes(eachFilter.comparison_op as any)) {
-      const column = columns.find((col) => col.id === eachFilter.fk_column_id)
-      if (column) {
-        if (
-          [
-            UITypes.Number,
-            UITypes.Decimal,
-            UITypes.SingleLineText,
-            UITypes.LongText,
-            UITypes.SingleSelect,
-            UITypes.GeoData,
-            UITypes.Email,
-            UITypes.PhoneNumber,
-            UITypes.URL,
-            UITypes.Time,
-            UITypes.Year,
-            UITypes.Currency,
-            UITypes.Percent,
-            UITypes.Rating,
-            UITypes.Duration,
-            UITypes.JSON,
-
-            // User is using allOf and anyOf so we cannot include it here
-            // UITypes.User,
-          ].includes(column.uidt as UITypes) ||
-          ([UITypes.Date, UITypes.DateTime].includes(column.uidt as UITypes) && eachFilter.comparison_sub_op === 'exactDate')
-        ) {
-          placeholderNewRow[column.title!] = eachFilter.value
-        } else if (
-          [UITypes.Checkbox].includes(column.uidt as UITypes) &&
-          ['checked', 'notchecked'].includes(eachFilter.comparison_op as any)
-        ) {
-          placeholderNewRow[column.title!] = eachFilter.comparison_op === 'checked'
-        } else if ([UITypes.MultiSelect].includes(column.uidt as UITypes) && ['allof'].includes(eachFilter.comparison_op)) {
-          placeholderNewRow[column.title!] = eachFilter.value
-        } else if ([UITypes.User].includes(column.uidt as UITypes) && ['allof'].includes(eachFilter.comparison_op)) {
-          const isMulti = parseProp(column.meta)?.is_multi
-          if (isMulti || eachFilter.value?.indexOf?.(',') < 0) {
-            const assignedValue = eachFilter.value
-              .split(',')
-              .map((k) => (k === '@me' ? option?.currentUser?.id : k))
-              .filter((k) => k)
-              .join(',')
-            placeholderNewRow[column.title!] = assignedValue
-          }
-        }
-      }
-    }
-  }
-  return placeholderNewRow
-}
-
-export const isComparisonOpAllowed = (
-  filter: ColumnFilterType,
-  compOp: {
-    text: string
-    value: string
-    ignoreVal?: boolean
-    includedTypes?: UITypes[]
-    excludedTypes?: UITypes[]
-  },
+/**
+ * Pick the default comparison operator for a freshly created/retargeted filter.
+ * Filters `ops` through `isAllowed`, then prefers `like` for text-like fields and
+ * otherwise returns the first allowed operator (the historical behaviour).
+ */
+export const getDefaultComparisonOp = (
+  ops: ComparisonOpUiType[],
+  isAllowed: (compOp: ComparisonOpUiType) => boolean,
   uidt?: UITypes,
-  showNullAndEmptyInFilter?: boolean,
-) => {
-  const isNullOrEmptyOp = ['empty', 'notempty', 'null', 'notnull'].includes(compOp.value)
-
-  if (compOp.includedTypes) {
-    // include allowed values only if selected column type matches
-    if (filter.fk_column_id && compOp.includedTypes.includes(uidt!)) {
-      // for 'empty', 'notempty', 'null', 'notnull',
-      // show them based on `showNullAndEmptyInFilter` in Base Settings
-      return isNullOrEmptyOp ? showNullAndEmptyInFilter : true
-    } else {
-      return false
-    }
-  } else if (compOp.excludedTypes) {
-    // include not allowed values only if selected column type not matches
-    if (filter.fk_column_id && !compOp.excludedTypes.includes(uidt!)) {
-      // for 'empty', 'notempty', 'null', 'notnull',
-      // show them based on `showNullAndEmptyInFilter` in Base Settings
-      return isNullOrEmptyOp ? showNullAndEmptyInFilter : true
-    } else {
-      return false
-    }
+): string | undefined => {
+  const allowed = ops.filter(isAllowed)
+  if (uidt && TEXT_LIKE_FILTER_DEFAULT_TYPES.has(uidt)) {
+    const like = allowed.find((op) => op.value === 'like')
+    if (like) return like.value
   }
-  // explicitly include for non-null / non-empty ops
-  return isNullOrEmptyOp ? showNullAndEmptyInFilter : true
+  return allowed[0]?.value
+}
+
+/**
+ * Strip FE-only transient fields (`tmp_id`, `status`, `dynamic`) and DB
+ * system fields (`source_id`, `base_id`, `fk_workspace_id`, `created_at`,
+ * `updated_at`) from a filter body before sending it to the BE.
+ */
+export const stripFilterApiBody = <T extends Record<string, any>>(filter: T): T => {
+  const {
+    tmp_id: _tmp,
+    status: _status,
+    dynamic: _dynamic,
+    source_id: _sourceId,
+    base_id: _baseId,
+    fk_workspace_id: _fkWs,
+    created_at: _createdAt,
+    updated_at: _updatedAt,
+    children,
+    is_group,
+    ...rest
+  } = filter
+  return {
+    ...rest,
+    ...(is_group != null ? { is_group } : {}),
+    ...(Array.isArray(children) ? { children: children.map((c) => stripFilterApiBody(c)) } : {}),
+  } as T
 }
 
 export const isComparisonSubOpAllowed = (
@@ -722,6 +183,12 @@ export const isDynamicFilterAllowed = (filter: ColumnFilterType, column?: Column
   return !filter.comparison_op || ['eq', 'lt', 'gt', 'lte', 'gte', 'like', 'nlike', 'neq'].includes(filter.comparison_op)
 }
 
+// Table whose records a Link column (or the Link leaf of a Lookup) points at
+export const getLinkedRecordTargetId = (column?: ColumnType) => {
+  if (!column || !isLinksOrLTAR(column)) return undefined
+  return (column.colOptions as LinkToAnotherRecordType)?.fk_related_model_id
+}
+
 export const getDynamicColumns = (metaColumns: ColumnType[], column?: ColumnType, dbClientType?: ClientType) => {
   if (!column) return []
   const sqlUi = SqlUiFactory.create({ client: dbClientType ?? ClientType.PG })
@@ -749,20 +216,56 @@ export const getDynamicColumns = (metaColumns: ColumnType[], column?: ColumnType
   })
 }
 
-export const getFilterUidt = (col: ColumnTypeForFilter): UITypes => {
+/** The type a field filters as: a formula or rollup by its result, else its own uidt. */
+export const getResultUidt = (col: ColumnType): UITypes => {
   if (col.uidt === UITypes.Formula) {
-    const formulaUIType = getEquivalentUIType({
-      formulaColumn: col,
-    })
+    return (getEquivalentUIType({ formulaColumn: col }) || col.uidt) as UITypes
+  }
+  if (col.uidt === UITypes.Rollup) {
+    return getRollupResultUidt(col) ?? (col.uidt as UITypes)
+  }
+  return col.uidt as UITypes
+}
 
-    return (formulaUIType || col.uidt) as UITypes
+/** Filter type per column id; a lookup filters as the field at the end of its chain (`lookupTargets`). */
+export const getFilterTypesMap = (
+  columns: ColumnType[],
+  lookupTargets: Record<string, ColumnType | undefined>,
+): Record<string, UITypes> => {
+  const types: Record<string, UITypes> = {}
+  for (const col of columns) {
+    types[col.id!] = getResultUidt(lookupTargets[col.id!] ?? col)
   }
-  // if column is a lookup column, then use the lookup type extracted from the column
-  else if (col.btLookupColumn) {
-    return col.btLookupColumn.uidt as UITypes
-  } else {
-    return col.uidt as UITypes
+  return types
+}
+
+export const getFilterUidt = (col: ColumnTypeForFilter): UITypes => {
+  // V2 MO/OO Links → filter by display value like LTAR
+  if (col.uidt === UITypes.Links && isBtLikeV2Junction(col)) {
+    return UITypes.LinkToAnotherRecord
   }
+  // a lookup filters as the field at the end of its chain
+  if (col.btLookupColumn) {
+    return getResultUidt(col.btLookupColumn)
+  }
+  return getResultUidt(col)
+}
+
+/**
+ * A filter saved before its field filtered as a date (e.g. a min/max rollup) has no sub-op;
+ * give it the one picking the operator would have set.
+ */
+export const defaultDateFilterSubOp = (filter: Pick<FilterType, 'comparison_op' | 'comparison_sub_op'>, uidt?: UITypes) => {
+  if (
+    filter.comparison_sub_op ||
+    !filter.comparison_op ||
+    !uidt ||
+    !isDateType(uidt) ||
+    ['blank', 'notblank', 'empty', 'notempty', 'null', 'notnull'].includes(filter.comparison_op)
+  ) {
+    return
+  }
+  filter.comparison_sub_op = filter.comparison_op === 'isWithin' ? 'pastNumberOfDays' : 'exactDate'
 }
 
 export const composeColumnsForFilter = async ({
@@ -770,7 +273,7 @@ export const composeColumnsForFilter = async ({
   getMeta,
 }: {
   rootMeta: TableType
-  getMeta: (metaIdOrTitle: string) => Promise<TableType | null>
+  getMeta: (params: GetMetaParams) => Promise<TableType | null>
 }) => {
   const result: ColumnTypeForFilter[] = []
   for (const column of rootMeta.columns!) {
@@ -780,21 +283,26 @@ export const composeColumnsForFilter = async ({
     }
 
     let nextCol: ColumnType | undefined = column
+    // base of the table nextCol lives in; changes when a hop crosses bases
+    let currentBaseId = rootMeta.base_id!
     // check all the relation of nested lookup columns is bt or not
     // include the column only if all only if all relations are bt
     while (nextCol && nextCol.uidt === UITypes.Lookup) {
       // extract the relation column meta
-      const lookupRelation: ColumnType | undefined = (await getMeta(nextCol.fk_model_id!))?.columns?.find(
-        (c) => c.id === (nextCol!.colOptions as LookupType).fk_relation_column_id,
-      )
+      const lookupRelation: ColumnType | undefined = (
+        await getMeta({ baseId: currentBaseId, tableIdOrTitle: nextCol.fk_model_id! })
+      )?.columns?.find((c) => c.id === (nextCol!.colOptions as LookupType).fk_relation_column_id)
       // this is less likely to happen but if relation column is not found then break the loop
       if (!lookupRelation) {
         break
       }
 
-      const relatedTableMeta: TableType | null = await getMeta(
-        (lookupRelation?.colOptions as LinkToAnotherRecordType).fk_related_model_id!,
-      )
+      const relationColOptions = lookupRelation.colOptions as LinkToAnotherRecordType
+      currentBaseId = relationColOptions.fk_related_base_id || currentBaseId
+      const relatedTableMeta: TableType | null = await getMeta({
+        baseId: currentBaseId,
+        tableIdOrTitle: relationColOptions.fk_related_model_id!,
+      })
       nextCol = relatedTableMeta?.columns?.find((c) => c.id === (nextCol!.colOptions as LookupType).fk_lookup_column_id)
 
       // if next column is same as root lookup column then break the loop
@@ -809,18 +317,6 @@ export const composeColumnsForFilter = async ({
     }
     columnTypeForFilter.filterUidt = getFilterUidt(columnTypeForFilter)
     result.push(columnTypeForFilter)
-  }
-  return result
-}
-
-export const getFilterCount = (filters: FilterType[]) => {
-  let result = 0
-  for (const filter of filters) {
-    if (filter.is_group) {
-      result += getFilterCount(filter.children ?? [])
-    } else {
-      result += 1
-    }
   }
   return result
 }
@@ -843,9 +339,11 @@ export const adjustFilterWhenColumnChange = ({
   } else {
     filter.fk_value_col_id = null
   }
-  filter.comparison_op = comparisonOpList(evalUidt, parseProp(column.meta)?.date_format).find((compOp) =>
-    isComparisonOpAllowed(filter, compOp, evalUidt as UITypes, showNullAndEmptyInFilter),
-  )?.value
+  filter.comparison_op = getDefaultComparisonOp(
+    comparisonOpList(evalUidt, parseProp(column.meta)?.date_format),
+    (compOp) => isComparisonOpAllowed(filter, compOp, evalUidt as UITypes, showNullAndEmptyInFilter),
+    evalUidt,
+  )
 
   if (isDateType(evalUidt) && !['blank', 'notblank'].includes(filter.comparison_op!)) {
     if (filter.comparison_op === 'isWithin') {
@@ -853,20 +351,143 @@ export const adjustFilterWhenColumnChange = ({
     } else {
       filter.comparison_sub_op = 'exactDate'
     }
+
+    // Initialize filter.meta if it doesn't exist
+    if (!filter.meta) {
+      filter.meta = {}
+    }
+    if (!filter.meta.timezone) {
+      filter.meta.timezone = getTimezoneFromColumn(column)
+    }
   } else {
     // reset
     filter.comparison_sub_op = null
   }
 }
 
-export const deleteFilterWithSub = async ($api: Api<unknown>, filter: FilterType) => {
-  let result: string[] = []
-  if (filter.is_group && filter.children?.length > 0) {
-    for (const child of filter.children) {
-      result = [...result, ...(await deleteFilterWithSub($api, child))]
-    }
+/**
+ * Zone the backend evaluates a date filter in: the filter's, then the field's
+ * (a lookup's comes from the looked-up field), then the request's `whereTz`
+ * (only calendar views send one), else UTC.
+ */
+export function getEffectiveFilterTimezone(
+  filter: { meta?: any } | undefined,
+  column: ColumnTypeForFilter | undefined,
+  requestTimezone?: string,
+) {
+  return (
+    parseProp(filter?.meta).timezone ||
+    parseProp((column?.btLookupColumn ?? column)?.meta).timezone ||
+    requestTimezone ||
+    'Etc/UTC'
+  )
+}
+
+/** The `whereTz` a view's data requests carry: calendar sends the browser zone, others none. */
+export function getFilterRequestTimezone(view?: { type?: ViewTypes }) {
+  return view?.type === ViewTypes.CALENDAR ? Intl.DateTimeFormat().resolvedOptions().timeZone : undefined
+}
+
+export function getTimezoneFromColumn(col: ColumnTypeForFilter, defaultValue = Intl.DateTimeFormat().resolvedOptions().timeZone) {
+  // a lookup takes the looked-up field's timezone
+  const columnMeta = parseProp((col.btLookupColumn ?? col).meta)
+  return columnMeta.timezone || defaultValue
+}
+
+export interface FilterPinContext {
+  isEe: boolean
+  /** A view's own filter list (not a webhook, link, widget, list-level or interface filter). */
+  isViewFilter: boolean
+  /** Shared view or shared base: filter edits stay in the browser. */
+  isTempFilters: boolean
+  readOnly: boolean
+  filter: { is_group?: boolean | null; readOnly?: boolean }
+}
+
+/** Pinning saves to the view's toolbar, so it is offered only where filter edits persist. */
+export function isFilterPinShown({ isEe, isViewFilter, isTempFilters, readOnly, filter }: FilterPinContext): boolean {
+  return isEe && isViewFilter && !isTempFilters && !readOnly && !filter.readOnly && !filter.is_group
+}
+
+// Fields the backend actually persists on a filter row. UI-only fields like
+// `tmp_id`, `children`, and `id` are deliberately excluded so callers can
+// diff/snapshot the persistable subset without reacting to UI noise.
+export const FILTER_PERSISTABLE_FIELDS = [
+  'fk_column_id',
+  'comparison_op',
+  'comparison_sub_op',
+  'value',
+  'fk_parent_id',
+  'is_group',
+  'logical_op',
+  'fk_value_col_id',
+  'meta',
+  'order',
+  'enabled',
+] as const
+
+// Returns true if any persistable field differs between two filter rows.
+// Used to skip redundant `filterUpdate` API calls when nothing the backend
+// would store has changed.
+export function filtersDiffer(a: Record<string, any> | null | undefined, b: Record<string, any> | null | undefined): boolean {
+  if (!a || !b) return true
+  for (const k of FILTER_PERSISTABLE_FIELDS) {
+    if (a[k] !== b[k]) return true
   }
-  await $api.dbTableFilter.delete(filter.id)
-  result.push(filter.id)
-  return result
+  return false
+}
+
+// Extract the persistable subset of a filter for diff/snapshot comparisons.
+export function snapshotFilter(f: Record<string, any>): Record<string, any> {
+  const snap: Record<string, any> = {}
+  for (const k of FILTER_PERSISTABLE_FIELDS) snap[k] = f[k]
+  return snap
+}
+
+/**
+ * True for a filter group with no condition anywhere below it. `childrenOf` returns a group's non-deleted
+ * children, or undefined when they aren't loaded; an unloaded group is never treated as empty.
+ */
+export function isEmptyFilterGroup(filter: FilterType, childrenOf: (groupId: string) => FilterType[] | undefined): boolean {
+  if (!filter?.is_group || !filter.id) return false
+
+  const children = childrenOf(filter.id)
+
+  if (!children) return false
+
+  return !children.some((child) => !isEmptyFilterGroup(child, childrenOf))
+}
+
+/** Filters shown on the toolbar badge: empty groups don't count. */
+export function countActiveFilters(
+  filters: FilterType[],
+  childrenOf: (groupId: string) => FilterType[] | undefined,
+  { enabledOnly = false }: { enabledOnly?: boolean } = {},
+): number {
+  return filters.filter((f) => !isEmptyFilterGroup(f, childrenOf) && (!enabledOnly || (f.enabled !== false && f.enabled !== 0)))
+    .length
+}
+
+/** A `dateRange` filter value ("from,to") as its two ends. */
+export function getDateRangeParts(value: unknown): [string | null, string | null] {
+  const [from, to] = ncIsString(value) ? value.split(',') : []
+  return [from || null, to || null]
+}
+
+/**
+ * `value` with one end replaced; null when both ends are empty. On a month-format field the picker
+ * keeps the view date's day, so the ends snap to the whole month: the earlier end to its first day,
+ * the later to its last, whichever order they were picked in.
+ */
+export function setDateRangePart(value: unknown, index: 0 | 1, part: string | null, isMonthFormat = false): string | null {
+  const parts = getDateRangeParts(value)
+  parts[index] = part || null
+  if (isMonthFormat) {
+    const [from, to] = parts
+    const reversed = !!from && !!to && dayjs(to).isBefore(dayjs(from), 'month')
+    const [lo, hi] = reversed ? [to, from] : [from, to]
+    parts[0] = lo ? dayjs(lo).startOf('month').format('YYYY-MM-DD') : null
+    parts[1] = hi ? dayjs(hi).endOf('month').format('YYYY-MM-DD') : null
+  }
+  return parts.some(Boolean) ? parts.map((p) => p ?? '').join(',') : null
 }

@@ -13,10 +13,12 @@ import {
 } from '@react-email/components';
 import * as React from 'react';
 import { UITypes } from 'nocodb-sdk';
+import type { WhiteLabelConfig } from 'nocodb-sdk';
 import {
   ContentWrapper,
   Footer,
   RootWrapper,
+  getFieldIconUrl,
 } from '~/services/mail/templates/components';
 import { NC_EMAIL_ASSETS_BASE_URL } from '~/constants';
 
@@ -29,6 +31,9 @@ interface FormSubmissionTemplateProps {
     columnTitle: string;
     uidt: UITypes | string;
   }>;
+  branding?: WhiteLabelConfig | null;
+  /** The submitter's own copy: no table or base names, which they may not have access to */
+  submitterCopy?: boolean;
 }
 
 const FormSubmission = ({
@@ -36,16 +41,24 @@ const FormSubmission = ({
   baseTitle,
   tableTitle,
   submissionData,
+  branding,
+  submitterCopy,
 }: FormSubmissionTemplateProps) => (
   <Html>
-    <RootWrapper>
+    <RootWrapper branding={branding}>
       <Head />
-      <Preview>You have a new response!</Preview>
+      <Preview>
+        {submitterCopy
+          ? 'Here is a copy of your response'
+          : 'You have a new response!'}
+      </Preview>
       <Body className="bg-white">
-        <ContentWrapper disableContainerPadding>
+        <ContentWrapper branding={branding} disableContainerPadding>
           <Section className="p-6 mx-auto">
             <Heading className="text-gray-900 text-center font-bold m-auto text-xl md:text-2xl">
-              You have a new response!
+              {submitterCopy
+                ? 'Thanks for your response!'
+                : 'You have a new response!'}
             </Heading>
 
             <Section
@@ -85,19 +98,27 @@ const FormSubmission = ({
               </table>
             </Section>
 
-            <Text className="text-center font-weight-thin text-gray-600 !my-0">
-              Someone has responded to your form, a record has been added to
-              <span className="font-bold text-gray-800"> {tableTitle} </span>
-              in
-              <span className="font-bold text-gray-800"> {baseTitle}</span>.
-            </Text>
+            {submitterCopy ? (
+              <Text className="text-center font-weight-thin text-gray-600 !my-0">
+                Your response to this form has been submitted.
+              </Text>
+            ) : (
+              <Text className="text-center font-weight-thin text-gray-600 !my-0">
+                Someone has responded to your form, a record has been added to
+                <span className="font-bold text-gray-800"> {tableTitle} </span>
+                in
+                <span className="font-bold text-gray-800"> {baseTitle}</span>.
+              </Text>
+            )}
           </Section>
 
           <Hr />
 
           <Section className="p-6 mx-auto">
             <Text className="text-lg font-bold text-center !my-0">
-              Here is a copy of the response
+              {submitterCopy
+                ? 'Here is a copy of your response'
+                : 'Here is a copy of the response'}
             </Text>
             <Section>
               {submissionData.map((s) => (
@@ -108,9 +129,9 @@ const FormSubmission = ({
                         className="align-middle"
                         width={16}
                         height={16}
-                        src={`${NC_EMAIL_ASSETS_BASE_URL}/icons/${s.uidt}.png`}
+                        src={getFieldIconUrl(s.uidt)}
                       />
-                      <Section className="!ml-2 truncate inline-block text-[13px] !my-0 !mr-0 leading-4.5 text-gray-600 align-middle">
+                      <Section className="!ml-2 inline-block text-[13px] !my-0 !mr-0 leading-4.5 text-gray-600 align-middle max-w-xs whitespace-pre-wrap">
                         {s.columnTitle}
                       </Section>
                     </Column>
@@ -122,8 +143,11 @@ const FormSubmission = ({
                     }}
                   >
                     <Column>
-                      <Text className="text-gray-800 max-w-xs truncate !my-0">
-                        {s.parsedValue}
+                      <Text
+                        className="text-gray-800 !my-0 max-w-xs whitespace-pre-wrap"
+                        style={{ minHeight: '20px', lineHeight: '20px' }}
+                      >
+                        {s.parsedValue || ' '}
                       </Text>
                     </Column>
                   </Row>
@@ -132,7 +156,7 @@ const FormSubmission = ({
             </Section>
           </Section>
         </ContentWrapper>
-        <Footer />
+        <Footer branding={branding} />
       </Body>
     </RootWrapper>
   </Html>

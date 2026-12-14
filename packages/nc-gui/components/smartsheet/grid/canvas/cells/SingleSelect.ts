@@ -6,7 +6,7 @@ const tagHeight = 22
 const topPadding = 4
 
 export const SingleSelectCellRenderer: CellRenderer = {
-  render: (ctx, { column, value, x, y, width, pv, padding }) => {
+  render: (ctx, { column, value, x, y, width, pv, padding, isDark, getColor }) => {
     const text = value?.toString()?.trim() ?? ''
 
     // If it is empty text then no need to render
@@ -23,7 +23,13 @@ export const SingleSelectCellRenderer: CellRenderer = {
       render: false,
     })
 
-    const opColor = (column.extra as ReturnType<typeof getSingleMultiselectColOptions>)?.optionsMap?.[text]?.color ?? '#e7e7e9'
+    const extra = column.extra as ReturnType<typeof getSingleMultiselectColOptions>
+    const isColorCodeEnabled = extra?.isColorCodeEnabled !== false
+
+    const opColor = isColorCodeEnabled ? extra?.optionsMap?.[text]?.color ?? '#e7e7e9' : undefined
+    const chip = getSelectChipColors(opColor ?? '#e7e7e9', isDark)
+    const opBgColor = isColorCodeEnabled ? chip.bg : getColor('var(--nc-bg-gray-medium)', 'var(--nc-bg-gray-light)')
+    const opTextColor = isColorCodeEnabled ? chip.ink : getColor('var(--nc-content-gray)')
 
     renderTag(ctx, {
       x: x + padding,
@@ -31,7 +37,7 @@ export const SingleSelectCellRenderer: CellRenderer = {
       width: optionWidth + tagPadding * 2,
       height: tagHeight,
       radius: 12,
-      fillStyle: opColor,
+      fillStyle: opBgColor,
     })
 
     renderSingleLineText(ctx, {
@@ -42,7 +48,7 @@ export const SingleSelectCellRenderer: CellRenderer = {
       textAlign: 'left',
       verticalAlign: 'middle',
       fontFamily: `${pv ? 600 : 500} 13px Inter`,
-      fillStyle: getSelectTypeOptionTextColor(opColor),
+      fillStyle: opTextColor,
     })
 
     return {
@@ -64,7 +70,14 @@ export const SingleSelectCellRenderer: CellRenderer = {
     if (!text) return
     const truncatedText = truncateText(ctx, text, maxWidth, true)
     if (text === truncatedText.text) return
-    const box = { x: x + padding, y: y + topPadding, width: truncatedText.width + tagPadding * 2, height: tagHeight }
+    // Anchored to the tag, the tooltip would cover the tag in the row above
+    const box = {
+      x: x + padding,
+      y: y + topPadding,
+      width: truncatedText.width + tagPadding * 2,
+      height: tagHeight,
+      showAtMousePosition: true,
+    }
 
     tryShowTooltip({
       rect: box,
@@ -74,14 +87,15 @@ export const SingleSelectCellRenderer: CellRenderer = {
   },
 
   async handleClick({ row, column, makeCellEditable, selected }) {
-    if (column.readonly || column.columnObj?.readonly || !column?.isCellEditable || !selected) return false
+    if (column.readonly || column.columnObj?.readonly || !column?.isCellEditable || column.isSyncedColumn || !selected)
+      return false
 
     makeCellEditable(row, column)
     return true
   },
 
   async handleKeyDown({ e, row, column, makeCellEditable }) {
-    if (column.readonly || column.columnObj?.readonly || !column?.isCellEditable) return false
+    if (column.readonly || column.columnObj?.readonly || column.isSyncedColumn || !column?.isCellEditable) return false
     if (e.key.length === 1 || e.key === 'Enter') {
       makeCellEditable(row, column)
       return true

@@ -34,7 +34,7 @@ const { isMobileMode, user } = useGlobal()
 
 const { createProject: _createProject, updateProject, getProjectMetaInfo } = basesStore
 
-const { bases, basesUser, showProjectList } = storeToRefs(basesStore)
+const { bases, basesUser } = storeToRefs(basesStore)
 
 const collaborators = computed(() => {
   return (basesUser.value.get(base.value?.id) || []).map((user: any) => {
@@ -58,7 +58,7 @@ const { loadProjectTables, openTableCreateDialog: _openTableCreateDialog } = use
 
 const { activeTable } = storeToRefs(useTablesStore())
 
-const { isUIAllowed } = useRoles()
+const { isUIAllowed, environmentRestrictionReason } = useRoles()
 
 const { meta: metaKey, control } = useMagicKeys()
 
@@ -82,6 +82,8 @@ const { activeProjectId } = storeToRefs(useBases())
 
 const { baseUrl } = useBase()
 
+const openBaseSettingsLink = useBaseSettingsLink()
+
 const { $e } = useNuxtApp()
 
 const isOptionsOpen = ref(false)
@@ -90,6 +92,7 @@ const isBasesOptionsOpen = ref<Record<string, boolean>>({})
 
 const activeKey = ref<string[]>([])
 const isTableDeleteDialogVisible = ref(false)
+
 const isBaseDeleteDialogVisible = ref(false)
 
 const { refreshViewTabTitle } = useViewsStore()
@@ -228,7 +231,7 @@ async function addNewProjectChildEntity(showSourceSelector = true) {
   }
 }
 
-const onProjectClick = async (base: NcProject, ignoreNavigation?: boolean, toggleIsExpanded?: boolean) => {
+const onProjectClick = async (base: NcProject, ignoreNavigation?: boolean, toggleIsExpanded?: boolean, newTab?: boolean) => {
   if (!base || isProjectHeader.value) {
     return
   }
@@ -238,12 +241,7 @@ const onProjectClick = async (base: NcProject, ignoreNavigation?: boolean, toggl
     toggleIsExpanded = false
   }
 
-  const cmdOrCtrl = isMac() ? metaKey.value : control.value
-
-  if (!cmdOrCtrl && activeProjectId.value === base.id) {
-    showProjectList.value = false
-    return
-  }
+  const cmdOrCtrl = newTab || (isMac() ? metaKey.value : control.value)
 
   if (!toggleIsExpanded && !cmdOrCtrl) $e('c:base:open')
 
@@ -297,27 +295,6 @@ const onProjectClick = async (base: NcProject, ignoreNavigation?: boolean, toggl
       updatedProject.isLoading = false
     }
   }
-
-  showProjectList.value = false
-}
-
-function openErdView(source: SourceType) {
-  $e('c:project:relation')
-
-  const isOpen = ref(true)
-
-  const { close } = useDialog(resolveComponent('DlgBaseErd'), {
-    'modelValue': isOpen,
-    'sourceId': source!.id,
-    'onUpdate:modelValue': () => closeDialog(),
-    'baseId': base.value.id,
-  })
-
-  function closeDialog() {
-    isOpen.value = false
-
-    close(1000)
-  }
 }
 
 const contextMenuBase = computed(() => {
@@ -362,6 +339,8 @@ onKeyStroke('Escape', () => {
 })
 
 const isDuplicateDlgOpen = ref(false)
+
+const isShareBaseDlgOpen = ref(false)
 const selectedProjectToDuplicate = ref()
 
 const duplicateProject = (base: BaseType) => {
@@ -383,6 +362,10 @@ const getSource = (sourceId: string) => {
   return base.value.sources?.find((s) => s.id === sourceId)
 }
 
+function tableActionReason(perm: string) {
+  return environmentRestrictionReason(perm, { source: getSource(contextMenuTarget.value?.source_id) })
+}
+
 const labelEl = ref()
 watch(
   () => labelEl.value && activeProjectId.value === base.value?.id,
@@ -397,7 +380,11 @@ watch(
 )
 
 const openBaseSettings = async (baseId: string) => {
-  await navigateTo(`/nc/${baseId}?page=base-settings`)
+  await openBaseSettingsLink('base-settings', { baseId })
+}
+
+const openMcpSettings = async (baseId: string) => {
+  await openBaseSettingsLink('mcp', { baseId })
 }
 
 const showNodeTooltip = ref(true)
@@ -434,6 +421,7 @@ defineExpose({
 
 <template>
   <NcDropdown
+    v-model:visible="isProjectNodeContextMenuOpen"
     :trigger="[isProjectHeader ? 'click' : 'contextmenu']"
     overlay-class-name="nc-dropdown-tree-view-context-menu"
     :disabled="isProjectHeader ? editMode || isSharedBase || !!isMobileMode : undefined"
@@ -451,6 +439,7 @@ defineExpose({
         trigger="hover"
         :placement="isProjectHeader ? 'rightTop' : 'right'"
         hide-on-click
+        :mouse-enter-delay="0.5"
         :disabled="
           editMode ||
           isOptionsOpen ||
@@ -463,22 +452,19 @@ defineExpose({
       >
         <template #title>
           <div class="flex flex-col gap-3">
-            <div class="text-small leading-[18px] mb-1">{{ base.title }}</div>
+            <div>
+              <div class="text-[10px] leading-[14px] text-nc-content-brand-hover dark:text-nc-content-gray-muted uppercase mb-1">
+                {{ $t('labels.projName') }}
+              </div>
+              <div class="text-small leading-[18px] mb-1">{{ base.title }}</div>
+            </div>
             <div v-if="currentUserRole">
-              <div class="text-[10px] leading-[14px] text-nc-content-brand-hover uppercase mb-1">
+              <div class="text-[10px] leading-[14px] text-nc-content-brand-hover dark:text-nc-content-gray-muted uppercase mb-1">
                 {{ $t('title.yourBaseRole') }}
               </div>
               <div
-                class="text-xs font-medium flex items-start gap-2 flex items-center gap-1"
-                :class="{
-                  'text-nc-purple-200': RoleColors[currentUserRole] === 'purple',
-                  'text-nc-blue-200': RoleColors[currentUserRole] === 'blue',
-                  'text-nc-green-200': RoleColors[currentUserRole] === 'green',
-                  'text-nc-orange-200': RoleColors[currentUserRole] === 'orange',
-                  'text-nc-yellow-200': RoleColors[currentUserRole] === 'yellow',
-                  'text-nc-red-200': RoleColors[currentUserRole] === 'red',
-                  'text-nc-maroon-200': RoleColors[currentUserRole] === 'maroon',
-                }"
+                class="text-xs font-medium flex items-center gap-2 gap-1"
+                :class="roleColorsMapping[RoleColors[currentUserRole]]?.contentTooltip"
               >
                 <GeneralIcon :icon="RoleIcons[currentUserRole]" class="w-4 h-4" />
                 {{ $t(`objects.roleType.${RoleLabels[currentUserRole]}`) }}
@@ -500,24 +486,51 @@ defineExpose({
               'text-subHeading2 gap-2 hover:bg-nc-bg-gray-medium h-8 cursor-pointer px-1 max-w-full': isProjectHeader,
               'flex-grow w-full': isProjectHeader && editMode,
               'bg-nc-bg-gray-medium': isProjectHeader && isProjectNodeContextMenuOpen,
-              'h-7 pr-1 pl-2.5 xs:(pl-0) flex-grow w-full': !isProjectHeader,
-              'bg-primary-selected active': activeProjectId === base.id && baseViewOpen && !isMobileMode && !isProjectHeader,
-              'hover:bg-nc-bg-gray-medium': !(activeProjectId === base.id && baseViewOpen) && !isProjectHeader,
+              'h-7 pr-1 pl-2.5 xs:(pl-0) rtl:(pr-2.5 pl-1) rtl:xs:(pr-0) flex-grow w-full': !isProjectHeader,
+              'bg-primary-selected dark:bg-nc-bg-gray-medium active':
+                activeProjectId === base.id && !isMobileMode && !isProjectHeader,
+              'hover:bg-nc-bg-gray-medium': !(activeProjectId === base.id) && !isProjectHeader,
             }"
             :data-id="base.id"
             :data-testid="`nc-sidebar-base-title-${base.title}`"
             class="nc-sidebar-node base-title-node flex-grow rounded-md group flex items-center w-full"
           >
+            <!-- Mobile: plain chevron before icon -->
             <div
-              class="flex items-center"
-              :class="{
-                'mr-1': !isProjectHeader,
-              }"
-              @click="onProjectClick(base)"
-              @mouseenter="showNodeTooltip = false"
-              @mouseleave="showNodeTooltip = true"
+              v-if="!isProjectHeader"
+              class="hidden !xs:(flex items-center justify-center) -ml-1 w-6 h-6 flex-none cursor-pointer"
+              @click.stop="onProjectClick(base, true, true)"
             >
-              <div class="flex items-center select-none w-6 h-full">
+              <GeneralIcon
+                icon="chevronRight"
+                class="transform transition-transform duration-200 !text-nc-content-gray-subtle2 text-[16px]"
+                :class="{ '!rotate-90': base.isExpanded }"
+              />
+            </div>
+            <div v-if="!isProjectHeader" class="flex items-center mr-1 nc-base-icon-wrapper min-w-6 h-6 relative" @click.stop>
+              <!-- Desktop: combo chevron overlay -->
+              <NcButton
+                v-e="['c:base:toggle-expand']"
+                type="text"
+                size="xxsmall"
+                class="nc-base-chevron-btn !absolute inset-0 flex items-center justify-center opacity-0 group-hover:opacity-100 transition-opacity duration-150 z-10 text-nc-content-gray-subtle2 hover:text-nc-content-gray !rounded-md !xs:hidden"
+                @click.stop="onProjectClick(base, true, true)"
+                @mouseenter="showNodeTooltip = false"
+                @mouseleave="showNodeTooltip = true"
+              >
+                <GeneralIcon
+                  icon="chevronRight"
+                  class="cursor-pointer transform transition-transform duration-200 !text-current text-[16px]"
+                  :class="{ '!rotate-90': base.isExpanded }"
+                />
+              </NcButton>
+              <div
+                class="flex items-center select-none w-6 h-full group-hover:opacity-0 xs:group-hover:opacity-100 transition-opacity duration-150"
+                @click="onProjectClick(base)"
+                @auxclick.middle="onProjectClick(base, false, false, true)"
+                @mouseenter="showNodeTooltip = false"
+                @mouseleave="showNodeTooltip = true"
+              >
                 <a-spin v-if="base.isLoading" class="!ml-1.25 !flex !flex-row !items-center !my-0.5 w-8" :indicator="indicator" />
 
                 <div v-else>
@@ -525,8 +538,8 @@ defineExpose({
                     :key="`${base.id}_${parseProp(base.meta).iconColor}`"
                     :type="base?.type"
                     :model-value="parseProp(base.meta).iconColor"
+                    :icon="parseProp(base.meta).icon"
                     size="small"
-                    :icon-class="isProjectHeader ? 'h-6 w-6' : ''"
                     :readonly="
                       (base?.type && base?.type !== 'database') || !isUIAllowed('baseRename') || isProjectNodeContextMenuOpen
                     "
@@ -536,6 +549,19 @@ defineExpose({
                 </div>
               </div>
             </div>
+
+            <!-- Project header: base icon to the left of the base name -->
+            <GeneralProjectIcon
+              v-if="isProjectHeader"
+              :key="`${base.id}_${parseProp(base.meta).iconColor}`"
+              class="flex-none !w-4.5 !h-4.5"
+              :color="parseProp(base.meta).iconColor"
+              :icon="parseProp(base.meta).icon"
+              :managed-app="{
+                managed_app_master: base.managed_app_master,
+                managed_app_id: base.managed_app_id,
+              }"
+            />
 
             <a-input
               v-if="editMode"
@@ -571,6 +597,7 @@ defineExpose({
               ]"
               show-on-truncate-only
               @click="onProjectClick(base)"
+              @auxclick.middle="onProjectClick(base, false, false, true)"
             >
               <template #title>{{ base.title }}</template>
               <span @dblclick.stop="enableEditMode()">
@@ -606,12 +633,13 @@ defineExpose({
                   <template #overlay>
                     <DashboardTreeViewProjectActionMenu
                       :show-base-option="(source) => showBaseOption(source)"
+                      @share-base="isShareBaseDlgOpen = true"
                       @click-menu="onClickMenu"
                       @rename="enableEditMode()"
                       @duplicate-project="duplicateProject($event)"
                       @copy-project-info="copyProjectInfo()"
-                      @open-erd-view="openErdView($event)"
                       @open-base-settings="openBaseSettings($event)"
+                      @open-mcp-server="openMcpSettings($event)"
                       @delete="projectDelete"
                     />
                   </template>
@@ -638,23 +666,6 @@ defineExpose({
                     <GeneralIcon icon="plus" class="text-xl leading-5" style="-webkit-text-stroke: 0.15px" />
                   </NcTooltip>
                 </NcButton>
-
-                <NcButton
-                  type="text"
-                  size="xxsmall"
-                  class="nc-sidebar-node-btn nc-sidebar-expand !xs:opacity-100 !mr-0 mt-0.5"
-                  :class="{
-                    '!opacity-100': isOptionsOpen,
-                  }"
-                  @click="onProjectClick(base, true, true)"
-                  @mouseenter="showNodeTooltip = false"
-                  @mouseleave="showNodeTooltip = true"
-                >
-                  <GeneralIcon
-                    icon="chevronRight"
-                    class="group-hover:visible cursor-pointer transform transition-transform duration-200 text-[20px]"
-                  />
-                </NcButton>
               </template>
             </template>
           </div>
@@ -665,12 +676,13 @@ defineExpose({
       <DashboardTreeViewProjectActionMenu
         v-if="isProjectHeader"
         :show-base-option="(source) => showBaseOption(source)"
+        @share-base="isShareBaseDlgOpen = true"
         @click-menu="onClickMenu"
         @rename="enableEditMode(true)"
         @duplicate-project="duplicateProject($event)"
         @copy-project-info="copyProjectInfo()"
-        @open-erd-view="openErdView($event)"
         @open-base-settings="openBaseSettings($event)"
+        @open-mcp-server="openMcpSettings($event)"
         @delete="projectDelete"
       />
       <NcMenu
@@ -701,43 +713,63 @@ defineExpose({
           <template
             v-if="
               isUIAllowed('tableRename', { source: getSource(contextMenuTarget.value?.source_id) }) ||
-              isUIAllowed('tableDelete', { source: getSource(contextMenuTarget.value?.source_id) })
+              isUIAllowed('tableDelete', { source: getSource(contextMenuTarget.value?.source_id) }) ||
+              !!tableActionReason('tableRename') ||
+              !!tableActionReason('tableDelete')
             "
           >
             <NcDivider />
-            <NcMenuItem
-              v-if="isUIAllowed('tableRename', { source: getSource(contextMenuTarget.value?.source_id) })"
-              @click="tableRenameId = `${contextMenuTarget.value?.id}:${contextMenuTarget.value?.source_id}`"
-            >
-              <div v-e="['c:table:rename']" class="nc-base-option-item flex gap-2 items-center">
-                <GeneralIcon icon="rename" />
-                {{ $t('general.rename') }} {{ $t('objects.table') }}
-              </div>
-            </NcMenuItem>
-
-            <NcMenuItem
+            <NcTooltip
               v-if="
-                isUIAllowed('tableDuplicate', { source: getSource(contextMenuTarget.value?.source_id) }) &&
+                isUIAllowed('tableRename', { source: getSource(contextMenuTarget.value?.source_id) }) ||
+                !!tableActionReason('tableRename')
+              "
+              :title="tableActionReason('tableRename') ? $t(tableActionReason('tableRename')!) : ''"
+              :disabled="!tableActionReason('tableRename')"
+            >
+              <NcMenuItem
+                :disabled="!!tableActionReason('tableRename')"
+                @click="tableRenameId = `${contextMenuTarget.value?.id}:${contextMenuTarget.value?.source_id}`"
+              >
+                <div v-e="['c:table:rename']" class="nc-base-option-item flex gap-2 items-center">
+                  <GeneralIcon icon="rename" />
+                  {{ $t('general.rename') }} {{ $t('objects.table') }}
+                </div>
+              </NcMenuItem>
+            </NcTooltip>
+
+            <NcTooltip
+              v-if="
+                (isUIAllowed('tableDuplicate', { source: getSource(contextMenuTarget.value?.source_id) }) ||
+                  !!tableActionReason('tableDuplicate')) &&
                 (contextMenuBase?.is_meta || contextMenuBase?.is_local)
               "
-              @click="duplicateTable(contextMenuTarget.value)"
+              :title="tableActionReason('tableDuplicate') ? $t(tableActionReason('tableDuplicate')!) : ''"
+              :disabled="!tableActionReason('tableDuplicate')"
             >
-              <div v-e="['c:table:duplicate']" class="nc-base-option-item flex gap-2 items-center">
-                <GeneralIcon icon="duplicate" />
-                {{ $t('general.duplicate') }} {{ $t('objects.table') }}
-              </div>
-            </NcMenuItem>
+              <NcMenuItem :disabled="!!tableActionReason('tableDuplicate')" @click="duplicateTable(contextMenuTarget.value)">
+                <div v-e="['c:table:duplicate']" class="nc-base-option-item flex gap-2 items-center">
+                  <GeneralIcon icon="duplicate" />
+                  {{ $t('general.duplicate') }} {{ $t('objects.table') }}
+                </div>
+              </NcMenuItem>
+            </NcTooltip>
             <NcDivider />
-            <NcMenuItem
-              v-if="isUIAllowed('tableDelete', { source: getSource(contextMenuTarget.value?.source_id) })"
-              danger
-              @click="tableDelete"
+            <NcTooltip
+              v-if="
+                isUIAllowed('tableDelete', { source: getSource(contextMenuTarget.value?.source_id) }) ||
+                !!tableActionReason('tableDelete')
+              "
+              :title="tableActionReason('tableDelete') ? $t(tableActionReason('tableDelete')!) : ''"
+              :disabled="!tableActionReason('tableDelete')"
             >
-              <div class="nc-base-option-item flex gap-2 items-center">
-                <GeneralIcon icon="delete" />
-                {{ $t('general.delete') }} {{ $t('objects.table') }}
-              </div>
-            </NcMenuItem>
+              <NcMenuItem danger :disabled="!!tableActionReason('tableDelete')" @click="tableDelete">
+                <div class="nc-base-option-item flex gap-2 items-center">
+                  <GeneralIcon icon="delete" />
+                  {{ $t('general.delete') }} {{ $t('objects.table') }}
+                </div>
+              </NcMenuItem>
+            </NcTooltip>
           </template>
         </template>
       </NcMenu>
@@ -751,6 +783,7 @@ defineExpose({
   />
   <DlgBaseDelete v-model:visible="isBaseDeleteDialogVisible" :base-id="base?.id" />
   <DlgBaseDuplicate v-if="selectedProjectToDuplicate" v-model="isDuplicateDlgOpen" :base="selectedProjectToDuplicate" />
+  <DlgShareBase v-model="isShareBaseDlgOpen" />
   <GeneralModal v-model:visible="isErdModalOpen" size="large">
     <div class="h-[80vh]">
       <LazyDashboardSettingsErd :base-id="base?.id" :source-id="activeBaseId" />
@@ -760,7 +793,7 @@ defineExpose({
 
 <style lang="scss" scoped>
 :deep(.ant-collapse-header) {
-  @apply !mx-0 !pl-7.5 h-7 !xs:(pl-6 h-[3rem]) !pr-0.5 !py-0 hover:bg-nc-bg-gray-medium xs:(hover:bg-nc-bg-gray-extra-light) !rounded-md;
+  @apply !mx-0 !pl-7.5 h-7 !xs:(pl-6 h-[3rem]) !pr-0.5 !py-0 hover:bg-nc-bg-gray-medium xs:(hover:bg-nc-bg-gray-extralight) !rounded-md;
 
   .ant-collapse-arrow {
     @apply !right-1 !xs:(flex-none border-1 border-nc-border-gray-medium w-6.5 h-6.5 mr-1);
@@ -783,5 +816,12 @@ defineExpose({
       @apply !xs:hidden;
     }
   }
+}
+</style>
+
+<style lang="scss">
+.rtl .ant-collapse-header {
+  padding-left: 2px !important;
+  padding-right: 30px !important;
 }
 </style>

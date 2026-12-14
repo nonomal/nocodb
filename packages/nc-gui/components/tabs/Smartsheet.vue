@@ -2,7 +2,7 @@
 import { Pane, Splitpanes } from 'splitpanes'
 import 'splitpanes/dist/splitpanes.css'
 import type { ColumnType, LinkToAnotherRecordType, TableType } from 'nocodb-sdk'
-import { UITypes, isLinksOrLTAR } from 'nocodb-sdk'
+import { UITypes, isLinksOrLTAR, isSmartText } from 'nocodb-sdk'
 import { UseDetachedLongTextProvider } from '../smartsheet/grid/canvas/composables/useDetachedLongText'
 import DetachedExpandedText from '../smartsheet/grid/canvas/components/DetachedExpandedText.vue'
 
@@ -10,25 +10,21 @@ const props = defineProps<{
   activeTab: TabItem
 }>()
 
+const { t } = useI18n()
+
 const activeTab = toRef(props, 'activeTab')
 
 useSidebar('nc-right-sidebar')
 
 const { isUIAllowed } = useRoles()
 
-const { metas, getMeta } = useMetas()
+const { isRtl } = useRtl()
 
-const { isMobileMode, ncNavigateTo } = useGlobal()
+const { getMeta, getMetaByKey } = useMetas()
+
+const { ncNavigateTo, isMobileMode } = useGlobal()
 
 const route = useRoute()
-
-const meta = computed<TableType | undefined>(() => {
-  const viewId = route.params.viewId as string
-  return viewId && metas.value[viewId]
-})
-
-const { handleSidebarOpenOnMobileForNonViews } = useConfigStore()
-const { activeTableId } = storeToRefs(useTablesStore())
 
 const { activeProjectId } = storeToRefs(useBases())
 
@@ -36,13 +32,73 @@ const { activeWorkspaceId } = storeToRefs(useWorkspace())
 
 const viewStore = useViewsStore()
 
+const webhooksStore = useWebhooksStore()
+
+const { pendingDeepLinkHookId, pendingDeepLinkHookTab } = storeToRefs(webhooksStore)
+
 const { activeView, openedViewsTab, activeViewTitleOrId, isViewsLoading } = storeToRefs(viewStore)
-const { isGallery, isGrid, isForm, isKanban, isLocked, isMap, isCalendar, xWhere, eventBus } = useProvideSmartsheetStore(
-  activeView,
-  meta,
-)
+
+const meta = computed<TableType | undefined>(() => {
+  const viewId = route.params.viewId as string
+  return viewId && getMetaByKey(activeProjectId.value, viewId)
+})
+
+const { isGallery, isGrid, isForm, isKanban, isLocked, isMap, isCalendar, isList, isTimeline, isGantt, xWhere, eventBus } =
+  useProvideSmartsheetStore(activeView, meta)
 
 useViewRowColorProvider({ view: activeView, eventBus })
+
+const expandedFormPanelStore = useProvideExpandedFormPanel()
+
+const isExpandedFormPanelOpen = computed(() => expandedFormPanelStore.isOpen.value)
+
+const isExpandedFormPanelFullscreen = computed(
+  () => expandedFormPanelStore.isOpen.value && expandedFormPanelStore.isFullscreen.value,
+)
+
+// SmartText panel claims the right-side slot when ?cellCol points at a SmartText
+// column. Hide the expanded-record panel while that's true so we never show two
+// panels at once. The `useExpandedFormPanel` provider state is kept (rowId in
+// URL is untouched), so closing the SmartText panel re-renders the expanded
+// record at the same row.
+const isSmartTextActive = computed(() => {
+  const cellCol = route.query.cellCol as string | undefined
+  if (!cellCol) return false
+  const col = meta.value?.columns?.find((c) => c.id === cellCol) as ColumnType | undefined
+  return !!col && isSmartText(col)
+})
+
+// When the SmartText panel closes (true → false), the expanded-record panel
+// becomes the topmost visible panel again. Clicking SmartText's close button
+// counts as a click outside `.nc-expanded-form-panel`, so the click-intent
+// flag would otherwise leave the user stuck — Escape and Tab would not act
+// on EFP until they click into it. Reset intent here so the next keystroke
+// targets EFP.
+watch(isSmartTextActive, (active, prev) => {
+  if (prev && !active && isExpandedFormPanelOpen.value) {
+    markExpandedFormPanelFocus()
+  }
+})
+
+watch(
+  () => isGrid.value,
+  (gridActive) => {
+    if (!gridActive && isExpandedFormPanelOpen.value) {
+      expandedFormPanelStore.closePanel()
+      if (route.query.rowId) {
+        navigateTo({
+          query: {
+            ...route.query,
+            path: undefined,
+            rowId: undefined,
+          },
+        })
+      }
+    }
+  },
+)
+
+const RECONNECT_RESYNC_JITTER_MS = 3000
 
 const reloadViewDataEventHook = createEventHook()
 
@@ -57,8 +113,12 @@ const activeSource = computed(() => {
 })
 
 useProvideKanbanViewStore(meta, activeView)
+
 useProvideMapViewStore(meta, activeView)
-useProvideCalendarViewStore(meta, activeView)
+useProvideCalendarViewStore(meta, activeView, false, xWhere)
+useProvideListViewStore(meta, activeView)
+useProvideTimelineViewStore(meta, activeView, false, xWhere)
+useProvideGanttViewStore(meta, activeView, false, xWhere)
 
 // todo: move to store
 provide(MetaInj, meta)
@@ -67,7 +127,26 @@ provide(IsLockedInj, isLocked)
 provide(ReloadViewDataHookInj, reloadViewDataEventHook)
 provide(ReloadViewMetaHookInj, reloadViewMetaEventHook)
 provide(OpenNewRecordFormHookInj, openNewRecordFormHook)
+
+// Events were missed while the socket was down. The grid resyncs itself (useGridViewData); other
+// views refetch quietly, jittered because a deploy reconnects every client at once.
+const { $ncSocket } = useNuxtApp()
+let reconnectResyncTimer: ReturnType<typeof setTimeout> | undefined
+const offReconnectResync = $ncSocket.onReconnect(() => {
+  if (isGrid.value || isForm.value) return
+  clearTimeout(reconnectResyncTimer)
+  reconnectResyncTimer = setTimeout(
+    () => reloadViewDataEventHook.trigger({ shouldShowLoading: false, inPlace: true }),
+    Math.random() * RECONNECT_RESYNC_JITTER_MS,
+  )
+})
+onBeforeUnmount(() => {
+  offReconnectResync?.()
+  clearTimeout(reconnectResyncTimer)
+})
 provide(IsFormInj, isForm)
+provide(IsTimelineInj, isTimeline)
+provide(IsGanttInj, isGantt)
 provide(TabMetaInj, activeTab)
 provide(ActiveSourceInj, activeSource)
 provide(ReloadAggregateHookInj, createEventHook())
@@ -84,9 +163,11 @@ provide(
 useExpandedFormDetachedProvider()
 UseDetachedLongTextProvider()
 
-useProvideViewColumns(activeView, meta, () => reloadViewDataEventHook?.trigger())
+useProvideViewColumns(activeView, meta, (params) => reloadViewDataEventHook?.trigger(params))
 
 useProvideViewGroupBy(activeView, meta, xWhere)
+
+useProvideViewPrint(meta, activeView)
 
 useProvideSmartsheetLtarHelpers(meta)
 
@@ -95,6 +176,18 @@ const grid = ref()
 const extensionPaneRef = ref()
 
 const actionPaneRef = ref()
+
+/*
+ * NOTE:
+ * Splitpanes internally schedules async resize/redo logic.
+ * If the component is mounted/unmounted quickly (route change, fullscreen toggle),
+ * those callbacks can run after unmount and crash with:
+ * "Cannot read properties of null (reading 'children')".
+ *
+ * We delay rendering Splitpanes until the parent component is fully mounted
+ * and show a loader meanwhile to ensure DOM stability.
+ */
+const { isMounted } = useIsMounted()
 
 const onDrop = async (event: DragEvent) => {
   event.preventDefault()
@@ -109,8 +202,8 @@ const onDrop = async (event: DragEvent) => {
     // if dragged item or opened view is not a table, return
     if (data.type !== 'table' || meta.value?.type !== 'table') return
 
-    const childMeta = await getMeta(data.id)
-    const parentMeta = metas.value[meta.value.id!]
+    const childMeta = await getMeta({ baseId: meta.value.base_id!, tableIdOrTitle: data.id })
+    const parentMeta = getMetaByKey(activeProjectId.value, meta.value.id!)
 
     if (!childMeta || !parentMeta) return
 
@@ -146,12 +239,12 @@ const onDrop = async (event: DragEvent) => {
       })
     } else {
       if (!parentPkCol) {
-        message.error('Parent table does not have a primary key column')
+        message.error(t('msg.error.parentTableNoPrimaryKey'))
         return
       }
 
       if (!childPkCol) {
-        message.error('Child table does not have a primary key column')
+        message.error(t('msg.error.childTableNoPrimaryKey'))
         return
       }
 
@@ -171,11 +264,13 @@ const onDrop = async (event: DragEvent) => {
   }
 }
 
-watch([activeViewTitleOrId, activeTableId], () => {
-  handleSidebarOpenOnMobileForNonViews()
-})
-
 const { leftSidebarWidth, windowSize, isFullScreen } = storeToRefs(useSidebarStore())
+
+// Full screen hides the top bar, and mobile keeps search in the toolbar.
+provide(
+  SearchInTopbarInj,
+  computed(() => !isFullScreen.value && !isMobileMode.value),
+)
 
 const { isPanelExpanded, extensionPanelSize } = useExtensions()
 
@@ -231,10 +326,12 @@ const onReady = () => {
   }
 }
 
-onMounted(async () => {
+const checkIfViewExists = async () => {
   await until(() => isViewsLoading.value).toBe(false)
-
-  const views = await viewStore.loadViews()
+  const views = await viewStore.loadViews({
+    baseId: activeProjectId.value,
+    ignoreLoading: true,
+  })
 
   // If no views exist or the current view is not found, navigate to workspace/base
   if (
@@ -246,15 +343,23 @@ onMounted(async () => {
       baseId: activeProjectId.value,
     })
   }
+}
+
+onMounted(async () => {
+  await checkIfViewExists()
+
+  const hookId = route.query.hookId as string
+  if (hookId) {
+    pendingDeepLinkHookId.value = hookId
+    pendingDeepLinkHookTab.value = (route.query.hookTab as string) || 'log'
+    if (openedViewsTab.value !== 'webhook') {
+      viewStore.onViewsTabChange('webhook')
+    }
+  }
 })
 
-watch([() => isViewsLoading.value], ([isLoading, _]) => {
-  if (!isLoading && !activeView.value) {
-    ncNavigateTo({
-      workspaceId: activeWorkspaceId.value,
-      baseId: activeProjectId.value,
-    })
-  }
+watch(isViewsLoading, async () => {
+  await checkIfViewExists()
 })
 </script>
 
@@ -267,8 +372,11 @@ watch([() => isViewsLoading.value], ([isLoading, _]) => {
   >
     <SmartsheetTopbar v-if="!isFullScreen" />
     <div style="height: calc(100% - var(--topbar-height))">
-      <NcFullScreen v-if="openedViewsTab === 'view'" v-model="isFullScreen" class="h-full" :page-only="true">
+      <NcFullScreen v-model="isFullScreen" class="h-full" :page-only="true">
+        <!-- Splitpanes is conditionally rendered only after mount to avoid race conditions with its internal async resize logic. -->
         <Splitpanes
+          v-if="isMounted"
+          :rtl="isRtl"
           class="nc-extensions-content-resizable-wrapper"
           :class="{
             'nc-is-open-extensions': isPanelExpanded,
@@ -278,39 +386,61 @@ watch([() => isViewsLoading.value], ([isLoading, _]) => {
           @resize="onResize"
           @resized="onResized"
         >
-          <Pane class="flex flex-col h-full min-w-0" :max-size="contentMaxSize" :size="contentSize">
-            <SmartsheetToolbar v-if="!isForm" show-full-screen-toggle />
-            <div
-              :style="{ height: isForm || isMobileMode ? '100%' : 'calc(100% - var(--toolbar-height))' }"
-              class="flex flex-row w-full"
-            >
-              <Transition name="layout" mode="out-in">
-                <div v-if="openedViewsTab === 'view'" class="flex flex-1 min-h-0 w-3/4">
-                  <div class="h-full flex-1 min-w-0 min-h-0 bg-nc-bg-default">
-                    <SmartsheetGrid v-if="isGrid || !meta || !activeView" ref="grid" />
+          <Pane class="flex flex-row h-full min-w-0" :max-size="contentMaxSize" :size="contentSize">
+            <div v-show="!isExpandedFormPanelFullscreen" class="flex flex-col flex-1 min-w-0 h-full">
+              <SmartsheetToolbar v-if="!isForm && !isGantt" show-full-screen-toggle />
+              <div
+                :style="{ height: isForm || isTimeline || isGantt ? '100%' : 'calc(100% - var(--toolbar-height))' }"
+                class="flex flex-row w-full"
+              >
+                <Transition name="layout" mode="out-in">
+                  <div class="flex flex-1 min-h-0 w-3/4">
+                    <div class="h-full flex-1 min-w-0 min-h-0 bg-nc-bg-default">
+                      <SmartsheetGrid v-if="isGrid || !meta || !activeView" ref="grid" />
+                      <SmartsheetPrintHost v-if="isGrid && meta && activeView" />
 
-                    <template v-if="activeView && meta">
-                      <SmartsheetGallery v-if="isGallery" />
+                      <template v-if="activeView && meta">
+                        <SmartsheetGallery v-if="isGallery" />
 
-                      <SmartsheetForm v-else-if="isForm && !$route.query.reload" />
+                        <SmartsheetForm v-else-if="isForm && !$route.query.reload" />
 
-                      <SmartsheetKanban v-else-if="isKanban" />
+                        <LazySmartsheetKanbanOptimized v-else-if="isKanban" />
 
-                      <SmartsheetCalendar v-else-if="isCalendar" />
+                        <SmartsheetCalendar v-else-if="isCalendar" />
 
-                      <LazySmartsheetMap v-else-if="isMap" />
-                    </template>
+                        <SmartsheetTimeline v-else-if="isTimeline" />
+
+                        <SmartsheetGantt v-else-if="isGantt" />
+
+                        <SmartsheetMap v-else-if="isMap" />
+
+                        <SmartsheetList v-else-if="isList" />
+                      </template>
+                    </div>
                   </div>
-                </div>
-              </Transition>
+                </Transition>
+              </div>
+            </div>
+            <!-- Wrap with display:contents so the EFP itself remains the flex
+                 child of <Pane>. Toggling visibility on the wrapper (instead
+                 of the component) preserves the EFP's internal state across
+                 SmartText cell hops — otherwise users lose unsaved edits when
+                 they briefly open a SmartText cell from the grid. -->
+            <div v-if="isExpandedFormPanelOpen && isGrid" v-show="!isSmartTextActive" style="display: contents">
+              <SmartsheetGridExpandedFormPanel />
             </div>
           </Pane>
-          <ExtensionsPane v-if="isPanelExpanded" ref="extensionPaneRef" />
-          <ActionsPane v-if="isActionPanelExpanded" ref="actionPaneRef" />
+          <LazyExtensionsPane v-if="isPanelExpanded" ref="extensionPaneRef" />
+          <LazyActionsPane v-if="isActionPanelExpanded" ref="actionPaneRef" />
         </Splitpanes>
+        <div v-else class="flex items-center justify-center h-full w-full">
+          <a-spin size="large" />
+        </div>
       </NcFullScreen>
 
-      <SmartsheetDetails v-else />
+      <!-- Table Tools shell — a route-driven modal over the view (open while the slug names a tool). -->
+      <LazySmartsheetDetails />
+      <SmartsheetCommandProvider v-if="activeView && meta" />
     </div>
     <LazySmartsheetExpandedFormDetached />
     <DetachedExpandedText />
@@ -324,48 +454,65 @@ watch([() => isViewsLoading.value], ([isLoading, _]) => {
 }
 
 .nc-extensions-content-resizable-wrapper {
-  &:not(.nc-is-open-extensions) &:not(.nc-is-open-actions) > {
-    .splitpanes__splitter {
-      @apply hidden;
-    }
+  &:not(.nc-is-open-extensions):not(.nc-is-open-actions) > .splitpanes__splitter {
+    @apply hidden;
   }
 
-  & > {
-    .splitpanes__splitter {
-      @apply !w-0 relative overflow-visible z-40 -ml-1px;
-    }
-    .splitpanes__splitter:before {
-      @apply bg-nc-bg-gray-medium absolute left-0 top-[12px] h-[calc(100%_-_24px)] rounded-full z-40;
-      content: '';
-    }
-
-    .splitpanes__splitter:hover:before {
-      @apply bg-nc-border-gray-medium;
-      width: 3px !important;
-      left: 0px;
-    }
-
-    .splitpanes--dragging .splitpanes__splitter:before {
-      @apply bg-nc-border-gray-medium;
-      width: 3px !important;
-      left: 0px;
-    }
-
-    .splitpanes--dragging .splitpanes__splitter {
-      @apply w-1 mr-0;
-    }
+  > .splitpanes__splitter {
+    @apply !w-0 relative overflow-visible z-40 -ml-1px;
   }
-}
 
-.splitpanes__pane {
-  transition: width 0.15s ease-in-out !important;
-}
+  > .splitpanes__splitter:before {
+    @apply bg-nc-bg-gray-medium absolute left-0 top-[12px] h-[calc(100%_-_24px)] rounded-full z-40;
+    content: '';
+  }
 
-.splitpanes--dragging {
-  cursor: col-resize;
+  > .splitpanes__splitter:hover:before {
+    @apply bg-nc-border-gray-medium;
+    width: 3px !important;
+    left: 0px;
+  }
+
+  &.splitpanes--dragging > .splitpanes__splitter:before {
+    @apply bg-nc-border-gray-medium;
+    width: 3px !important;
+    left: 0px;
+  }
+
+  &.splitpanes--dragging > .splitpanes__splitter {
+    @apply w-1 mr-0;
+  }
 
   > .splitpanes__pane {
+    transition: width 0.15s ease-in-out !important;
+  }
+
+  &.splitpanes--dragging > .splitpanes__pane {
     transition: none !important;
+  }
+}
+
+.rtl .nc-extensions-content-resizable-wrapper {
+  > .splitpanes__splitter {
+    @apply -ml-0 -mr-1px;
+  }
+
+  > .splitpanes__splitter:before {
+    @apply left-auto right-0;
+  }
+
+  > .splitpanes__splitter:hover:before {
+    left: auto;
+    right: 0px;
+  }
+
+  &.splitpanes--dragging > .splitpanes__splitter:before {
+    left: auto;
+    right: 0px;
+  }
+
+  &.splitpanes--dragging > .splitpanes__splitter {
+    @apply mr-auto ml-0;
   }
 }
 </style>

@@ -18,7 +18,21 @@ const {
   getConnectionDetails,
   deleteConnectionDetails,
   dataReflectionEnabled,
+  refreshConnection,
 } = useDataReflection()
+
+const isRefreshing = ref(false)
+
+const onRefreshConnection = async () => {
+  isRefreshing.value = true
+  try {
+    await refreshConnection()
+  } catch (e) {
+    // Handled in composable
+  } finally {
+    isRefreshing.value = false
+  }
+}
 
 onMounted(async () => {
   await getConnectionDetails()
@@ -28,7 +42,10 @@ onMounted(async () => {
 <template>
   <WorkspaceIntegrationsFormsEditOrAddCommonWrapper v-bind="props" @update:open="emits('update:open', $event)">
     <template v-if="dataReflectionEnabled" #headerRightExtra>
-      <NcButton type="danger" size="small" @click="deleteConnectionDetails">Disable connection</NcButton>
+      <NcButton type="secondary" size="small" :disabled="isRefreshing" @click="onRefreshConnection"
+        ><GeneralIcon icon="refresh"
+      /></NcButton>
+      <NcButton type="danger" size="small" @click="deleteConnectionDetails">{{ $t('labels.disableConnection') }}</NcButton>
     </template>
     <template #leftPanel="{ class: leftPanelClass }">
       <div :class="leftPanelClass">
@@ -41,14 +58,16 @@ onMounted(async () => {
             class="!w-full !max-w-[864px] flex-none"
             alt="NocoDb X Pg integration"
           />
-          <span class="text-base font-bold">Connect with your favorite tools</span>
-          <span class="text-sm text-nc-content-gray-subtle2">Integrate with your favourite tools by bypassing our APIs</span>
-          <NcButton size="small" type="primary" @click="createConnectionDetails"> Get connection details </NcButton>
+          <span class="text-base font-bold">{{ $t('labels.connectWithFavoriteTools') }}</span>
+          <span class="text-sm text-nc-content-gray-subtle2">{{ $t('msg.info.integrateWithFavoriteTools') }}</span>
+          <NcButton size="small" type="primary" @click="createConnectionDetails">
+            {{ $t('labels.getConnectionDetails') }}
+          </NcButton>
           <div>
             <!-- For spacing  -->
           </div>
         </div>
-        <div v-else class="connection-details bg-white relative h-full flex flex-col w-full">
+        <div v-else class="connection-details bg-nc-bg-default relative h-full flex flex-col w-full">
           <div class="h-full max-h-[calc(100%_-_65px)] flex">
             <div class="connection-details-left-panel nc-scrollbar-thin relative">
               <div v-if="connectionDetails" class="h-full w-[768px] mx-auto">
@@ -62,11 +81,11 @@ onMounted(async () => {
                   class="flex flex-col gap-5.5"
                 >
                   <div class="nc-form-section">
-                    <div class="nc-form-section-title">General</div>
+                    <div class="nc-form-section-title">{{ $t('general.general') }}</div>
                     <div class="nc-form-section-body">
                       <a-row :gutter="24">
                         <a-col :span="12">
-                          <a-form-item label="Connection name">
+                          <a-form-item :label="$t('labels.connectionName')">
                             <a-input value="NocoDB" disabled />
                           </a-form-item>
                         </a-col>
@@ -75,13 +94,13 @@ onMounted(async () => {
                   </div>
                   <div class="nc-form-section">
                     <div class="flex items-center justify-between">
-                      <div class="nc-form-section-title">Connection details</div>
+                      <div class="nc-form-section-title">{{ $t('labels.connectionDetailsSection') }}</div>
                     </div>
 
                     <div class="nc-form-section-body">
                       <a-row :gutter="24">
                         <a-col :span="24">
-                          <a-form-item label="Connection URL">
+                          <a-form-item :label="$t('labels.connectionUrl')">
                             <LazyGeneralCopyInput v-model="connectionUrl" class="nc-connection-url" />
                           </a-form-item>
                         </a-col>
@@ -89,12 +108,12 @@ onMounted(async () => {
 
                       <a-row :gutter="24">
                         <a-col :span="12">
-                          <a-form-item label="Host">
+                          <a-form-item :label="$t('labels.host')">
                             <LazyGeneralCopyInput v-model="connectionHost" class="nc-connection-host" />
                           </a-form-item>
                         </a-col>
                         <a-col :span="12">
-                          <a-form-item label="Port">
+                          <a-form-item :label="$t('labels.pgPort')">
                             <LazyGeneralCopyInput v-model="connectionDetails.port" class="nc-connection-port" />
                           </a-form-item>
                         </a-col>
@@ -102,12 +121,12 @@ onMounted(async () => {
 
                       <a-row :gutter="24">
                         <a-col :span="12">
-                          <a-form-item label="Username">
+                          <a-form-item :label="$t('labels.username')">
                             <LazyGeneralCopyInput v-model="connectionDetails.username" class="nc-connection-username" />
                           </a-form-item>
                         </a-col>
                         <a-col :span="12">
-                          <a-form-item label="Password">
+                          <a-form-item :label="$t('labels.password')">
                             <LazyGeneralCopyInput v-model="connectionDetails.password" password class="nc-connection-password" />
                           </a-form-item>
                         </a-col>
@@ -115,12 +134,12 @@ onMounted(async () => {
 
                       <a-row :gutter="24">
                         <a-col :span="12">
-                          <a-form-item label="Database">
+                          <a-form-item :label="$t('labels.database')">
                             <LazyGeneralCopyInput v-model="connectionDetails.database" class="nc-connection-database" />
                           </a-form-item>
                         </a-col>
                         <a-col :span="12">
-                          <a-form-item label="Schema">
+                          <a-form-item :label="$t('labels.schema')">
                             <LazyWorkspaceIntegrationsConnectSchemaInput v-model="selectedBase" class="nc-connection-schema" />
                           </a-form-item>
                         </a-col>
@@ -134,7 +153,7 @@ onMounted(async () => {
                 </a-form>
               </div>
               <general-overlay v-else :model-value="true" inline transition class="!bg-opacity-15">
-                <div class="flex items-center justify-center h-full w-full !bg-white !bg-opacity-85 z-1000">
+                <div class="flex items-center justify-center h-full w-full !bg-nc-bg-default !bg-opacity-85 z-1000">
                   <a-spin size="large" />
                 </div>
               </general-overlay>
@@ -200,16 +219,6 @@ onMounted(async () => {
     }
   }
 
-  .nc-form-section {
-    @apply flex flex-col gap-3;
-  }
-  .nc-form-section-title {
-    @apply text-sm font-bold text-gray-800;
-  }
-  .nc-form-section-body {
-    @apply flex flex-col gap-3;
-  }
-
   .nc-connection-json-editor {
     @apply min-h-[300px] max-h-[600px];
     resize: vertical;
@@ -217,7 +226,7 @@ onMounted(async () => {
   }
 
   :deep(.ant-form-item-label > label.ant-form-item-required:after) {
-    @apply content-['*'] inline-block text-inherit text-red-500 ml-1;
+    @apply content-['*'] inline-block text-inherit text-nc-content-red-medium ml-1;
   }
 
   :deep(.ant-form-item) {
@@ -250,10 +259,10 @@ onMounted(async () => {
     &:not(.ant-form-item-has-error) {
       &:not(:has(.ant-input-password)) .ant-input {
         &:not(:hover):not(:focus):not(:disabled) {
-          @apply shadow-default border-gray-200;
+          @apply shadow-default border-nc-border-gray-medium;
         }
         &:hover:not(:focus):not(:disabled) {
-          @apply border-gray-200 shadow-hover;
+          @apply border-nc-border-gray-medium shadow-hover;
         }
         &:focus {
           @apply shadow-selected ring-0;
@@ -262,10 +271,10 @@ onMounted(async () => {
       .ant-input-number,
       .ant-input-affix-wrapper.ant-input-password {
         &:not(:hover):not(:focus-within):not(:disabled) {
-          @apply shadow-default border-gray-200;
+          @apply shadow-default border-nc-border-gray-medium;
         }
         &:hover:not(:focus-within):not(:disabled) {
-          @apply border-gray-200 shadow-hover;
+          @apply border-nc-border-gray-medium shadow-hover;
         }
         &:focus-within {
           @apply shadow-selected ring-0;

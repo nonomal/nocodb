@@ -27,6 +27,29 @@ const theme: editor.IStandaloneThemeData = {
   },
 }
 
+const themeDark: editor.IStandaloneThemeData = {
+  base: 'vs-dark',
+  inherit: true,
+  rules: [
+    { token: 'string', foreground: '#4dd6c6', fontStyle: 'bold' }, // teal-ish bright
+    { token: 'keyword', foreground: '#4cd964', fontStyle: 'bold' }, // green
+    { token: 'number', foreground: '#d7a84b', fontStyle: 'bold' }, // amber
+    { token: 'operator', foreground: '#ffffff' },
+    { token: 'identifier', foreground: '#b68cff', fontStyle: 'bold' }, // purple tint
+    { token: 'delimiter.parenthesis', foreground: '#cccccc', fontStyle: 'bold' },
+    { token: 'delimiter.brace', foreground: '#b68cff', fontStyle: 'bold' },
+    { token: 'invalid', foreground: '#ffffff' },
+  ],
+
+  colors: {
+    'editor.foreground': '#EDEDED',
+    'editor.background': '#171717',
+    'editorCursor.foreground': '#79a8ff',
+    'editor.selectionBackground': '#3A3D41',
+    'focusBorder': '#1E1E1E',
+  },
+}
+
 const generateLanguageDefinition = (identifiers: string[]) => {
   identifiers = identifiers.map((identifier) => `{${identifier}}`)
 
@@ -42,6 +65,10 @@ const generateLanguageDefinition = (identifiers: string[]) => {
       root: [
         [/"/, { token: 'string.quote', bracket: '@open', next: '@dblString' }],
         [/'/, { token: 'string.quote', bracket: '@open', next: '@sglString' }],
+        // `{Link}.{Field}` — the field lives in the linked table, so it is not in `identifiers`
+        [/(\.)(\s*)(\{[^{}]+\})/, ['operator', 'white', 'identifier']],
+        // `.SUM(` style method calls
+        [/\./, 'operator'],
         [
           new RegExp(
             `\\{(${identifiers
@@ -99,16 +126,19 @@ const languageConfiguration: languages.LanguageConfiguration = {
     ['(', ')'],
   ],
   autoClosingPairs: [
-    { open: '{', close: '}' },
-    { open: '(', close: ')' },
-    { open: '"', close: '"' },
-    { open: "'", close: "'" },
+    // Don't auto-close brackets while typing inside a string literal — a "(" typed
+    // between quotes is plain text, not a formula bracket. See issue #9572.
+    { open: '{', close: '}', notIn: ['string'] },
+    { open: '(', close: ')', notIn: ['string'] },
+    { open: '"', close: '"', notIn: ['string'] },
+    { open: "'", close: "'", notIn: ['string'] },
   ],
 }
 
 export default {
   name: 'formula',
   theme,
+  themeDark,
   generateLanguageDefinition,
   languageConfiguration,
 }

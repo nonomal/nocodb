@@ -3,12 +3,12 @@ import utc from 'dayjs/plugin/utc'
 import { type TimeZone } from '@vvo/tzdb'
 import { isCreatedOrLastModifiedTimeCol } from 'nocodb-sdk'
 import { defaultOffscreen2DContext, isBoxHovered, truncateText } from '../utils/canvas'
-import { timeCellMaxWidthMap, timeFormatsObj } from '../utils/cell'
+import { DATE_SLOT_MAX_WIDTH, DATE_SLOT_RATIO, timeCellMaxWidthMap, timeFormatsObj } from '../utils/cell'
 
 dayjs.extend(utc)
 
 export const DateTimeCellRenderer: CellRenderer = {
-  render: (ctx, { value, x, y, width, selected, pv, column, padding, readonly }) => {
+  render: (ctx, { value, x, y, width, selected, pv, column, padding, readonly, getColor }) => {
     ctx.font = `${pv ? 600 : 500} 13px Inter`
     ctx.textBaseline = 'middle'
     ctx.textAlign = 'left'
@@ -26,12 +26,12 @@ export const DateTimeCellRenderer: CellRenderer = {
 
     const totalAvailableWidth = width - padding * 3
     const dateTimeWidth = totalAvailableWidth - timezoneWidth
-    const dateWidth = Math.min(dateTimeWidth * 0.6, 110)
+    const dateWidth = Math.min(dateTimeWidth * DATE_SLOT_RATIO, DATE_SLOT_MAX_WIDTH)
     const timeWidth = Math.min(timeCellMaxWidthMap[timeFormat]?.[is12hrFormat ? 12 : 24] ?? 80, dateTimeWidth - dateWidth)
     const textY = y + 16
 
     if (!value && selected && !readonly) {
-      ctx.fillStyle = '#989FB1'
+      ctx.fillStyle = getColor(themeV4Colors.gray['400'])
       ctx.font = '400 13px Inter'
 
       const truncatedDateFormat = truncateText(ctx, dateFormat, dateWidth - padding)
@@ -57,18 +57,17 @@ export const DateTimeCellRenderer: CellRenderer = {
     const dateStr = dateTimeValue?.format(dateFormat) ?? ''
     const truncatedDate = truncateText(ctx, dateStr, dateWidth - 4 * 2)
 
-    ctx.fillStyle = pv ? '#3366FF' : '#4a5268'
+    ctx.fillStyle = pv ? getColor(themeV4Colors.brand['500']) : getColor(themeV4Colors.gray['600'])
     ctx.fillText(truncatedDate, x + padding, textY)
 
     const timeStr = dateTimeValue?.format(is12hrFormat ? timeFormatsObj[timeFormat] : timeFormat) ?? ''
     const truncatedTime = truncateText(ctx, timeStr, timeWidth)
     ctx.fillText(truncatedTime, x + dateWidth + padding * 2, textY)
     if (timezoneWidth && timezoneWidth > 0 && timezone?.abbreviation) {
-      const gray400 = '#6A7184'
       const oldFillStyle = ctx.fillStyle
       const oldFont = ctx.font
       ctx.font = ctx.font = `500 11px Inter`
-      ctx.fillStyle = gray400
+      ctx.fillStyle = getColor(themeV4Colors.gray['500'])
       ctx.fillText(timezone.abbreviation, x + dateTimeWidth + padding * 3.5, textY)
       ctx.font = oldFont
       ctx.fillStyle = oldFillStyle
@@ -90,7 +89,7 @@ export const DateTimeCellRenderer: CellRenderer = {
     const timeFormat = columnMeta?.time_format ?? 'HH:mm'
     const is12hrFormat = columnMeta?.is12hrFormat
 
-    const dateWidth = Math.min(bound.width * 0.6, 110)
+    const dateWidth = Math.min(bound.width * DATE_SLOT_RATIO, DATE_SLOT_MAX_WIDTH)
     const timeMaxWidth = timeCellMaxWidthMap[timeFormat]?.[is12hrFormat ? 12 : 24] ?? 80
 
     let dateText, timeText
@@ -135,7 +134,7 @@ export const DateTimeCellRenderer: CellRenderer = {
   },
   async handleKeyDown(ctx) {
     const { e, row, column, makeCellEditable } = ctx
-    if (column.readonly || !column?.isCellEditable || isCreatedOrLastModifiedTimeCol(column.uidt)) return
+    if (column.readonly || !column?.isCellEditable || column.isSyncedColumn || isCreatedOrLastModifiedTimeCol(column.uidt)) return
     if (e.key.length === 1) {
       makeCellEditable(row, column)
       return true

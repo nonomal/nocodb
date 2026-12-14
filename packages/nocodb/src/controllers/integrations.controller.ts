@@ -10,7 +10,7 @@ import {
   Req,
   UseGuards,
 } from '@nestjs/common';
-import { IntegrationReqType, IntegrationsType } from 'nocodb-sdk';
+import { IntegrationReqType, IntegrationsType, NcApiVersion } from 'nocodb-sdk';
 // This service is overwritten entirely in the cloud and does not extend there.
 // As a result, it refers to services from OSS to avoid type mismatches.
 import { IntegrationsService } from 'src/services/integrations.service';
@@ -21,6 +21,8 @@ import { TenantContext } from '~/decorators/tenant-context.decorator';
 import { NcContext, NcRequest } from '~/interface/config';
 import { Integration } from '~/models';
 import { maskKnexConfig } from '~/helpers/responseHelpers';
+import { getIntegrationForUse } from '~/helpers/integrationAccess';
+import { NcError } from '~/helpers/ncError';
 
 @Controller()
 @UseGuards(MetaApiLimiterGuard, GlobalGuard)
@@ -29,7 +31,7 @@ export class IntegrationsController {
 
   @Get(['/api/v2/meta/integrations/:integrationId'])
   @Acl('integrationGet', {
-    scope: 'org',
+    scope: 'workspace',
   })
   async integrationGet(
     @TenantContext() context: NcContext,
@@ -43,6 +45,7 @@ export class IntegrationsController {
       {
         integrationId,
         includeSources: includeSources === 'true',
+        req,
       },
     );
 
@@ -55,13 +58,24 @@ export class IntegrationsController {
 
     if (integration.type === IntegrationsType.Database) {
       maskKnexConfig(integration);
+    } else if (
+      integration.type === IntegrationsType.Auth ||
+      integration.type === IntegrationsType.Ai
+    ) {
+      // Masking these lives in the integration packages, and CE registers none —
+      // with nothing able to mask them, hide the config rather than echo secrets.
+      integration.config = undefined;
     }
 
     return integration;
   }
-  @Post(['/api/v2/meta/integrations'])
+  // TODO: remove '/api/v2/meta/integrations' once CE fully migrates to workspace-scoped endpoints
+  @Post([
+    '/api/v2/meta/workspaces/:workspaceId/integrations',
+    '/api/v2/meta/integrations',
+  ])
   @Acl('integrationCreate', {
-    scope: 'org',
+    scope: 'workspace',
   })
   async integrationCreate(
     @TenantContext() context: NcContext,
@@ -76,7 +90,7 @@ export class IntegrationsController {
 
   @Delete(['/api/v2/meta/integrations/:integrationId'])
   @Acl('integrationDelete', {
-    scope: 'org',
+    scope: 'workspace',
   })
   async integrationDelete(
     @TenantContext() context: NcContext,
@@ -93,7 +107,7 @@ export class IntegrationsController {
 
   @Patch(['/api/v2/meta/integrations/:integrationId'])
   @Acl('integrationUpdate', {
-    scope: 'org',
+    scope: 'workspace',
   })
   async integrationUpdate(
     @TenantContext() context: NcContext,
@@ -113,9 +127,13 @@ export class IntegrationsController {
     return integration;
   }
 
-  @Get(['/api/v2/meta/integrations'])
+  // TODO: remove '/api/v2/meta/integrations' once CE fully migrates to workspace-scoped endpoints
+  @Get([
+    '/api/v2/meta/workspaces/:workspaceId/integrations',
+    '/api/v2/meta/integrations',
+  ])
   @Acl('integrationList', {
-    scope: 'org',
+    scope: 'workspace',
     extendedScope: 'base',
   })
   async integrationList(
@@ -126,14 +144,21 @@ export class IntegrationsController {
     @Query('offset') offset?: string,
     @Query('query') query?: string,
   ) {
+    // Parse once. The strip guard below MUST key off the same boolean the
+    // service receives — testing the raw query string instead (`!includeDatabaseInfo`)
+    // inverts for every value but `'true'`/absent, so `includeDatabaseInfo=false`
+    // skips both the field reduction and the strip and returns the raw stored
+    // config.
+    const withDatabaseInfo = includeDatabaseInfo === 'true';
+
     const integrations = await this.integrationsService.integrationList({
       req,
-      includeDatabaseInfo: includeDatabaseInfo === 'true',
+      includeDatabaseInfo: withDatabaseInfo,
       type,
       query,
     });
 
-    if (!includeDatabaseInfo) {
+    if (!withDatabaseInfo) {
       for (const integration of integrations.list) {
         integration.config = undefined;
       }
@@ -164,7 +189,9 @@ export class IntegrationsController {
     );
 
     if (!integration) {
-      throw new Error('Integration not found!');
+      NcError.get({
+        api_version: NcApiVersion.V2,
+      }).integrationNotFound(`${type}:${subType}`);
     }
 
     return {
@@ -176,6 +203,9 @@ export class IntegrationsController {
   }
 
   @Post(['/api/v2/integrations/:integrationId/store'])
+  @Acl('integrationStore', {
+    scope: 'workspace',
+  })
   async storeIntegration(
     @TenantContext() context: NcContext,
     @Param('integrationId') integrationId: string,
@@ -193,12 +223,13 @@ export class IntegrationsController {
           op: 'sum';
           fields: string[];
         },
+    @Req() req?: NcRequest,
   ) {
-    const integration = await Integration.get(context, integrationId);
-
-    if (!integration) {
-      throw new Error('Integration not found!');
-    }
+    const integration = await getIntegrationForUse(
+      context,
+      integrationId,
+      req?.user?.id,
+    );
 
     return await this.integrationsService.integrationStore(
       context,
@@ -208,16 +239,21 @@ export class IntegrationsController {
   }
 
   @Post(['/api/v2/integrations/:integrationId/:endpoint'])
+  @Acl('integrationEndpointGet', {
+    scope: 'workspace',
+  })
   async integrationEndpointGet(
     @TenantContext() context: NcContext,
     @Param('integrationId') integrationId: string,
     @Param('endpoint') endpoint: string,
     @Body() body: any,
+    @Req() req: NcRequest,
   ) {
     return await this.integrationsService.callIntegrationEndpoint(context, {
       integrationId,
       endpoint,
       payload: body,
+      userId: req.user?.id,
     });
   }
 }

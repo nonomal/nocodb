@@ -1,4 +1,4 @@
-import { isAIPromptCol } from 'nocodb-sdk'
+import { isAIPromptCol, isSmartText } from 'nocodb-sdk'
 import { isBoxHovered, renderIconButton, renderMarkdown, renderMultiLineText, renderTagLabel } from '../utils/canvas'
 import { AILongTextCellRenderer } from './AILongText'
 
@@ -9,7 +9,10 @@ export const LongTextCellRenderer: CellRenderer = {
       return
     }
 
-    const isRichMode = props.column?.meta?.richMode
+    // SmartText cells render their stored markdown using the same rich-mode
+    // canvas path so users still see formatted preview in the grid.
+    const isSmartMode = isSmartText(props.column)
+    const isRichMode = props.column?.meta?.richMode || isSmartMode
     const {
       value,
       x,
@@ -18,13 +21,15 @@ export const LongTextCellRenderer: CellRenderer = {
       height,
       pv,
       padding,
-      textColor = '#4a5268',
+      textColor = themeV4Colors.gray['600'],
+      getColor,
       mousePosition,
       spriteLoader,
       setCursor,
       selected,
       baseUsers,
       user,
+      markdownLoader,
     } = props
 
     const text = value?.toString() ?? ''
@@ -39,11 +44,14 @@ export const LongTextCellRenderer: CellRenderer = {
           size: 12,
           xOffset: 4,
           yOffset: 4,
+          color: getColor(themeV4Colors.gray['700']),
         },
         mousePosition,
         spriteLoader,
         icon: 'maximize',
-        background: 'white',
+        background: getColor(themeV4Colors.base.white),
+        borderColor: getColor(themeV4Colors.gray['200']),
+        hoveredBackground: getColor(themeV4Colors.gray['100']),
         setCursor,
       })
     }
@@ -74,7 +82,7 @@ export const LongTextCellRenderer: CellRenderer = {
         text,
         maxWidth: width - padding * 2,
         fontFamily: `${pv ? 600 : 500} 13px Inter`,
-        fillStyle: pv ? '#3366FF' : textColor,
+        fillStyle: pv ? getColor(themeV4Colors.brand['500']) : getColor(textColor),
         height,
         mousePosition,
         spriteLoader,
@@ -82,6 +90,9 @@ export const LongTextCellRenderer: CellRenderer = {
         selected,
         baseUsers,
         user,
+        getColor,
+        markdownLoader,
+        maxLines: props.maxLines,
       })
 
       // Restore context after clipping
@@ -102,9 +113,11 @@ export const LongTextCellRenderer: CellRenderer = {
         text,
         maxWidth: width - padding * 2,
         fontFamily: `${pv ? 600 : 500} 13px Inter`,
-        fillStyle: pv ? '#3366FF' : textColor,
+        fillStyle: pv ? getColor(themeV4Colors.brand['500']) : getColor(textColor),
         height,
         cellRenderStore: props.cellRenderStore,
+        renderAsPreTag: true,
+        maxLines: props.maxLines,
       })
 
       if (!props.tag?.renderAsTag && selected) {
@@ -118,13 +131,33 @@ export const LongTextCellRenderer: CellRenderer = {
     }
   },
   handleClick: async (props) => {
-    const { column, getCellPosition, row, mousePosition, makeCellEditable, cellRenderStore, isDoubleClick, selected } = props
+    const {
+      column,
+      getCellPosition,
+      row,
+      mousePosition,
+      makeCellEditable,
+      cellRenderStore,
+      isDoubleClick,
+      selected,
+      openSmartText,
+      pk,
+    } = props
 
     if (isAIPromptCol(column?.columnObj)) {
       return AILongTextCellRenderer.handleClick!(props)
     }
 
     if (!selected && !isDoubleClick) return false
+
+    // SmartText opens the panel instead of inline editing.
+    if (isSmartText(column?.columnObj) && openSmartText && column.columnObj?.id && pk) {
+      const { x, y, width, height } = getCellPosition(column, row.rowMeta.rowIndex!)
+      if (isBoxHovered({ x, y, width, height }, mousePosition)) {
+        await openSmartText(String(pk), column.columnObj.id, row.row, row.rowMeta.rowIndex)
+        return true
+      }
+    }
 
     const isRichMode = column.columnObj?.meta?.richMode
 
@@ -152,12 +185,22 @@ export const LongTextCellRenderer: CellRenderer = {
     return false
   },
   async handleKeyDown(ctx) {
-    const { e, row, column, makeCellEditable } = ctx
+    const { e, row, column, makeCellEditable, openSmartText, pk } = ctx
 
     const columnObj = column?.columnObj
 
     if (isAIPromptCol(columnObj)) {
       return AILongTextCellRenderer.handleKeyDown?.(ctx)
+    }
+
+    // SmartText: any printable key or Enter / Shift+Space opens the panel
+    // — there is no inline edit mode for SmartText cells.
+    if (isSmartText(columnObj) && openSmartText && columnObj?.id && pk) {
+      if (isExpandCellKey(e) || e.key === 'Enter' || (e.key.length === 1 && !e.ctrlKey && !e.metaKey)) {
+        e.preventDefault()
+        await openSmartText(String(pk), columnObj.id, row.row, row.rowMeta.rowIndex)
+        return true
+      }
     }
 
     if (isExpandCellKey(e)) {

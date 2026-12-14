@@ -3,6 +3,7 @@ import { AppEvents, extractRolesObj, OrgUserRoles } from 'nocodb-sdk';
 import type { User } from '~/models';
 import type { ApiTokenReqType } from 'nocodb-sdk';
 import type { NcRequest } from '~/interface/config';
+import { withParsedIpAllowlist } from '~/helpers/ipAllowlist';
 import { AppHooksService } from '~/services/app-hooks/app-hooks.service';
 import { validatePayload } from '~/helpers';
 import { NcError } from '~/helpers/catchError';
@@ -25,12 +26,14 @@ export class OrgTokensService {
       : undefined;
 
     return new PagedResponseImpl(
-      await ApiToken.listWithCreatedBy({
-        ...param.query,
-        fk_user_id,
-        includeUnmappedToken,
-        ssoClientId,
-      }),
+      withParsedIpAllowlist(
+        await ApiToken.listWithCreatedBy({
+          ...param.query,
+          fk_user_id,
+          includeUnmappedToken,
+          ssoClientId,
+        }),
+      ),
       {
         ...param.query,
         count: await ApiToken.count({
@@ -74,11 +77,14 @@ export class OrgTokensService {
   async apiTokenDelete(param: { user: User; tokenId: string; req: NcRequest }) {
     const fk_user_id = param.user.id;
     const apiToken = await ApiToken.get(param.tokenId);
+    if (!apiToken) {
+      NcError.notFound('Token not found');
+    }
     if (
       !extractRolesObj(param.user.roles)[OrgUserRoles.SUPER_ADMIN] &&
       apiToken.fk_user_id !== fk_user_id
     ) {
-      NcError.notFound('Token not found');
+      NcError._.notFound('Token not found');
     }
     const res = await ApiToken.delete(param.tokenId);
 

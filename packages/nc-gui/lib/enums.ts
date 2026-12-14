@@ -8,6 +8,7 @@ export enum Language {
   cs = 'Czech',
   da = 'Dansk',
   de = 'Deutsch',
+  el = 'Ελληνικά',
   en = 'English',
   es = 'Español',
   eu = 'Basque',
@@ -82,6 +83,11 @@ export enum SmartsheetStoreEvents {
   ROW_COLOR_UPDATE = 'row-color-update',
   TRIGGER_RE_RENDER = 'trigger-re-render',
   ON_ROW_COLOUR_INFO_UPDATE = 'on-row-colour-info-update',
+  COPIED_VIEW_CONFIG = 'copied-view-config',
+  AGGREGATION_RELOAD = 'aggregation-reload',
+  INTERFACE_ROW_REFRESH = 'interface-row-refresh',
+  /** Toolbar search next/previous; payload `{ direction: 1 | -1 }`. */
+  SEARCH_NAVIGATE = 'search-navigate',
 }
 
 export enum SmartsheetScriptActions {
@@ -148,6 +154,10 @@ export enum ImportWorkerResponse {
   ERROR = 'error',
 }
 
+export enum FeatureFlag {
+  MANAGED_APP = 'MANAGED_APP',
+}
+
 export enum ImportType {
   EXCEL = 'excel',
   CSV = 'csv',
@@ -181,6 +191,8 @@ export enum RichTextBubbleMenuOptions {
   numberedList = 'numberedList',
   taskList = 'taskList',
   link = 'link',
+  image = 'image',
+  table = 'table',
 }
 
 export enum CoverImageObjectFit {
@@ -204,6 +216,9 @@ export enum ExtensionsEvents {
 
 export enum IntegrationStoreEvents {
   INTEGRATION_ADD = 'integration-add',
+  /** The caller connected/disconnected their own account on a per-user
+   * integration — payload: `{ id, connected_environment_ids }`. */
+  USER_CONNECTION_UPDATE = 'user-connection-update',
 }
 
 export enum WorkspaceIconType {
@@ -217,4 +232,13 @@ export const EventBusEnum = {
   RealtimeBaseUser: Symbol('RealtimeBaseUser'),
   RealtimeViewMeta: Symbol('RealtimeViewMeta'),
   SmartsheetActions: Symbol('SmartSheetActions'),
+  Tour: Symbol('Tour'),
+}
+
+export enum NcBaseCreateMode {
+  FROM_SCRATCH = 'fromScratch',
+  FROM_TEMPLATE = 'fromTemplate',
+  BUILD_WITH_AI = 'buildWithAi',
+  FROM_APP_STORE = 'fromAppStore',
+  MANAGED_APP = 'managedApp',
 }

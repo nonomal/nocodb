@@ -15,7 +15,13 @@ export const [useProvideAttachmentCell, useAttachmentCell] = useInjectionState(
 
     const { isUIAllowed } = useRoles()
 
-    const baseURL = $api.instance.defaults.baseURL
+    const { appInfo } = useGlobal()
+
+    const joinAttachmentUrl = (path: string) => {
+      // Resolve ncSiteUrl against the page origin first so a relative value
+      // like '/' (production default) becomes an absolute base URL.
+      return resolveSiteUrl(appInfo.value.ncSiteUrl, path)
+    }
 
     const { row } = useSmartsheetRowStoreOrThrow()
 
@@ -42,6 +48,19 @@ export const [useProvideAttachmentCell, useAttachmentCell] = useInjectionState(
 
     const column = inject(ColumnInj, ref())
 
+    // When rendered under a Lookup cell, MetaInj points at the related table
+    // while the row store is still the parent row — so the cell's own
+    // (model, column, row) no longer address this attachment. Lookup.vue
+    // provides the parent row's lookup-column coordinates here; prefer them
+    // for download so the file is signed via the parent row's lookup column.
+    const lookupAttachmentDownloadCtx = inject(LookupAttachmentDownloadInj, ref(null))
+
+    // Inside an interface page the base-scoped `attachmentDownload` op is out
+    // of reach for consumers who hold no base role (interface-only
+    // collaborators, `app-user` base members) — sign through the page-scoped
+    // adapter instead, which authorizes on the interface grant.
+    const interfaceDataApi = inject(InterfacePageDataInj, undefined)
+
     const editEnabled = inject(EditModeInj, ref(false))
 
     const isEditAllowed = computed(() => (!isPublic.value && !isReadonly.value && isUIAllowed('dataEdit')) || isSharedForm.value)
@@ -62,6 +81,13 @@ export const [useProvideAttachmentCell, useAttachmentCell] = useInjectionState(
 
     const permissionGranted = ref(false)
 
+    // User can drag and drop files multiple times so we have to keep track of that and reduce count after upload are done
+    const uploadingCount = ref(0)
+
+    const isUploading = computed(() => {
+      return uploadingCount.value > 0
+    })
+
     const { base } = storeToRefs(useBase())
 
     const { api, isLoading } = useApi()
@@ -72,8 +98,6 @@ export const [useProvideAttachmentCell, useAttachmentCell] = useInjectionState(
 
     const isRenameModalOpen = ref(false)
 
-    const { appInfo } = useGlobal()
-
     const defaultAttachmentMeta = {
       ...(appInfo.value.ee && {
         // Maximum Number of Attachments per cell
@@ -83,6 +107,12 @@ export const [useProvideAttachmentCell, useAttachmentCell] = useInjectionState(
         supportedAttachmentMimeTypes: ['*'],
       }),
     }
+
+    /** The field's upload limits (EE defaults merged with the column meta) */
+    const attachmentLimits = computed(() => ({
+      ...defaultAttachmentMeta,
+      ...parseProp(column?.value?.meta),
+    }))
 
     const startCamera = async () => {
       if (!videoStream.value) {
@@ -124,10 +154,7 @@ export const [useProvideAttachmentCell, useAttachmentCell] = useInjectionState(
 
       if (showStoragePlanLimitExceededModal()) return
 
-      const attachmentMeta = {
-        ...defaultAttachmentMeta,
-        ...parseProp(column?.value?.meta),
-      }
+      const attachmentMeta = attachmentLimits.value
 
       const newAttachments: AttachmentType[] = []
 
@@ -141,6 +168,7 @@ export const [useProvideAttachmentCell, useAttachmentCell] = useInjectionState(
           if (
             showUpgradeToAddMoreAttachmentsInCell({
               totalAttachments: visibleItems.value.length + (selectedFiles.length || selectedFileUrls?.length || 0),
+              triggerSource: 'cell-attachments',
             })
           ) {
             return
@@ -227,6 +255,7 @@ export const [useProvideAttachmentCell, useAttachmentCell] = useInjectionState(
       }
 
       if (files.length) {
+        uploadingCount.value++
         try {
           const data = await batchUploadFiles(files, [NOCO, base.value.id, meta.value?.id, column.value?.id].join('/'))
 
@@ -243,6 +272,8 @@ export const [useProvideAttachmentCell, useAttachmentCell] = useInjectionState(
           }
         } catch (e: any) {
           message.error((await extractSdkResponseErrorMsg(e)) || t('msg.error.internalError'))
+        } finally {
+          uploadingCount.value--
         }
       } else if (imageUrls.length) {
         const data = await uploadViaUrl(imageUrls)
@@ -253,6 +284,7 @@ export const [useProvideAttachmentCell, useAttachmentCell] = useInjectionState(
     }
 
     async function uploadViaUrl(url: AttachmentReqType | AttachmentReqType[], returnError = false) {
+      uploadingCount.value++
       const imageUrl = Array.isArray(url) ? url : [url]
       try {
         const data = await api.storage.uploadByUrl(
@@ -269,11 +301,19 @@ export const [useProvideAttachmentCell, useAttachmentCell] = useInjectionState(
         }
         message.error("File couldn't be uploaded. Verify URL & try again.")
         return null
+      } finally {
+        uploadingCount.value--
       }
     }
 
     function updateAttachmentTitle(idx: number, title: string) {
-      attachments.value[idx]!.title = title
+      const attachment = attachments.value[idx]
+      if (attachment) {
+        const normalized = normalizeAttachmentTitle(title, attachment.title)
+        if (!normalized) return
+        attachment.title = normalized
+      }
+
       updateModelValue(attachments.value)
     }
 
@@ -314,12 +354,12 @@ export const [useProvideAttachmentCell, useAttachmentCell] = useInjectionState(
 
     /** save files on drop */
     async function onDrop(droppedFiles: FileList | File[] | null, event: DragEvent) {
-      if (isReadonly.value) return
+      if (isReadonly.value || !isEditAllowed.value) return
 
       if (droppedFiles) {
         // set files
         await onFileSelect(droppedFiles)
-      } else {
+      } else if (event) {
         event.preventDefault()
 
         // Sanitize the dataTransfer HTML string
@@ -329,6 +369,12 @@ export const [useProvideAttachmentCell, useAttachmentCell] = useInjectionState(
 
         if (!imageUrl) {
           message.error(t('msg.error.draggedContentIsNotTypeOfImage'))
+          return
+        }
+
+        // A dropped web image arrives as a URL, which public forms refuse
+        if (isSharedForm.value) {
+          message.error(t('msg.error.sharedFormDropImageFile'))
           return
         }
 
@@ -355,17 +401,18 @@ export const [useProvideAttachmentCell, useAttachmentCell] = useInjectionState(
     async function bulkDownloadAttachments() {
       const items: AttachmentType[] = selectedVisibleItems.value
         .map((v, i) => (v ? visibleItems.value[i] : undefined))
-        .filter(Boolean)
+        .filter((item) => item && !isAttachmentDownloadFailed(item))
 
       if (items.length === 0) return
       if (items.length === 1) {
         return downloadAttachment(items[0]!)
       }
 
-      if (!meta.value || !column.value) return
-      const modelId = meta.value.id
-      const columnId = column.value.id
-      const rowId = extractPkFromRow(unref(row).row, meta.value.columns!)
+      const dlCtx = lookupAttachmentDownloadCtx.value
+      if (!dlCtx && (!meta.value || !column.value)) return
+      const modelId = dlCtx?.modelId ?? meta.value?.id
+      const columnId = dlCtx?.columnId ?? column.value?.id
+      const rowId = dlCtx?.rowId ?? extractPkFromRow(unref(row).row, meta.value!.columns!)
 
       if (!modelId || !columnId || !rowId) {
         console.error('Missing modelId, columnId or rowId')
@@ -382,17 +429,17 @@ export const [useProvideAttachmentCell, useAttachmentCell] = useInjectionState(
           continue
         }
 
-        const apiPromise = isPublic.value
-          ? () => fetchSharedViewAttachment(columnId!, rowId!, src)
-          : () =>
-              $api.dbDataTableRow.attachmentDownload(modelId!, columnId!, rowId!, {
-                urlOrPath: src,
-              })
-
         let res
 
         try {
-          res = await apiPromise()
+          res = await signAttachmentForDownload({
+            workspaceId: dlCtx?.workspaceId ?? meta.value?.fk_workspace_id,
+            baseId: dlCtx?.baseId ?? meta.value?.base_id,
+            modelId: modelId!,
+            columnId: columnId!,
+            rowId: rowId!,
+            src,
+          })
         } catch {}
 
         if (!res) {
@@ -403,7 +450,7 @@ export const [useProvideAttachmentCell, useAttachmentCell] = useInjectionState(
 
         let response: Response
         if (res.path) {
-          response = await fetch(`${baseURL}/${res.path}`)
+          response = await fetch(joinAttachmentUrl(res.path))
         } else if (res.url) {
           response = await fetch(`${res.url}`)
         } else {
@@ -465,31 +512,79 @@ export const [useProvideAttachmentCell, useAttachmentCell] = useInjectionState(
       }
     }
 
+    /**
+     * Sign one attachment for download. Surface order matters: an interface
+     * page authorizes on its grant (the caller may hold no base role at all),
+     * a public share on its share token, everything else on the base ACL.
+     */
+    async function signAttachmentForDownload(params: {
+      workspaceId?: string
+      baseId?: string
+      modelId: string
+      columnId: string
+      rowId: string
+      src: string
+    }) {
+      if (interfaceDataApi?.downloadAttachment) {
+        const res = await interfaceDataApi.downloadAttachment({
+          rowId: params.rowId,
+          columnId: params.columnId,
+          urlOrPath: params.src,
+        })
+        // null = surface has no page-scoped op (public share); fall through.
+        if (res) return res
+      }
+
+      if (isPublic.value) {
+        return await fetchSharedViewAttachment(params.columnId, params.rowId, params.src)
+      }
+
+      return await $api.internal.getOperation(params.workspaceId!, params.baseId!, {
+        operation: 'attachmentDownload',
+        modelId: params.modelId,
+        columnId: params.columnId,
+        rowId: params.rowId,
+        urlOrPath: params.src,
+      })
+    }
+
     /** download a file */
     async function downloadAttachment(item: AttachmentType) {
-      if (!meta.value || !column.value) return
+      if (isAttachmentDownloadFailed(item)) return
 
-      const modelId = meta.value.id
-      const columnId = column.value.id
-      const rowId = extractPkFromRow(unref(row).row, meta.value.columns!)
+      const dlCtx = lookupAttachmentDownloadCtx.value
+      if (!dlCtx && (!meta.value || !column.value)) return
+
+      const modelId = dlCtx?.modelId ?? meta.value?.id
+      const columnId = dlCtx?.columnId ?? column.value?.id
+      const rowId = dlCtx?.rowId ?? extractPkFromRow(unref(row).row, meta.value!.columns!)
       const src = item.url || item.path
       if (modelId && columnId && rowId && src) {
-        const apiPromise = isPublic.value
-          ? () => fetchSharedViewAttachment(columnId, rowId, src)
-          : () =>
-              $api.dbDataTableRow.attachmentDownload(modelId, columnId, rowId, {
-                urlOrPath: src,
-              })
+        let res
 
-        await apiPromise().then((res) => {
-          if (res?.path) {
-            window.open(`${baseURL}/${res.path}`, '_self')
-          } else if (res?.url) {
-            window.open(res.url, '_self')
-          } else {
-            message.error('Failed to download file')
-          }
-        })
+        try {
+          res = await signAttachmentForDownload({
+            workspaceId: dlCtx?.workspaceId ?? meta.value?.fk_workspace_id,
+            baseId: dlCtx?.baseId ?? meta.value?.base_id,
+            modelId,
+            columnId,
+            rowId,
+            src,
+          })
+        } catch (e) {
+          // Without this the rejection escapes the click handler and Vue's
+          // error boundary shows a bogus "Page Loading Error" toast.
+          message.error(await extractSdkResponseErrorMsg(e))
+          return
+        }
+
+        if (res?.path) {
+          window.open(joinAttachmentUrl(res.path), '_self')
+        } else if (res?.url) {
+          window.open(res.url, '_self')
+        } else {
+          message.error('Failed to download file')
+        }
       } else {
         message.error('Failed to download file')
       }
@@ -565,10 +660,25 @@ export const [useProvideAttachmentCell, useAttachmentCell] = useInjectionState(
       videoStream,
       permissionGranted,
       isRenameModalOpen,
+      attachmentLimits,
       updateAttachmentTitle,
       isEditAllowed,
       isSharedForm,
+      isUploading,
     }
   },
   'useAttachmentCell',
 )
+
+/** Trim, replace path separators and keep the original extension when the new name drops it. */
+export function normalizeAttachmentTitle(newTitle: string, oldTitle?: string) {
+  let title = (newTitle ?? '').trim().replace(/[\\/]/g, '_')
+  if (!title) return ''
+
+  const oldExt = oldTitle?.match(/\.(?=[a-z0-9]*[a-z])[a-z0-9]{1,10}$/i)?.[0]
+  // A typed extension has a letter and is short (png, jpeg, docx); "v1.2" or "Q3.final" isn't one
+  const keepsOldExt = !!oldExt && title.toLowerCase().endsWith(oldExt.toLowerCase())
+  if (oldExt && !keepsOldExt && !/\.(?=[a-z0-9]*[a-z])[a-z0-9]{1,4}$/i.test(title)) title += oldExt
+
+  return title
+}

@@ -5,8 +5,8 @@ import axios from 'axios';
 import isDocker from 'is-docker';
 import { packageVersion } from '~/utils/packageVersion';
 import TeleBatchProcessor from '~/utils/TeleBatchProcessor';
-import { isEE } from '~/utils';
 import { getRedisURL } from '~/helpers/redisHelpers';
+import { ncSiteUrl } from '~/utils/envs';
 
 const isDisabled = !!process.env.NC_DISABLE_TELE;
 const cache = !!getRedisURL();
@@ -149,7 +149,6 @@ class Tele {
               mysql: data.dbType === 'mysql2' ? 1 : 0,
               pg: data.dbType === 'pg' ? 1 : 0,
               sqlite3: data.dbType === 'sqlite3' ? 1 : 0,
-              oracledb: data.dbType === 'oracledb' ? 1 : 0,
               rest: data.type === 'rest' ? 1 : 0,
               graphql: data.type === 'graphql' ? 1 : 0,
               grpc: data.type === 'grpc' ? 1 : 0,
@@ -251,12 +250,17 @@ class Tele {
   }
 
   static async payload() {
+    // Skip telemetry payload in test/dev environments
+    // For EE builds: skip only when licensed (Noco.isEE()) or cloud — free/unlicensed users should send
     if (
       process.env.NODE_ENV === 'test' ||
-      process.env.NODE_ENV === 'development' ||
-      isEE
+      process.env.NODE_ENV === 'development'
     )
       return null;
+
+    // Lazy import to avoid circular dependency — Noco is not available at module load time
+    const { default: Noco } = await import('~/Noco');
+    if (Noco.isEE()) return null;
 
     const payload: Record<string, any> = {
       package_id: packageVersion,
@@ -295,11 +299,11 @@ async function waitForMachineId(teleData) {
 }
 
 // this is to keep the server alive
-if (process.env.NC_PUBLIC_URL) {
+if (ncSiteUrl) {
   setInterval(() => {
     axios({
       method: 'get',
-      url: process.env.NC_PUBLIC_URL,
+      url: ncSiteUrl,
     })
       .then(() => {})
       .catch(() => {});

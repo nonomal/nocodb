@@ -38,6 +38,7 @@ export default class MapView implements MapType {
     let view =
       viewId &&
       (await NocoCache.get(
+        context,
         `${CacheScope.MAP_VIEW}:${viewId}`,
         CacheGetType.TYPE_OBJECT,
       ));
@@ -50,7 +51,7 @@ export default class MapView implements MapType {
           fk_view_id: viewId,
         },
       );
-      await NocoCache.set(`${CacheScope.MAP_VIEW}:${viewId}`, view);
+      await NocoCache.set(context, `${CacheScope.MAP_VIEW}:${viewId}`, view);
     }
 
     return view && new MapView(view);
@@ -69,7 +70,12 @@ export default class MapView implements MapType {
       meta: view.meta,
     };
 
-    const viewRef = await View.get(context, insertObj.fk_view_id, ncMeta);
+    const viewRef = await View.get(
+      context,
+      insertObj.fk_view_id,
+      false,
+      ncMeta,
+    );
 
     if (!insertObj.source_id) {
       insertObj.source_id = viewRef.source_id;
@@ -100,14 +106,9 @@ export default class MapView implements MapType {
         (mapViewColumn) =>
           mapViewColumn.fk_column_id === body.fk_geo_data_col_id,
       );
-      await View.updateColumn(
-        context,
-        body.fk_view_id,
-        mapViewMappedByColumn.id,
-        {
-          show: true,
-        },
-      );
+      await View.updateColumn(context, mapId, mapViewMappedByColumn.id, {
+        show: true,
+      });
     }
 
     // update meta
@@ -122,6 +123,7 @@ export default class MapView implements MapType {
     );
 
     await NocoCache.update(
+      context,
       `${CacheScope.MAP_VIEW}:${mapId}`,
       prepareForResponse(updateObj),
     );

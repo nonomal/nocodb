@@ -1,7 +1,6 @@
-import fs from 'fs';
-import { promisify } from 'util';
+import { NcError } from '~/helpers/ncError';
+import { resolveSslFileConfig } from '~/helpers/resolveSslFileConfig';
 import MySqlClient from '~/db/sql-client/lib/mysql/MysqlClient';
-import OracleClient from '~/db/sql-client/lib/oracle/OracleClient';
 import SqliteClient from '~/db/sql-client/lib/sqlite/SqliteClient';
 import PgClient from '~/db/sql-client/lib/pg/PgClient';
 import YugabyteClient from '~/db/sql-client/lib/pg/YugabyteClient';
@@ -9,7 +8,7 @@ import TidbClient from '~/db/sql-client/lib/mysql/TidbClient';
 import VitessClient from '~/db/sql-client/lib/mysql/VitessClient';
 
 export class SqlClientFactory {
-  static create(connectionConfig) {
+  static create(connectionConfig): any {
     connectionConfig.meta = connectionConfig.meta || {};
     connectionConfig.pool = connectionConfig.pool || { min: 0, max: 5 };
     connectionConfig.meta.dbtype = connectionConfig.meta.dbtype || '';
@@ -24,49 +23,21 @@ export class SqlClientFactory {
       return new MySqlClient(connectionConfig);
     } else if (connectionConfig.client === 'sqlite3') {
       return new SqliteClient(connectionConfig);
-    } else if (connectionConfig.client === 'oracledb') {
-      return new OracleClient(connectionConfig);
     } else if (connectionConfig.client === 'pg') {
       if (connectionConfig.meta.dbtype === 'yugabyte')
         return new YugabyteClient(connectionConfig);
       return new PgClient(connectionConfig);
     }
 
-    throw new Error('Database not supported');
+    NcError.notImplemented(
+      `Database ${connectionConfig?.meta?.dbtype || ''} is not supported`,
+    );
   }
 }
 
 export default class {
   static async create(connectionConfig) {
-    if (
-      connectionConfig.connection.ssl &&
-      typeof connectionConfig.connection.ssl === 'object'
-    ) {
-      if (connectionConfig.connection.ssl.caFilePath) {
-        connectionConfig.connection.ssl.ca = (
-          await promisify(fs.readFile)(
-            connectionConfig.connection.ssl.caFilePath,
-          )
-        ).toString();
-        delete connectionConfig.connection.ssl.caFilePath;
-      }
-      if (connectionConfig.connection.ssl.keyFilePath) {
-        connectionConfig.connection.ssl.key = (
-          await promisify(fs.readFile)(
-            connectionConfig.connection.ssl.keyFilePath,
-          )
-        ).toString();
-        delete connectionConfig.connection.ssl.keyFilePath;
-      }
-      if (connectionConfig.connection.ssl.certFilePath) {
-        connectionConfig.connection.ssl.cert = (
-          await promisify(fs.readFile)(
-            connectionConfig.connection.ssl.certFilePath,
-          )
-        ).toString();
-        delete connectionConfig.connection.ssl.certFilePath;
-      }
-    }
+    await resolveSslFileConfig(connectionConfig);
 
     return SqlClientFactory.create(connectionConfig);
   }

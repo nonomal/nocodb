@@ -16,14 +16,19 @@ const props = withDefaults(
     isRounded?: boolean
     iconBgColor?: string
     showNocodbIcon?: boolean
+    hideBgColor?: boolean
+    initialsLength?: 1 | 2
   }>(),
   {
-    iconBgColor: '#F4F4F5',
+    iconBgColor: 'var(--nc-bg-gray-light)',
     showNocodbIcon: false,
+    initialsLength: 2,
   },
 )
 
 const { workspace } = toRefs(props)
+
+const { getColor } = useTheme()
 
 const { getPossibleAttachmentSrc } = useAttachment()
 
@@ -52,7 +57,9 @@ const workspaceIcon = computed(() => {
 })
 
 const workspaceColor = computed(() => {
-  const color = workspace.value ? workspace.value.meta?.color || stringToColor(workspace.value.id!) : undefined
+  const color = workspace.value
+    ? workspace.value.meta?.color || (workspace.value.id ? stringToColor(workspace.value.id) : undefined)
+    : undefined
 
   if (!props.hideLabel && workspaceIcon.value.icon) {
     switch (workspaceIcon.value.iconType) {
@@ -67,12 +74,18 @@ const workspaceColor = computed(() => {
       }
 
       default: {
-        return props.showNocodbIcon && blockWsImageLogoUpload.value ? undefined : color || '#0A1433'
+        return props.showNocodbIcon && (blockWsImageLogoUpload.value || !workspace.value) ? undefined : color || '#0A1433'
       }
     }
   }
 
-  return props.showNocodbIcon && blockWsImageLogoUpload.value ? undefined : color || '#0A1433'
+  return props.showNocodbIcon && (blockWsImageLogoUpload.value || !workspace.value) ? undefined : color || '#0A1433'
+})
+
+const isRenderingInitials = computed(() => {
+  if (props.hideLabel) return false
+  if (props.showNocodbIcon && (blockWsImageLogoUpload.value || !workspace.value)) return false
+  return !workspaceIcon.value.icon
 })
 
 const size = computed(() => props.size || 'medium')
@@ -95,7 +108,9 @@ const isMiniSidebarSize = computed(() => size.value === 'mini-sidebar')
     }"
     :style="{
       backgroundColor:
-        !props.hideLabel && workspaceIcon.icon && workspaceIcon.iconType === IconType.IMAGE && !isMiniSidebarSize
+        props.hideBgColor && !isRenderingInitials
+          ? undefined
+          : !props.hideLabel && workspaceIcon.icon && workspaceIcon.iconType === IconType.IMAGE && !isMiniSidebarSize
           ? undefined
           : workspaceColor,
     }"
@@ -111,8 +126,8 @@ const isMiniSidebarSize = computed(() => size.value === 'mini-sidebar')
         v-else-if="workspaceIcon.icon && workspaceIcon.iconType === IconType.EMOJI"
         class="flex items-center justify-center"
         :class="{
-          'text-white': isColorDark(workspaceColor),
-          'text-black opacity-80': !isColorDark(workspaceColor),
+          'text-white': isColorDark(getColor(workspaceColor)),
+          'text-black opacity-80': !isColorDark(getColor(workspaceColor)),
           'text-sm': size === 'small' || size === 'account-sidebar' || isMiniSidebarSize,
           'text-base': size === 'medium',
           'text-2xl': size === 'large',
@@ -141,8 +156,8 @@ const isMiniSidebarSize = computed(() => size.value === 'mini-sidebar')
         :icon="workspaceIcon.icon"
         class="flex-none"
         :class="{
-          'text-white': isColorDark(workspaceColor),
-          'text-black opacity-80': !isColorDark(workspaceColor),
+          'text-white': isColorDark(getColor(workspaceColor)),
+          'text-black opacity-80': !isColorDark(getColor(workspaceColor)),
           'w-3 h-3': size === 'small',
           'w-4 h-4': size === 'medium' || isMiniSidebarSize,
           'w-6 h-6': size === 'large',
@@ -150,20 +165,20 @@ const isMiniSidebarSize = computed(() => size.value === 'mini-sidebar')
         }"
       />
       <template v-else>
-        <div v-if="props.showNocodbIcon && blockWsImageLogoUpload" class="h-full w-full p-0.25">
+        <div v-if="props.showNocodbIcon && (blockWsImageLogoUpload || !workspace)" class="h-full w-full p-0.25">
           <GeneralIcon icon="nocodb1" class="!h-full !w-full" />
         </div>
         <div
           v-else
           class="font-semibold"
           :class="{
-            'text-white': isColorDark(workspaceColor),
-            'text-black': !isColorDark(workspaceColor),
+            'text-white': isColorDark(getColor(workspaceColor)),
+            'text-black': !isColorDark(getColor(workspaceColor)),
             'text-[8px]': size === 'small',
             'text-sm': size === 'account-sidebar' || isMiniSidebarSize,
           }"
         >
-          {{ workspace?.title?.slice(0, size === 'account-sidebar' || isMiniSidebarSize ? 1 : 2) }}
+          {{ getSafeInitials(workspace?.title, size === 'account-sidebar' || isMiniSidebarSize ? 1 : initialsLength, true) }}
         </div>
       </template>
     </template>

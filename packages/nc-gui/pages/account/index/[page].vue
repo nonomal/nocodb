@@ -2,10 +2,10 @@
 
 <template>
   <div>
-    <AccountToken v-if="$route.params.page === 'tokens'" />
-    <AccountSetup v-else-if="$route.params.page === 'setup'" />
-    <AccountProfile v-else-if="$route.params.page === 'profile'" />
-    <AccountAppStore v-else-if="$route.params.page === 'apps' && !isEeUI" />
+    <AccountProfile v-if="$route.params.page === 'profile'" />
+    <AccountPreferences v-else-if="$route.params.page === 'preferences'" />
+    <AccountToken v-else-if="$route.params.page === 'tokens'" />
+    <AccountMcp v-else-if="$route.params.page === 'mcp'" />
     <span v-else></span>
   </div>
 </template>

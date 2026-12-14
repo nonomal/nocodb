@@ -2,6 +2,7 @@
 const props = defineProps<{
   visible: boolean
   baseId: string
+  base?: NcProject
 }>()
 
 const emits = defineEmits(['update:visible'])
@@ -16,7 +17,10 @@ const { removeFromRecentViews } = useViewsStore()
 
 const { refreshCommandPalette } = useCommandPalette()
 
-const base = computed(() => bases.value.get(props.baseId))
+const { dropBaseApps } = useAppsEntry()
+
+// props.base is provided when the base lives in a different workspace (not in bases.value)
+const base = computed(() => props.base ?? bases.value.get(props.baseId))
 
 const isLoading = ref(false)
 
@@ -28,6 +32,8 @@ const onDelete = async () => {
   isLoading.value = true
   try {
     await deleteProject(toBeDeletedProject.id!)
+
+    dropBaseApps(toBeDeletedProject.id!)
 
     refreshCommandPalette()
 
@@ -48,8 +54,20 @@ const onDelete = async () => {
 <template>
   <GeneralDeleteModal v-model:visible="visible" :entity-name="$t('objects.project')" :on-delete="onDelete">
     <template #entity-preview>
-      <div v-if="base" class="flex flex-row items-center py-2 px-2.25 bg-gray-50 rounded-lg text-gray-700">
-        <GeneralProjectIcon :color="parseProp(base.meta).iconColor" :type="base.type" class="nc-view-icon w-6 h-6 mx-1" />
+      <div
+        v-if="base"
+        class="flex flex-row items-center py-2 px-2.25 bg-nc-bg-gray-extralight rounded-lg text-nc-content-gray-subtle"
+      >
+        <GeneralProjectIcon
+          :color="parseProp(base.meta).iconColor"
+          :icon="parseProp(base.meta).icon"
+          :type="base.type"
+          :managed-app="{
+            managed_app_master: base.managed_app_master,
+            managed_app_id: base.managed_app_id,
+          }"
+          class="nc-view-icon w-6 h-6 mx-1"
+        />
         <div
           class="capitalize text-ellipsis overflow-hidden select-none w-full pl-1.75"
           :style="{ wordBreak: 'keep-all', whiteSpace: 'nowrap', display: 'inline' }"
@@ -57,6 +75,7 @@ const onDelete = async () => {
           {{ base.title }}
         </div>
       </div>
+      <DlgBaseDeleteCrossBaseLinks v-if="isEeUI && base" :base="base" />
     </template>
   </GeneralDeleteModal>
 </template>

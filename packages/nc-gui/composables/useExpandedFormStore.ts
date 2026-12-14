@@ -3,6 +3,7 @@ import type {
   ColumnType,
   CommentPayload,
   DataPayload,
+  LinkToAnotherRecordType,
   MetaType,
   PlanLimitExceededDetailsType,
   TableType,
@@ -14,46 +15,88 @@ import {
   PlanLimitTypes,
   ViewTypes,
   isAIPromptCol,
+  isHiddenCol,
+  isLinksOrLTAR,
   isReadOnlyColumn,
+  isSingleRecordLinkColumn,
   isSystemColumn,
   isVirtualCol,
 } from 'nocodb-sdk'
 import type { Ref } from 'vue'
 import dayjs from 'dayjs'
+import { dataEventSubscriptionKey } from '~/utils/realtimeUtils'
+import { dropNoopRecordAuditFields, mergeRecordUpdateAuditDetails } from '~/utils/recordAuditUtils'
+import { ltarCellCount, ltarCellShapeOf, resolveDeferredCellValue } from '~/utils/ltarDeferredOps'
+import { createLtarBlueprints, foldFkOnRowLtarOps, splitLtarBlueprints, validateLtarBlueprints } from '~/utils/dataUtils'
+
+interface AuditTypeExtended extends AuditType {
+  fk_user_id?: string
+  created_display_name?: string
+  created_display_name_short?: string
+  created_by_email?: string
+  created_by_meta?: MetaType
+}
 
 const [useProvideExpandedFormStore, useExpandedFormStore] = useInjectionState(
-  (meta: Ref<TableType>, _row: Ref<Row>, maintainDefaultViewOrder: Ref<boolean>, useMetaFields: boolean) => {
+  (
+    meta: Ref<TableType>,
+    _row: Ref<Row>,
+    maintainDefaultViewOrder: Ref<boolean>,
+    useMetaFields: boolean,
+    allowNullFieldIds?: string[],
+    // The view an opening link field is limited to: its show/order replace the default view's
+    viewColumns?: Ref<ColumnType[] | undefined>,
+  ) => {
     const { $e, $state, $api, $ncSocket } = useNuxtApp()
+
+    const { internalGet } = useInternalBatch()
 
     const { t } = useI18n()
 
     const isPublic = inject(IsPublicInj, ref(false))
 
-    const audits = ref<
-      Array<
-        AuditType & {
-          created_display_name?: string
-          created_by_email?: string
-          created_by_meta?: MetaType
-        }
-      >
-    >([])
+    const interfaceDataApi = inject(InterfacePageDataInj, undefined)
+
+    // Interface record overlay: route revision history through the injected
+    // record-sidebar adapter (grant + revision_history-toggle + record-scope
+    // gated) so consumers without base ACL can view it.
+    const ifaceSidebar = inject(InterfaceRecordSidebarInj, undefined)
+
+    const audits = ref<Array<AuditTypeExtended>>([])
 
     const isAuditLoading = ref(false)
 
     const commentsDrawer = ref(true)
 
+    // Cmd+K asks the sidebar to switch feeds; the sidebar applies it and resets it.
+    const requestedSidebarFeed = ref<'comments' | 'audits' | null>(null)
+
     const saveRowAndStay = ref(0)
 
-    const changedColumns = ref(new Set<string>())
+    const isSaving = ref(false)
+
+    const changedColumns = shallowRef<Set<string>>(new Set<string>())
 
     const localOnlyChanges = ref<Record<string, any>>({})
+
+    // Set when the open record is deleted elsewhere (realtime event or a 404 on save).
+    const isRecordDeleted = ref(false)
+
+    // Typing in a field editor teleported out of the form's DOM (e.g. the long-text
+    // expand popup), keyed by column id.
+    const fieldInputHook = createEventHook<string>()
 
     const basesStore = useBases()
 
     const { basesUser } = storeToRefs(basesStore)
 
-    const { base } = storeToRefs(useBase())
+    const { base, isSharedBase } = storeToRefs(useBase())
+
+    // Record audit is unavailable in public/shared bases — the backend blocks
+    // `recordAuditList` there (CVE GHSA-6297-qpqf-235w). Drives the audit tab
+    // visibility, the discussion-mode feed, and the fetch guard so the UI
+    // never offers audit (and never fires a request that would 403).
+    const isAuditEnabled = computed(() => !isPublic.value && !isSharedBase.value)
 
     const baseUsers = computed(() => (meta.value.base_id ? basesUser.value.get(meta.value.base_id) || [] : []))
 
@@ -68,21 +111,27 @@ const [useProvideExpandedFormStore, useExpandedFormStore] = useInjectionState(
         : ({ row: {}, oldRow: {}, rowMeta: {} } as Row),
     )
 
+    // Ensure `.row` is always a plain object — a caller passing a non-object
+    // (or a non-object surviving from a prior load) would make cell edits throw
+    // `can't assign to property ... not an object` (#9365).
+    if (!row.value.row || typeof row.value.row !== 'object' || Array.isArray(row.value.row)) {
+      row.value.row = {}
+    }
+
     if (row.value?.rowMeta?.fromExpandedForm) {
       row.value.rowMeta.fromExpandedForm = true
     }
-    const rowStore = useProvideSmartsheetRowStore(row)
+    const rowStore = useProvideSmartsheetRowStore(row, changedColumns)
+
+    const { getMetaByKey } = useMetas()
 
     const activeView = inject(ActiveViewInj, ref())
-
-    const { addUndo, clone, defineViewScope } = useUndoRedo()
-
-    const reloadTrigger = inject(ReloadRowDataHookInj, createEventHook())
-
-    const { comments, resolveComment, loadComments, updateComment, deleteComment, saveComment, isCommentsLoading } =
+    const { comments, reactions, resolveComment, loadComments, updateComment, deleteComment, saveComment, isCommentsLoading } =
       useProvideRowComments(meta, row)
 
     const { isUIAllowed } = useRoles()
+
+    const { flushSmartTextDrafts } = useSmartTextDraftFlush()
 
     const { handleUpgradePlan, isPaymentEnabled } = useEeConfig()
 
@@ -100,6 +149,18 @@ const [useProvideExpandedFormStore, useExpandedFormStore] = useInjectionState(
       return fieldId && isAllowed(PermissionEntity.FIELD, fieldId, PermissionKey.RECORD_FIELD_EDIT)
     }
 
+    const { metas: metasMap } = useMetas()
+    const { ensureLinkedMetas } = useLinkedRecordMetas()
+
+    watch(
+      () => [row?.value?.row, meta?.value?.id],
+      () => {
+        const col = meta?.value?.columns?.find((c) => c.pv)
+        if (col && isSingleRecordLinkColumn(col)) ensureLinkedMetas(row.value?.row, meta.value)
+      },
+      { immediate: true },
+    )
+
     // getters
     const displayValue = computed(() => {
       if (row?.value?.row) {
@@ -109,11 +170,14 @@ const [useProvideExpandedFormStore, useExpandedFormStore] = useInjectionState(
           return
         }
 
+        // a single-record link pv resolves to its leaf text
+        if (isSingleRecordLinkColumn(col)) return recordTitleOf(row.value.row, meta.value, metasMap.value)
+
         return row.value.row?.[col.title as string]
       }
     })
 
-    const { fieldsMap, isLocalMode } = useViewColumnsOrThrow()
+    const { fieldsMap, isLocalMode, showSystemFields, hasViewFieldDataEditPermission } = useViewColumnsOrThrow()
 
     const isHiddenColumnInNewRecord = (col: ColumnType) => {
       return isReadOnlyColumn(col) || isAIPromptCol(col)
@@ -134,6 +198,27 @@ const [useProvideExpandedFormStore, useExpandedFormStore] = useInjectionState(
      *
      * @returns {ColumnType[]} The computed list of fields.
      */
+    const viewColumnsById = computed(() => {
+      if (!viewColumns?.value?.length) return null
+      return viewColumns.value.reduce((map, col) => {
+        map[col.fk_column_id!] = col
+        return map
+      }, {} as Record<string, ColumnType>)
+    })
+
+    const isMetaFieldVisible = (col: ColumnType) => {
+      if (viewColumnsById.value) {
+        const viewCol = viewColumnsById.value[col.id!]
+        return viewCol ? !!viewCol.show : true
+      }
+      return !!(col.meta?.defaultViewColVisibility ?? true)
+    }
+
+    const metaFieldOrder = (col: ColumnType) => {
+      if (viewColumnsById.value) return viewColumnsById.value[col.id!]?.order ?? Infinity
+      return col.meta?.defaultViewColOrder ?? Infinity
+    }
+
     const fields = computed(() => {
       // Give preference to props.useMetaFields instead of fieldsFromParent
       if (useMetaFields) {
@@ -141,24 +226,24 @@ const [useProvideExpandedFormStore, useExpandedFormStore] = useInjectionState(
           return (meta.value.columns ?? [])
             .filter(
               (col) =>
+                !isHiddenCol(col, meta.value ?? {}) &&
                 !isSystemColumn(col) &&
-                !!col.meta?.defaultViewColVisibility &&
+                isMetaFieldVisible(col) &&
                 // if new record, then hide readonly fields
                 (!rowStore.isNew.value || !isHiddenColumnInNewRecord(col)),
             )
-            .sort((a, b) => {
-              return (a.meta?.defaultViewColOrder ?? Infinity) - (b.meta?.defaultViewColOrder ?? Infinity)
-            })
+            .sort((a, b) => metaFieldOrder(a) - metaFieldOrder(b))
         }
 
         return (meta.value.columns ?? []).filter(
           (col) =>
+            !isHiddenCol(col, meta.value ?? {}) &&
             // if new record, then hide readonly fields
             (!rowStore.isNew.value || !isHiddenColumnInNewRecord(col)) &&
             // exclude system columns
             !isSystemColumn(col) &&
             // exclude hidden columns
-            !!col.meta?.defaultViewColVisibility,
+            isMetaFieldVisible(col),
         )
       }
 
@@ -176,26 +261,36 @@ const [useProvideExpandedFormStore, useExpandedFormStore] = useInjectionState(
 
     const hiddenFields = computed(() => {
       // todo: figure out when meta.value is undefined
-      const hiddenFields = (meta.value?.columns ?? []).filter(
+      const _hiddenFields = (meta.value?.columns ?? []).filter(
         (col) =>
-          !isSystemColumn(col) &&
+          !isHiddenCol(col, meta.value ?? {}) &&
+          (!useMetaFields || !isSystemColumn(col)) &&
           !fields.value?.includes(col) &&
-          (isLocalMode.value && col?.id && fieldsMap.value[col.id] ? fieldsMap.value[col.id]?.initialShow : true) &&
+          (isLocalMode.value && !hasViewFieldDataEditPermission.value && col?.id && fieldsMap.value[col.id]
+            ? fieldsMap.value[col.id]?.initialShow
+            : true) &&
           // exclude readonly fields from hidden fields if new record creation
           (!rowStore.isNew.value || !isHiddenColumnInNewRecord(col)),
       )
+
       if (useMetaFields) {
         return maintainDefaultViewOrder.value
-          ? hiddenFields.sort((a, b) => {
-              return (a.meta?.defaultViewColOrder ?? Infinity) - (b.meta?.defaultViewColOrder ?? Infinity)
-            })
-          : hiddenFields
+          ? _hiddenFields.sort((a, b) => metaFieldOrder(a) - metaFieldOrder(b))
+          : _hiddenFields
       }
       // record from same view and same table (not linked)
       else {
-        return hiddenFields.sort((a, b) => {
-          return (fieldsMap.value[a.id]?.order ?? Infinity) - (fieldsMap.value[b.id]?.order ?? Infinity)
-        })
+        return _hiddenFields
+          .filter((col) => {
+            if (rowStore.isNew.value || !showSystemFields.value) {
+              return !isSystemColumn(col)
+            }
+
+            return true
+          })
+          .sort((a, b) => {
+            return (fieldsMap.value[a.id]?.order ?? Infinity) - (fieldsMap.value[b.id]?.order ?? Infinity)
+          })
       }
     })
 
@@ -207,11 +302,47 @@ const [useProvideExpandedFormStore, useExpandedFormStore] = useInjectionState(
       return extractPkFromRow(row.value.row, meta.value.columns as ColumnType[])
     })
 
+    // Moving to another record (prev/next) starts fresh; remote values seen here must not carry over.
+    watch(primaryKey, () => {
+      isRecordDeleted.value = false
+      localOnlyChanges.value = {}
+    })
+
     const currentAuditCursor = ref('')
     const hasMoreAudits = ref(false)
+    // The record whose history `audits` holds; set once a page has loaded, even an empty one.
+    const loadedAuditsRowId = ref<string | null>(null)
 
-    const loadAudits = async (_rowId?: string, showLoading = true) => {
-      if (!isUIAllowed('recordAuditList') || (!row.value && !_rowId)) return
+    const requestAudits = (rowId: string, cursor: string) =>
+      ifaceSidebar
+        ? ifaceSidebar.recordAuditList(rowId, cursor)
+        : internalGet(base.value.fk_workspace_id ?? NO_SCOPE, (meta.value.base_id as string) ?? (base.value.id as string), {
+            operation: 'recordAuditList',
+            fk_model_id: meta.value.id as string,
+            row_id: rowId,
+            cursor,
+          })
+
+    const withAuditUser = (audit: AuditTypeExtended): AuditTypeExtended => {
+      const user =
+        baseUsers.value.find((u) => u.id === audit.fk_user_id || u.email === audit.user) ??
+        findServiceUser(audit.fk_user_id) ??
+        findServiceUser(audit.user)
+      return {
+        ...audit,
+        created_display_name: user?.display_name,
+        created_display_name_short: extractUserDisplayNameOrEmail(user),
+        created_by_email: user?.email,
+        created_by_meta: user?.meta,
+      }
+    }
+
+    const fetchAudits = async (_rowId?: string, showLoading = true) => {
+      // No audit in public/shared bases — the backend 403s recordAuditList
+      // there, and the audit tab + discussion entries are hidden accordingly.
+      if (!isAuditEnabled.value) return
+      // Interface consumers lack base ACL — the adapter's op is grant/toggle gated.
+      if ((!ifaceSidebar && !isUIAllowed('recordAuditList')) || (!row.value && !_rowId)) return
 
       const rowId = _rowId ?? extractPkFromRow(row.value.row, meta.value.columns as ColumnType[])
 
@@ -222,19 +353,7 @@ const [useProvideExpandedFormStore, useExpandedFormStore] = useInjectionState(
           isAuditLoading.value = true
         }
 
-        const response = await $api.internal.getOperation(
-          base.value.fk_workspace_id ?? NO_SCOPE,
-          (meta.value.base_id as string) ?? (base.value.id as string),
-          {
-            operation: 'recordAuditList',
-            fk_model_id: meta.value.id as string,
-            row_id: rowId,
-            cursor: currentAuditCursor.value,
-          },
-        )
-
-        // Skip insert as it will be first for all
-        response.list = response.list.filter((audit) => !audit?.op_type.includes('INSERT'))
+        const response = await requestAudits(rowId, currentAuditCursor.value)
 
         const lastRecord = response.list?.[response.list.length - 1]
 
@@ -246,22 +365,13 @@ const [useProvideExpandedFormStore, useExpandedFormStore] = useInjectionState(
 
         const res = response.list?.reverse?.() || []
 
-        audits.value.unshift(
-          ...res.map((audit) => {
-            const user = baseUsers.value.find((u) => u.id === audit.fk_user_id || u.email === audit.user)
-            return {
-              ...audit,
-              created_display_name: user?.display_name ?? (user?.email ?? '').split('@')[0],
-              created_by_email: user?.email,
-              created_by_meta: user?.meta,
-            }
-          }),
-        )
+        audits.value.unshift(...res.map(withAuditUser))
+        loadedAuditsRowId.value = String(rowId)
       } catch (e: any) {
         console.error(e)
         const errorInfo = await extractSdkResponseErrorMsgv2(e)
 
-        if (isPaymentEnabled.value && errorInfo.error === NcErrorType.PLAN_LIMIT_EXCEEDED) {
+        if (isPaymentEnabled.value && errorInfo.error === NcErrorType.ERR_PLAN_LIMIT_EXCEEDED) {
           const details = errorInfo.details as PlanLimitExceededDetailsType
 
           handleUpgradePlan({
@@ -271,7 +381,8 @@ const [useProvideExpandedFormStore, useExpandedFormStore] = useInjectionState(
               plan: details.higherPlan,
               period: formatDurationFromDays(+(details.limit ?? 14)),
             }),
-            limitOrFeature: PlanLimitTypes.LIMIT_AUDIT_RETENTION,
+            limitOrFeature: PlanLimitTypes.LIMIT_RECORD_AUDIT_RETENTION,
+            triggerSource: 'record-audit',
           })
         } else {
           message.error(errorInfo.message)
@@ -279,6 +390,21 @@ const [useProvideExpandedFormStore, useExpandedFormStore] = useInjectionState(
       } finally {
         isAuditLoading.value = false
       }
+    }
+
+    // The form and the Discussion view can both ask for the same page; share the request.
+    let auditLoadInFlight: { key: string; promise: Promise<void> } | null = null
+
+    const loadAudits = (_rowId?: string, showLoading = true) => {
+      const pk = _rowId ?? (row.value ? extractPkFromRow(row.value.row, meta.value?.columns as ColumnType[]) : undefined)
+      const key = `${pk ?? ''}|${currentAuditCursor.value}`
+      if (auditLoadInFlight?.key === key) return auditLoadInFlight.promise
+
+      const promise = fetchAudits(_rowId, showLoading).finally(() => {
+        if (auditLoadInFlight?.promise === promise) auditLoadInFlight = null
+      })
+      auditLoadInFlight = { key, promise }
+      return promise
     }
 
     function formatDurationFromDays(days: number): string {
@@ -311,23 +437,116 @@ const [useProvideExpandedFormStore, useExpandedFormStore] = useInjectionState(
       currentAuditCursor.value = ''
       audits.value = []
       hasMoreAudits.value = false
+      loadedAuditsRowId.value = null
       await loadAudits()
+    }
+
+    /**
+     * Appends history newer than what's shown (a button click changes no field, so nothing
+     * else reloads it). Keeps older pages and shows no spinner; only when this record's
+     * history has loaded.
+     */
+    const loadNewerAudits = async () => {
+      const rowId = row.value ? extractPkFromRow(row.value.row, meta.value.columns as ColumnType[]) : undefined
+      if (!rowId || loadedAuditsRowId.value !== String(rowId)) return
+
+      try {
+        const response = await requestAudits(String(rowId), '')
+        const shown = new Set(audits.value.map((audit) => audit.id))
+        // Newest first from the API; the list is oldest first.
+        const newer = (response.list ?? []).filter((audit) => !shown.has(audit.id)).reverse()
+        if (newer.length) audits.value.push(...newer.map(withAuditUser))
+      } catch (e) {
+        console.error(e)
+      }
     }
 
     const isYou = (email: string) => {
       return $state.user?.value?.email === email
     }
 
-    const loadKanbanData = async () => {
-      if (activeView.value?.type === ViewTypes.KANBAN) {
-        const { loadKanbanData: _loadKanbanData } = useKanbanViewStoreOrThrow()
-        await _loadKanbanData()
+    // Replay queued relation (LTAR) edits for an existing record on save, using the nested
+    // link/unlink API — the deferred counterpart of useLTARStore's immediate calls (#14013/#14058).
+    // Drained one-by-one so a mid-way failure leaves the rest queued (and the record dirty) for
+    // retry, while already-applied ops are not re-sent.
+    const applyPendingLtarOps = async () => {
+      const queue = rowStore.pendingLtarOps
+      while (queue.value.length) {
+        const op = queue.value[0]
+        if (op.op === 'link') {
+          await $api.dbTableRow.nestedAdd(
+            NOCO,
+            op.baseId,
+            op.tableId,
+            encodeURIComponent(op.rowId),
+            op.type,
+            op.columnId,
+            encodeURIComponent(op.relatedRowId),
+          )
+        } else {
+          await $api.dbTableRow.nestedRemove(
+            NOCO,
+            op.baseId,
+            op.tableId,
+            encodeURIComponent(op.rowId),
+            op.type,
+            op.columnId,
+            encodeURIComponent(op.relatedRowId),
+          )
+        }
+        queue.value.shift()
       }
+    }
+
+    const heldLtarBlueprints = rowStore.heldLtarBlueprints
+
+    // Create records held on this row (blueprints) once it is saved. Ones that fail stay held so the
+    // next Save retries them. The row itself is saved, so failures are reported, not thrown.
+    const createHeldLtarBlueprints = async (record: Record<string, any>, blueprints: Record<string, Record<string, any>[]>) => {
+      if (!Object.keys(blueprints).length) return
+
+      const { getMeta } = useMetas()
+      const { created, errors, failed } = await createLtarBlueprints({
+        meta: meta.value,
+        record,
+        blueprints,
+        getMeta,
+        createRecord: (relatedMeta, data) => $api.dbTableRow.create('noco', relatedMeta.base_id!, relatedMeta.id!, data),
+      })
+
+      // Count the created records in until the view reload brings them, so the link cell
+      // doesn't drop back to its old value when they stop being held.
+      for (const [title, records] of Object.entries(created)) {
+        const column = (meta.value.columns as ColumnType[] | undefined)?.find((c) => c.title === title)
+        if (!column) continue
+        const shape = ltarCellShapeOf(column)
+        for (const target of [row.value.row, row.value.oldRow]) {
+          if (!target) continue
+          const value = target[title]
+          target[title] =
+            // A has-many cell can hold a bare count instead of records
+            shape === 'count' || typeof value === 'number'
+              ? ltarCellCount(value) + records.length
+              : shape === 'records'
+              ? [...(Array.isArray(value) ? value : []), ...records]
+              : records[0]
+        }
+      }
+
+      heldLtarBlueprints.value = failed
+      if (!errors.length) return
+
+      const details = await Promise.all(
+        errors.map(
+          async ({ table, record: name, error }) =>
+            `${name ? `${table} "${name}"` : table}: ${await extractSdkResponseErrorMsg(error as Error)}`,
+        ),
+      )
+      message.warning(t('msg.error.linkedRecordsNotCreated', { details: details.join('; ') }))
     }
 
     const save = async (
       ltarState: Record<string, any> = {},
-      undo = false,
       // TODO: Hack. Remove this when kanban injection store issue is resolved
       {
         kanbanClbk,
@@ -344,113 +563,149 @@ const [useProvideExpandedFormStore, useExpandedFormStore] = useInjectionState(
       if (isNewRow) {
         const { getMeta } = useMetas()
 
+        // Records created from a link field wait for this row to exist (blueprints).
+        const { links, blueprints } = splitLtarBlueprints(ltarState)
+        await validateLtarBlueprints({ meta: meta.value, blueprints, getMeta })
+
         const { missingRequiredColumns, insertObj } = await populateInsertObject({
           meta: meta.value,
-          ltarState,
+          ltarState: links,
           getMeta,
           row: row.value.row,
           throwError: true,
+          allowNullFieldIds,
         })
 
         if (missingRequiredColumns.size) return
 
+        // Defaults are prefilled into a new record, so an empty one was cleared: send it as null,
+        // or the database would put the default back.
+        for (const title of Object.keys(rowDefaultData(meta.value.columns))) {
+          const value = row.value.row[title]
+          if (value === null || value === undefined) insertObj[title] = null
+        }
+
         data = await $api.dbTableRow.create('noco', meta.value.base_id, meta.value.id, {
           ...insertObj,
-          ...(ltarState || {}),
+          ...links,
         })
+
+        // Persist any SmartText (LongText + smartMode) drafts that were staged while
+        // the record was still new — the editor's rowId-keyed backend op couldn't run
+        // until the row existed (#9954). Awaited here so it completes before the form
+        // closes/reloads. Drafts whose flush fails are kept buffered so the SmartText
+        // modal can restore and re-save them instead of the rich content being lost.
+        const smartTextDrafts = row.value.rowMeta?.smartTextDrafts
+        let unflushedSmartTextDrafts: Record<string, Record<string, any> | null> = {}
+        if (smartTextDrafts && Object.keys(smartTextDrafts).length) {
+          const newRowId = extractPkFromRow(data, meta.value.columns as ColumnType[])
+          unflushedSmartTextDrafts = newRowId
+            ? await flushSmartTextDrafts(meta.value, newRowId, smartTextDrafts, data)
+            : smartTextDrafts
+        }
 
         Object.assign(row.value, {
           row: data,
           rowMeta: {
             ...row.value.rowMeta,
             new: false,
+            // The grid's failed-save marker, when the row was opened from it
+            saveError: undefined,
+            // Links were persisted via the create payload — clear the buffer so the
+            // record is no longer flagged as having unsaved relational changes (#14013).
+            ltarState: {},
+            // SmartText drafts have been flushed to the backend — drop the buffer,
+            // keeping only drafts whose flush failed (recovered via the modal).
+            smartTextDrafts: unflushedSmartTextDrafts,
           },
           oldRow: { ...data },
         })
 
-        if (!undo) {
-          const id = extractPkFromRow(data, meta.value?.columns as ColumnType[])
-          const pkData = rowPkData(row.value.row, meta.value?.columns as ColumnType[])
-
-          // TODO remove linked record
-          addUndo({
-            redo: {
-              fn: async (rowData: any) => {
-                await $api.dbTableRow.create('noco', base.value.id as string, meta.value.id, { ...pkData, ...rowData })
-                await loadKanbanData()
-                reloadTrigger?.trigger()
-              },
-              args: [clone(insertObj)],
-            },
-            undo: {
-              fn: async (id: string) => {
-                const res: any = await $api.dbViewRow.delete(
-                  'noco',
-                  meta.value?.base_id ?? (base.value.id as string),
-                  meta.value?.id as string,
-                  activeView.value?.id as string,
-                  encodeURIComponent(id),
-                )
-                if (res.message) {
-                  throw new Error(res.message)
-                }
-
-                await loadKanbanData()
-                reloadTrigger?.trigger()
-              },
-              args: [id],
-            },
-            scope: defineViewScope({ view: activeView.value }),
-          })
-        }
+        await createHeldLtarBlueprints(data, blueprints)
       } else {
         const updateOrInsertObj = [...changedColumns.value].reduce((obj, col) => {
           obj[col] = row.value.row[col]
           return obj
         }, {} as Record<string, any>)
 
-        if (Object.keys(updateOrInsertObj).length) {
+        // SmartText columns are persisted via their own rowId-keyed op below (#10261) —
+        // strip their interim markdown preview from the payload so a failed flush
+        // can't leave the client-derived preview as the stored value.
+        const smartTextDrafts = row.value.rowMeta?.smartTextDrafts ?? {}
+        const hasSmartTextDrafts = Object.values(smartTextDrafts).some(Boolean)
+        for (const [columnId, draft] of Object.entries(smartTextDrafts)) {
+          if (!draft) continue
+          const colTitle = (meta.value.columns as ColumnType[])?.find((c) => c.id === columnId)?.title
+          if (colTitle) delete updateOrInsertObj[colTitle]
+        }
+
+        // Relational fields queue their changes (#14013/#14058) and are persisted here on
+        // save, not on each link/unlink. A record can be "modified" via links alone.
+        const hasLtarChanges = rowStore.hasLtarChanges.value
+
+        // Records left held by a save whose linked-record creation failed.
+        const heldBlueprints = heldLtarBlueprints.value
+        const hasHeldBlueprints = Object.keys(heldBlueprints).length > 0
+        if (hasHeldBlueprints) {
+          const { getMeta } = useMetas()
+          await validateLtarBlueprints({ meta: meta.value, blueprints: heldBlueprints, getMeta })
+        }
+
+        if (Object.keys(updateOrInsertObj).length || hasLtarChanges || hasSmartTextDrafts || hasHeldBlueprints) {
           const id = extractPkFromRow(row.value.row, meta.value.columns as ColumnType[])
 
           if (!id) {
             return message.info(t('msg.info.updateNotAllowedWithoutPK'))
           }
 
-          await $api.dbTableRow.update(
-            NOCO,
-            meta.value.base_id ?? (base.value.id as string),
-            meta.value.id,
-            encodeURIComponent(id),
-            updateOrInsertObj,
-          )
+          // Links whose FK is on this row go in the same UPDATE as the other fields (#9281).
+          const folded = await foldFkOnRowLtarOps({
+            meta: meta.value,
+            queue: rowStore.pendingLtarOps.value,
+            hasOtherFields: Object.keys(updateOrInsertObj).length > 0,
+            getMeta: useMetas().getMeta,
+            readRelatedRecord: (relatedMeta, relatedRowId) =>
+              $api.dbTableRow.read(NOCO, relatedMeta.base_id!, relatedMeta.id!, encodeURIComponent(relatedRowId), {
+                getHiddenColumn: true,
+              }),
+          })
+          Object.assign(updateOrInsertObj, folded.payload)
 
-          if (!undo) {
-            const undoObject = [...changedColumns.value].reduce((obj, col) => {
-              obj[col] = row.value.oldRow[col]
-              return obj
-            }, {} as Record<string, any>)
+          if (Object.keys(updateOrInsertObj).length) {
+            const updatedData = await $api.dbTableRow.update(
+              NOCO,
+              meta.value.base_id ?? (base.value.id as string),
+              meta.value.id,
+              encodeURIComponent(id),
+              updateOrInsertObj,
+            )
 
-            addUndo({
-              redo: {
-                fn: async (id: string, data: Record<string, any>) => {
-                  await $api.dbTableRow.update(NOCO, base.value.id as string, meta.value.id!, encodeURIComponent(id), data)
-                  await loadKanbanData()
+            // If the updated row is now hidden by RLS policy, mark it
+            if (updatedData?.__nc_rls_hidden) {
+              row.value.row.__nc_rls_hidden = true
+            }
 
-                  reloadTrigger?.trigger()
-                },
-                args: [id, clone(updateOrInsertObj)],
-              },
-              undo: {
-                fn: async (id: string, data: Record<string, any>) => {
-                  await $api.dbTableRow.update(NOCO, base.value.id as string, meta.value.id!, encodeURIComponent(id), data)
-                  await loadKanbanData()
-                  reloadTrigger?.trigger()
-                },
-                args: [id, clone(undoObject)],
-              },
-              scope: defineViewScope({ view: activeView.value }),
-            })
+            if (folded.columnIds.length) {
+              // The links are saved: make them the persisted value and drop their queued ops.
+              Object.assign(row.value.row, folded.payload)
+              if (row.value.oldRow) Object.assign(row.value.oldRow, folded.payload, folded.linked)
+              rowStore.pendingLtarOps.value = rowStore.pendingLtarOps.value.filter((o) => !folded.columnIds.includes(o.columnId))
+            }
           }
+
+          // Persist buffered SmartText drafts — deferred to the form's Save (#10261).
+          // Failed flushes stay buffered so the modal can restore and re-save them.
+          if (hasSmartTextDrafts) {
+            const unflushedSmartTextDrafts = await flushSmartTextDrafts(meta.value, id, smartTextDrafts, row.value.row)
+            if (row.value.rowMeta) row.value.rowMeta.smartTextDrafts = unflushedSmartTextDrafts
+          }
+
+          // Persist queued link/unlink changes after the row update.
+          if (hasLtarChanges) {
+            await applyPendingLtarOps()
+          }
+
+          await createHeldLtarBlueprints(row.value.row, heldBlueprints)
 
           if (commentsDrawer.value) {
             await Promise.all([loadComments()])
@@ -466,17 +721,119 @@ const [useProvideExpandedFormStore, useExpandedFormStore] = useInjectionState(
         kanbanClbk(row.value, isNewRow)
       }
 
+      for (const col of changedColumns.value) delete localOnlyChanges.value[col]
       changedColumns.value = new Set()
       $e('a:row-expand:add')
       return data
     }
 
+    /** Columns edited here that someone else also changed since the record was opened. */
+    // Object.keys is tracked by Vue; hasOwnProperty on the proxy is not, which left this list stale.
+    const conflictingColumns = computed(() => {
+      const remote = Object.keys(localOnlyChanges.value)
+      return [...changedColumns.value].filter((col) => remote.includes(col))
+    })
+
+    /** Resolves false when the user declines to overwrite another person's change. */
+    const confirmOverwriteConflicts = () =>
+      new Promise<boolean>((resolve) => {
+        if (!conflictingColumns.value.length) return resolve(true)
+
+        const { showWarningModal } = useNcConfirmModal()
+        showWarningModal({
+          title: t('title.overwriteOthersChanges'),
+          content: t('msg.info.fieldsChangedByOthers', { fields: conflictingColumns.value.join(', ') }),
+          okText: t('labels.saveMine'),
+          showCancelBtn: true,
+          okCallback: async () => resolve(true),
+          cancelCallback: () => resolve(false),
+        })
+      })
+
+    /**
+     * Build the save-failure toast message — same copy used by both modal and panel.
+     * Centralised here so all callers stay in sync if the wording or i18n keys change.
+     */
+    const formatSaveError = async (e: any, isNewRow = rowStore.isNew.value) => {
+      if (!isNewRow && e?.response?.data?.error === NcErrorType.ERR_RECORD_NOT_FOUND) isRecordDeleted.value = true
+
+      // Title + content: the toast clamps the content to 2 lines, so keep the prefix out of it.
+      return {
+        title: isNewRow ? t('msg.error.rowInsertFailed') : t('msg.error.rowUpdateFailed'),
+        content: await extractSdkResponseErrorMsg(e),
+      }
+    }
+
     const clearColumns = () => {
       changedColumns.value = new Set()
+      localOnlyChanges.value = {}
+    }
+
+    // A reload (e.g. after Create & Link) returns persisted links only; keep the relation
+    // edits still queued for Save visible on top of them.
+    const withPendingLtarOps = (record: Record<string, any>) => {
+      const queue = rowStore.pendingLtarOps.value
+      if (!queue.length) return record
+
+      const next = { ...record }
+      for (const columnId of new Set(queue.map((o) => o.columnId))) {
+        const column = (meta.value.columns as ColumnType[] | undefined)?.find((c) => c.id === columnId)
+        if (!column?.title || !(column.title in next)) continue
+
+        const colOptions = column.colOptions as LinkToAnotherRecordType | undefined
+        const relatedMeta = getMetaByKey(colOptions?.fk_related_base_id || meta.value.base_id, colOptions?.fk_related_model_id)
+
+        next[column.title] = resolveDeferredCellValue({
+          queue,
+          columnId,
+          shape: ltarCellShapeOf(column),
+          base: next[column.title],
+          getRelatedRowId: (r) => extractPkFromRow(r, relatedMeta?.columns as ColumnType[]),
+        })
+      }
+      return next
+    }
+
+    /** Takes the other person's value for every field that clashes, and the saved links. */
+    const takeRemoteChanges = async () => {
+      for (const col of conflictingColumns.value) {
+        row.value.row[col] = localOnlyChanges.value[col]
+        changedColumns.value.delete(col)
+        delete localOnlyChanges.value[col]
+      }
+      triggerRef(changedColumns)
+
+      // Link edits wait in a queue until Save and are drawn over the saved links: drop them and re-read the links.
+      rowStore.pendingLtarOps.value = []
+
+      const recordId = extractPkFromRow(row.value.row, meta.value.columns as ColumnType[])
+      if (!recordId || !meta.value?.id) return
+
+      try {
+        const record = await $api.dbTableRow.read(
+          NOCO,
+          ((meta.value?.base_id ?? base?.value?.id) || (sharedView.value?.view as any)?.base_id) as string,
+          meta.value.id as string,
+          encodeURIComponent(recordId),
+          { getHiddenColumn: true },
+        )
+        // A link edit made while the read was in flight is queued again: draw it over the fresh links.
+        const shown = withPendingLtarOps(record)
+        for (const col of (meta.value.columns ?? []) as ColumnType[]) {
+          if (!col.title || !isLinksOrLTAR(col) || !(col.title in record)) continue
+          row.value.row[col.title] = shown[col.title]
+          if (row.value.oldRow) row.value.oldRow[col.title] = record[col.title]
+        }
+      } catch (e: any) {
+        message.error(await extractSdkResponseErrorMsg(e))
+      }
     }
 
     const loadRow = async (rowId?: string, onlyVirtual = false, onlyNewColumns = false) => {
       if (row?.value?.rowMeta?.new || isPublic.value || !meta.value?.id) return
+
+      // Row is hidden by RLS policy — skip read to avoid 404
+      if (row?.value?.row?.__nc_rls_hidden) return
 
       const recordId = rowId ?? extractPkFromRow(row.value.row, meta.value.columns as ColumnType[])
 
@@ -504,6 +861,13 @@ const [useProvideExpandedFormStore, useExpandedFormStore] = useInjectionState(
         }
       }
 
+      // Guard against a non-object response body (e.g. an empty 200/204 yields
+      // "" from the HTTP client). Assigning it to `row.value.row` would later
+      // make cell edits throw `can't assign to property ... not an object` (#9365).
+      if (!record || typeof record !== 'object' || Array.isArray(record)) {
+        record = {}
+      }
+
       try {
         // update only virtual columns value if `onlyVirtual` is true
         if (onlyVirtual) {
@@ -520,9 +884,17 @@ const [useProvideExpandedFormStore, useExpandedFormStore] = useInjectionState(
 
         // update only new/duplicated/renamed columns value if `onlyNewColumns` is true
         if (onlyNewColumns) {
+          const pendingLtarTitles = new Set(
+            rowStore.pendingLtarOps.value.map(
+              (o) => (meta.value.columns as ColumnType[] | undefined)?.find((c) => c.id === o.columnId)?.title,
+            ),
+          )
           record = Object.keys(record).reduce((acc, curr) => {
             if (!Object.prototype.hasOwnProperty.call(row.value.row, curr)) {
               acc[curr] = record[curr]
+            } else if (pendingLtarTitles.has(curr)) {
+              // row.row already has the queued link edits; withPendingLtarOps re-applies them to the saved value.
+              acc[curr] = row.value.oldRow?.[curr] ?? record[curr]
             } else {
               acc[curr] = row.value.row[curr]
             }
@@ -531,7 +903,7 @@ const [useProvideExpandedFormStore, useExpandedFormStore] = useInjectionState(
         }
 
         Object.assign(row.value, {
-          row: record,
+          row: withPendingLtarOps(record),
           oldRow: { ...record },
           rowMeta: {
             ...row.value.rowMeta,
@@ -573,7 +945,7 @@ const [useProvideExpandedFormStore, useExpandedFormStore] = useInjectionState(
         const allAudits = JSON.parse(JSON.stringify(audits.value))
 
         for (const audit of allAudits) {
-          if (audit.op_type !== 'DATA_UPDATE') {
+          if (audit.op_type !== 'DATA_UPDATE' && audit.op_type !== 'DATA_CASCADE_UPDATE') {
             result.push(audit)
             continue
           }
@@ -597,6 +969,8 @@ const [useProvideExpandedFormStore, useExpandedFormStore] = useInjectionState(
               continue
             }
           }
+
+          dropNoopRecordAuditFields(details)
 
           if (Object.values(details.column_meta || {}).length > 0) {
             audit.details = JSON.stringify(details)
@@ -663,6 +1037,7 @@ const [useProvideExpandedFormStore, useExpandedFormStore] = useInjectionState(
               const lastDetails = JSON.parse(last.details)
               if (
                 last.user === current.user &&
+                auditOriginKey(last) === auditOriginKey(current) &&
                 dayjs(current.created_at).diff(dayjs(last.created_at), 'second') <= 30 &&
                 lastDetails.link_field_id === details.link_field_id &&
                 lastDetails.ref_table_title === details.ref_table_title
@@ -692,50 +1067,23 @@ const [useProvideExpandedFormStore, useExpandedFormStore] = useInjectionState(
                 result.push(current)
               }
             }
-          } else if (current.op_type === 'DATA_UPDATE') {
-            const last = result.findLast((it) => it.op_type === 'DATA_UPDATE')
-            if (!last || last.user !== current.user || dayjs(current.created_at).diff(dayjs(last.created_at), 'second') > 30) {
+          } else if (current.op_type === 'DATA_UPDATE' || current.op_type === 'DATA_CASCADE_UPDATE') {
+            const last = result.findLast((it) => it.op_type === current.op_type)
+            if (
+              !last ||
+              last.user !== current.user ||
+              auditOriginKey(last) !== auditOriginKey(current) ||
+              dayjs(current.created_at).diff(dayjs(last.created_at), 'second') > 30
+            ) {
               result.push(current)
               continue
             }
-            const details = JSON.parse(current.details)
             const lastDetails = JSON.parse(last.details)
-            for (const field of Object.values(details.column_meta ?? {}) as any[]) {
-              if (['MultiSelect', 'SingleSelect'].includes(field.type) && lastDetails?.column_meta?.[field?.title]) {
-                lastDetails.data[field.title] = details.data[field.title]
-                for (const option of details.column_meta[field.title]?.options?.choices ?? []) {
-                  if (!lastDetails.column_meta[field.title]?.options.choices.find((it: any) => it.id === option.id)) {
-                    lastDetails.column_meta[field.title].options.choices.push(option)
-                  }
-                }
-                last.details = JSON.stringify(lastDetails)
-                delete details.old_data[field.title]
-                delete details.data[field.title]
-                delete details.column_meta[field.title]
-                current.details = JSON.stringify(details)
-              } else if (lastDetails?.column_meta?.[field?.title] && lastDetails.old_data[field.title]) {
-                lastDetails.data[field.title] = details.data[field.title]
-                last.details = JSON.stringify(lastDetails)
-                delete details.old_data[field.title]
-                delete details.data[field.title]
-                delete details.column_meta[field.title]
-                current.details = JSON.stringify(details)
-              } else if (details?.column_meta?.[field?.title] && !lastDetails?.column_meta?.[field?.title]) {
-                if (!lastDetails.column_meta) lastDetails.column_meta = {}
-                if (!lastDetails.old_data) lastDetails.old_data = {}
-                if (!lastDetails.data) lastDetails.data = {}
-                lastDetails.column_meta[field.title] = details.column_meta[field.title]
-                lastDetails.old_data[field.title] = details.old_data[field.title]
-                lastDetails.data[field.title] = details.data[field.title]
-                last.details = JSON.stringify(lastDetails)
-                delete details.old_data[field.title]
-                delete details.data[field.title]
-                delete details.column_meta[field.title]
-                current.details = JSON.stringify(details)
-              }
-            }
-            if (Object.values(details.column_meta).length > 0) {
-              result.push(current)
+            mergeRecordUpdateAuditDetails(lastDetails, JSON.parse(current.details))
+            if (Object.keys(lastDetails.column_meta).length > 0) {
+              last.details = JSON.stringify(lastDetails)
+            } else {
+              result.splice(result.lastIndexOf(last), 1)
             }
           } else {
             result.push(current)
@@ -752,6 +1100,7 @@ const [useProvideExpandedFormStore, useExpandedFormStore] = useInjectionState(
       const adts = [...consolidatedAudits.value].map((it) => ({
         user: it.user,
         displayName: it.created_display_name,
+        displayNameShort: it.created_display_name_short,
         created_at: it.created_at,
         type: 'audit',
         audit: it,
@@ -761,6 +1110,7 @@ const [useProvideExpandedFormStore, useExpandedFormStore] = useInjectionState(
         ...it,
         user: it.created_by_email,
         displayName: it.created_display_name,
+        displayNameShort: it.created_display_name_short,
         type: 'comment',
       }))
 
@@ -798,8 +1148,14 @@ const [useProvideExpandedFormStore, useExpandedFormStore] = useInjectionState(
           }
 
           activeDataListener.value = $ncSocket.onMessage(
-            `${EventType.DATA_EVENT}:${newMeta.fk_workspace_id}:${newMeta.base_id}:${newMeta.id}`,
-            (data: DataPayload) => {
+            dataEventSubscriptionKey(newMeta, interfaceDataApi),
+            function onDataEvent(data: DataPayload) {
+              // Bulk writes (e.g. a workflow's Update record step) wrap per-row events.
+              if (data.action === 'bulk') {
+                if (Array.isArray(data.rows)) data.rows.forEach(onDataEvent)
+                return
+              }
+
               const { id, action, payload } = data
 
               const activePk = extractPkFromRow(row.value.row, meta.value?.columns as ColumnType[])
@@ -810,17 +1166,23 @@ const [useProvideExpandedFormStore, useExpandedFormStore] = useInjectionState(
                     if (payload) {
                       // Merge payload with local row, but preserve locally changed columns
                       const mergedRow = { ...row.value.row, ...payload }
+                      // oldRow keeps the last server values, so a full-row payload only flags fields it changed
+                      const mergedOldRow = { ...row.value.oldRow, ...payload }
                       for (const col of changedColumns.value) {
                         if (Object.prototype.hasOwnProperty.call(row.value.row, col)) {
                           mergedRow[col] = row.value.row[col]
-                          if (row.value.row[col] !== payload[col]) {
+                          if (!Object.prototype.hasOwnProperty.call(payload, col)) continue
+                          if (deepCompare(row.value.row[col], payload[col])) {
+                            delete localOnlyChanges.value[col]
+                          } else if (!deepCompare(row.value.oldRow?.[col], payload[col])) {
                             localOnlyChanges.value[col] = payload[col]
                           }
                         }
                       }
                       Object.assign(row.value, {
-                        row: mergedRow,
-                        oldRow: { ...mergedRow },
+                        // keep link edits still queued for Save visible on top of the incoming links
+                        row: withPendingLtarOps(mergedRow),
+                        oldRow: mergedOldRow,
                       })
                       // Do NOT clear changedColumns here, as we want to preserve local changes
                     } else {
@@ -830,11 +1192,7 @@ const [useProvideExpandedFormStore, useExpandedFormStore] = useInjectionState(
                     console.error('Failed to update cached row on socket event', e)
                   }
                 } else if (action === 'delete') {
-                  try {
-                    //
-                  } catch (e) {
-                    console.error('Failed to delete cached row on socket event', e)
-                  }
+                  isRecordDeleted.value = true
                 }
               }
             },
@@ -847,12 +1205,23 @@ const [useProvideExpandedFormStore, useExpandedFormStore] = useInjectionState(
 
               if (primaryKey.value && `${id}` === `${primaryKey.value}`) {
                 const commentId = payload.id
+
+                if (action === 'reaction') {
+                  reactions.value = { ...reactions.value, [commentId]: payload.reactions ?? [] }
+                  return
+                }
+
                 const user = baseUsers.value.find((u) => u.id === payload.created_by)
+                const resolvedUser = payload.resolved_by ? baseUsers.value.find((u) => u.id === payload.resolved_by) : undefined
                 const finalPayload = {
                   ...payload,
-                  created_display_name: user?.display_name ?? (user?.email ?? '').split('@')[0],
+                  created_display_name: user?.display_name,
+                  created_display_name_short: extractUserDisplayNameOrEmail(user),
                   created_by_email: user?.email,
                   created_by_meta: user?.meta,
+                  resolved_display_name: resolvedUser?.display_name,
+                  resolved_display_name_short: extractUserDisplayNameOrEmail(resolvedUser),
+                  resolved_by_meta: resolvedUser?.meta,
                 }
 
                 if (action === 'add') {
@@ -873,11 +1242,22 @@ const [useProvideExpandedFormStore, useExpandedFormStore] = useInjectionState(
       { immediate: true },
     )
 
+    const unsubscribeActiveChannels = (): void => {
+      ;[activeDataListener.value, activeCommentListener.value].filter(Boolean).forEach((channel) => {
+        $ncSocket.offMessage(channel!)
+      })
+    }
+
+    onBeforeUnmount(() => {
+      unsubscribeActiveChannels()
+    })
+
     return {
       ...rowStore,
       loadComments,
       deleteComment,
       loadAudits,
+      isAuditEnabled,
       comments,
       audits,
       isAuditLoading,
@@ -887,17 +1267,30 @@ const [useProvideExpandedFormStore, useExpandedFormStore] = useInjectionState(
       hasMoreAudits,
       loadMoreAudits,
       resetAuditPages,
+      loadNewerAudits,
       resolveComment,
       isCommentsLoading,
       saveComment,
+      requestedSidebarFeed,
       isYou,
       commentsDrawer,
       row,
       deleteRowById,
       displayValue,
       save,
+      isSaving,
+      formatSaveError,
       changedColumns,
+      hasLtarChanges: rowStore.hasLtarChanges,
+      heldLtarBlueprints,
+      pendingLtarOps: rowStore.pendingLtarOps,
       localOnlyChanges,
+      takeRemoteChanges,
+      isRecordDeleted,
+      conflictingColumns,
+      confirmOverwriteConflicts,
+      onFieldInput: fieldInputHook.on,
+      notifyFieldInput: fieldInputHook.trigger,
       loadRow,
       primaryKey,
       saveRowAndStay,
@@ -914,7 +1307,10 @@ const [useProvideExpandedFormStore, useExpandedFormStore] = useInjectionState(
   'expanded-form-store',
 )
 
-export { useProvideExpandedFormStore }
+// The non-throw consumer is exported too: hosts that may mount OUTSIDE an
+// expanded form (e.g. the comment typing indicator inside the interface
+// record sidebar) probe for the store and degrade gracefully.
+export { useProvideExpandedFormStore, useExpandedFormStore }
 
 export function useExpandedFormStoreOrThrow() {
   const expandedFormStore = useExpandedFormStore()

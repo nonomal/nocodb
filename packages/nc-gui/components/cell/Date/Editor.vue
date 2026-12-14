@@ -1,6 +1,13 @@
 <script setup lang="ts">
 import dayjs from 'dayjs'
-import { isDateMonthFormat, isSystemColumn } from 'nocodb-sdk'
+import {
+  isDateMonthFormat,
+  isJalaliFormat,
+  isSystemColumn,
+  parseDateWithFormat,
+  parseJalaliToGregorian,
+  parseStoredDate,
+} from 'nocodb-sdk'
 import { parseFlexibleDate } from '~/utils/datetimeUtils'
 
 interface Props {
@@ -18,6 +25,8 @@ const { t } = useI18n()
 const { showNull, isMobileMode } = useGlobal()
 
 const columnMeta = inject(ColumnInj, null)!
+
+const cellAriaLabel = useCellAriaLabel()
 
 const readOnly = inject(ReadonlyInj, ref(false))
 
@@ -45,13 +54,32 @@ const datePickerRef = ref<HTMLInputElement>()
 
 const dateFormat = computed(() => parseProp(columnMeta?.value?.meta)?.date_format ?? 'YYYY-MM-DD')
 
+const isJalali = computed(() => isJalaliFormat(dateFormat.value))
+
 const picker = computed(() => (isDateMonthFormat(dateFormat.value) ? 'month' : ''))
+
+// Parse a user-typed date string into a Gregorian dayjs, honouring the Jalali
+// calendar when the column format is Jalali. Returns null when it can't be parsed.
+function parseTypedDate(str: string): dayjs.Dayjs | null {
+  if (isJalali.value) {
+    const g = parseJalaliToGregorian(str, dateFormat.value)
+    if (!g) return null
+    return dayjs(`${g.y}-${String(g.m).padStart(2, '0')}-${String(g.d).padStart(2, '0')}`)
+  }
+  // parseDateWithFormat also accepts unpadded input (e.g. "5/5/2026" for an
+  // MM/DD/YYYY column) so typing an unpadded date normalizes like a padded one.
+  const parsed = parseDateWithFormat(str, dateFormat.value)
+  return parsed.isValid() ? parsed : null
+}
 
 const isClearedInputMode = ref<boolean>(false)
 
 const open = ref<boolean>(false)
 
 const tempDate = ref<dayjs.Dayjs | undefined>()
+
+// Typed text that doesn't parse (e.g. 2023-02-30); Enter keeps the stored value.
+const isTypedInvalid = ref(false)
 
 const canvasCellEventData = inject(CanvasCellEventDataInj, reactive<CanvasCellEventDataInjType>({}))
 
@@ -71,9 +99,9 @@ const localState = computed({
       return undefined
     }
 
-    const format = picker.value === 'month' ? dateFormat : 'YYYY-MM-DD'
-
-    const value = dayjs(/^\d+$/.test(modelValue) ? +modelValue : modelValue, format)
+    // Stored values are always Gregorian ISO; parse them as Gregorian even for
+    // Jalali columns (the Jalali conversion happens at display/format time).
+    const value = parseStoredDate(modelValue)
 
     return value
   },
@@ -90,7 +118,7 @@ const savingValue = ref()
 
 function saveChanges(val?: dayjs.Dayjs) {
   if (!val) {
-    if (savingValue.value === val) {
+    if (savingValue.value === val && !ncIsUndefined(val)) {
       return
     }
 
@@ -100,8 +128,10 @@ function saveChanges(val?: dayjs.Dayjs) {
   }
 
   if (picker.value === 'month') {
-    // reset day to 1st
-    val = dayjs(val).date(1)
+    // reset day to the 1st of the month — in Jalali space for Jalali columns.
+    // The Gregorian 1st usually falls inside the *previous* Jalali month, so
+    // dayjs(val).date(1) would silently store the wrong month for Jalali.
+    val = isJalali.value ? jalaliStartOfMonth(dayjs(val)) : dayjs(val).date(1)
   }
 
   if (val.isValid()) {
@@ -124,13 +154,19 @@ watchEffect(() => {
 
 const handleUpdateValue = (e: Event, save = false, valueToSave?: dayjs.Dayjs) => {
   const targetValue = valueToSave || (e.target as HTMLInputElement).value
+  isTypedInvalid.value = false
+
   if (!targetValue) {
     tempDate.value = undefined
     return
   }
-  const value = dayjs(targetValue, dateFormat.value)
+  const value = typeof targetValue === 'string' ? parseTypedDate(targetValue) : dayjs(targetValue, dateFormat.value)
 
-  if (value.isValid()) {
+  isTypedInvalid.value = !value?.isValid()
+  // Drop the date an earlier keystroke parsed to, so unmount doesn't save it.
+  if (isTypedInvalid.value) tempDate.value = localState.value
+
+  if (value?.isValid()) {
     tempDate.value = value
 
     if (save) {
@@ -150,7 +186,7 @@ onClickOutside(datePickerRef, (e) => {
 
 const onBlur = (e) => {
   const value = (e?.target as HTMLInputElement)?.value
-  if (value && dayjs(value, dateFormat.value).isValid()) {
+  if (value && parseTypedDate(value)?.isValid()) {
     handleUpdateValue(e, true)
   }
 
@@ -218,6 +254,12 @@ const cellClickHandler = () => {
   open.value = active.value || editable.value
 }
 
+onBeforeUnmount(() => {
+  if (tempDate.value && tempDate.value.isValid() && !localState.value?.isSame(tempDate.value)) {
+    saveChanges(tempDate.value)
+  }
+})
+
 onMounted(() => {
   cellClickHook?.on(cellClickHandler)
 })
@@ -244,7 +286,13 @@ const handleKeydown = (e: KeyboardEvent, _open?: boolean) => {
       if (isSurveyForm.value) {
         e.stopPropagation()
       }
-      localState.value = tempDate.value
+      if (isTypedInvalid.value) {
+        isTypedInvalid.value = false
+        isClearedInputMode.value = false
+        ;(e.target as HTMLInputElement).value = localState.value?.format(dateFormat.value) ?? ''
+      } else {
+        localState.value = tempDate.value ?? dayjs(new Date())
+      }
       open.value = !_open
 
       if (!open.value) {
@@ -274,6 +322,10 @@ const handleKeydown = (e: KeyboardEvent, _open?: boolean) => {
       return
 
     case 'Tab':
+      // Closing re-renders the input with the stored value before blur runs, so commit typed text here
+      if ((e.target as HTMLInputElement).value !== (localState.value?.format(dateFormat.value) ?? '')) {
+        handleUpdateValue(e, true)
+      }
       open.value = false
       if (isGrid.value) {
         editable.value = false
@@ -366,6 +418,7 @@ onMounted(() => {
       <input
         v-if="!rawReadOnly"
         ref="datePickerRef"
+        :aria-label="cellAriaLabel"
         type="text"
         :value="localState?.format(dateFormat) ?? ''"
         :placeholder="placeholder"
@@ -398,6 +451,7 @@ onMounted(() => {
           v-model:page-date="tempDate"
           v-model:selected-date="localState"
           :is-open="isOpen"
+          :is-jalali="isJalali"
           type="month"
           size="medium"
           :show-current-date-option="showCurrentDateOption"
@@ -407,6 +461,7 @@ onMounted(() => {
           v-else
           v-model:page-date="tempDate"
           :is-open="isOpen"
+          :is-jalali="isJalali"
           :selected-date="localState"
           type="date"
           size="medium"

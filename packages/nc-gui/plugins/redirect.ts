@@ -2,6 +2,32 @@ const isFullUrl = (url: string) => {
   return /^(https?:)?\/\//.test(url)
 }
 
+// `localStorage` is null in some embedded webviews / privacy modes — a direct
+// access there crashes this top-level watch. Mirrors the auth middleware helpers.
+const safeStorage = {
+  get(key: string) {
+    try {
+      return localStorage?.getItem(key) ?? null
+    } catch {
+      return null
+    }
+  },
+  set(key: string, value: string) {
+    try {
+      localStorage?.setItem(key, value)
+    } catch {
+      // storage unavailable — non-critical
+    }
+  },
+  remove(key: string) {
+    try {
+      localStorage?.removeItem(key)
+    } catch {
+      // storage unavailable — non-critical
+    }
+  },
+}
+
 // this plugin is used to redirect user to the page they were trying to access before they were redirected to the login page
 export default defineNuxtPlugin(function (nuxtApp) {
   const isTokenUpdatedTab = useState('isTokenUpdatedTab', () => false)
@@ -14,7 +40,7 @@ export default defineNuxtPlugin(function (nuxtApp) {
     () => route.value.query?.continueAfterSignIn,
     (continueAfterSignIn) => {
       if (continueAfterSignIn) {
-        localStorage.setItem('continueAfterSignIn', continueAfterSignIn as string)
+        safeStorage.set('continueAfterSignIn', continueAfterSignIn as string)
       }
     },
     {
@@ -24,30 +50,43 @@ export default defineNuxtPlugin(function (nuxtApp) {
 
   // put inside app:created hook to ensure global state is available
   nuxtApp.hooks.hook('app:created', () => {
-    const { token } = useGlobal()
+    const { realToken, signedInReal } = useGlobal()
+    // Unmasked token: the masked one flips '' <-> stored token between shared views and /signin, which looped the redirect.
     watch(
-      () => token.value ?? (nuxtApp.$state as ReturnType<typeof useGlobal>)?.token?.value,
+      () => realToken.value,
       async (newToken, oldToken) => {
         try {
-          // if token updated redirect if one of the following condition matches,
+          // if a valid token was set, redirect if one of the following condition matches,
           // 1. `continueAfterSignIn` query param is present in the url
           // 2. If signin happened in current tab which can be detected by `isTokenUpdatedTab` flag
-          if (newToken && newToken !== oldToken && (isTokenUpdatedTab.value || route.value.query?.continueAfterSignIn)) {
+          if (
+            newToken &&
+            newToken !== oldToken &&
+            signedInReal.value &&
+            (isTokenUpdatedTab.value || route.value.query?.continueAfterSignIn)
+          ) {
             try {
+              // prevent redirect to full url (outside domain)
+              const getNavigateTo = (continueAfterSignIn: string) => {
+                return isFullUrl(continueAfterSignIn) ? '/' : continueAfterSignIn
+              }
               if (route.value.query?.continueAfterSignIn) {
-                await navigateTo(route.value.query.continueAfterSignIn as string, {
-                  external: isFullUrl(route.value.query.continueAfterSignIn as string),
+                const target = getNavigateTo(route.value.query.continueAfterSignIn as string)
+                await navigateTo(target, {
+                  external: false,
+                  replace: true,
                 })
               } else {
-                const continueAfterSignIn = localStorage.getItem('continueAfterSignIn')
+                const continueAfterSignIn = safeStorage.get('continueAfterSignIn')
                 if (continueAfterSignIn) {
-                  await navigateTo(continueAfterSignIn, {
-                    external: isFullUrl(continueAfterSignIn),
+                  await navigateTo(getNavigateTo(continueAfterSignIn), {
+                    external: false,
+                    replace: true,
                   })
                 }
               }
             } finally {
-              localStorage.removeItem('continueAfterSignIn')
+              safeStorage.remove('continueAfterSignIn')
               isTokenUpdatedTab.value = false
             }
           }

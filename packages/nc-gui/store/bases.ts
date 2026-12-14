@@ -1,8 +1,9 @@
 import { acceptHMRUpdate, defineStore } from 'pinia'
-import type { BaseType, OracleUi, ProjectUserReqType, RequestParams, SourceType } from 'nocodb-sdk'
+import type { BaseType, ProjectUserReqType, RequestParams, SourceType } from 'nocodb-sdk'
 import { SqlUiFactory } from 'nocodb-sdk'
 import { isString } from '@vue/shared'
 import type Record from '~icons/*'
+import { extensionUserPrefsManager } from '~/helpers/extensionUserPrefsManager'
 
 // todo: merge with base store
 export const useBases = defineStore('basesStore', () => {
@@ -12,9 +13,11 @@ export const useBases = defineStore('basesStore', () => {
 
   const { loadRoles } = useRoles()
 
-  const { isUIAllowed } = useRoles()
+  const baseCreateMode = ref<NcBaseCreateMode | null>(null)
 
   const baseRoles = ref<Record<string, any>>({})
+
+  const workspaceBasesMap = ref<Map<string, Map<string, NcProject>>>(new Map())
 
   const bases = ref<Map<string, NcProject>>(new Map())
 
@@ -39,8 +42,6 @@ export const useBases = defineStore('basesStore', () => {
     return route.value.params.baseId as string | undefined
   })
 
-  const showProjectList = ref<boolean>(route.value.params.typeOrId === 'base' ? false : !route.value.params.baseId)
-
   const baseHomeSearchQuery = ref<string>('')
 
   const openedProject = computed(() => (activeProjectId.value ? bases.value.get(activeProjectId.value) : undefined))
@@ -55,6 +56,13 @@ export const useBases = defineStore('basesStore', () => {
     }
 
     return basesMap
+  })
+
+  const resolvedProject = computed(() => {
+    if (openedProject.value) return openedProject.value
+
+    const lastVisitedBaseId = ncLastVisitedBase().get()
+    return basesList.value?.find((b) => b.id === lastVisitedBaseId) || basesList.value?.[0]
   })
 
   const isDataSourceLimitReached = computed(() => Number(openedProject.value?.sources?.length) > 9)
@@ -89,6 +97,7 @@ export const useBases = defineStore('basesStore', () => {
 
     return {
       users: response.users.list,
+      app: response.users.app,
       totalRows,
     }
   }
@@ -133,7 +142,7 @@ export const useBases = defineStore('basesStore', () => {
         bases.value.set(base.id!, {
           ...(bases.value.get(base.id!) || {}),
           ...base,
-          sources: [...(base.sources ?? bases.value.get(base.id!)?.sources ?? [])],
+          sources: withDefaultSourceFirst(base.sources ?? bases.value.get(base.id!)?.sources),
           isExpanded: true,
           isLoading: false,
         })
@@ -176,7 +185,8 @@ export const useBases = defineStore('basesStore', () => {
         return acc
       }, new Map())
 
-      await updateIfBaseOrderIsNullOrDuplicate()
+      // Set only on success, so its presence means the workspace's list is complete.
+      workspaceBasesMap.value.set(activeWorkspace?.id ?? workspace?.id, new Map(bases.value))
 
       return _projects
     } catch (e: any) {
@@ -195,8 +205,6 @@ export const useBases = defineStore('basesStore', () => {
     if (!base) return false
 
     return tableStore.baseTables.get(baseId)!.length === 0
-
-    return false
   }
 
   function isProjectPopulated(baseId: string) {
@@ -204,6 +212,11 @@ export const useBases = defineStore('basesStore', () => {
     if (!base) return false
 
     return !!(base.sources?.length && tableStore.baseTables.get(baseId))
+  }
+
+  function setProjectsLoaded() {
+    isProjectsLoading.value = false
+    isProjectsLoaded.value = true
   }
 
   // actions
@@ -229,6 +242,10 @@ export const useBases = defineStore('basesStore', () => {
         // isLoading is managed by Sidebar
         isLoading: existingProject.isLoading,
         meta: { ...parseProp(existingProject.meta), ...parseProp(_project.meta) },
+        // `_project.sources` arrives in raw `order` and would otherwise overwrite
+        // the normalised list — every `loadProject(id, true)` after a source
+        // mutation would undo it.
+        sources: withDefaultSourceFirst(_project.sources ?? existingProject.sources),
       }
 
       bases.value.set(baseId, base)
@@ -249,7 +266,7 @@ export const useBases = defineStore('basesStore', () => {
         break
       }
     }
-    return sqlUi as Exclude<ReturnType<(typeof SqlUiFactory)['create']>, typeof OracleUi>
+    return sqlUi
   }
 
   const updateProject = async (baseId: string, baseUpdatePayload: BaseType) => {
@@ -295,7 +312,7 @@ export const useBases = defineStore('basesStore', () => {
     await api.base.delete(baseId)
     bases.value.delete(baseId)
     tableStore.baseTables.delete(baseId)
-
+    extensionUserPrefsManager.deleteBase(baseId)
     await loadProjects()
   }
 
@@ -340,51 +357,13 @@ export const useBases = defineStore('basesStore', () => {
     })
   }
 
-  async function updateIfBaseOrderIsNullOrDuplicate() {
-    if (!isUIAllowed('baseReorder')) return
-
-    const basesArray = Array.from(bases.value.values())
-
-    const baseOrderSet = new Set()
-    let hasNullOrDuplicates = false
-
-    // Check if basesArray contains null or duplicate order
-    for (const base of basesArray) {
-      if (base.order === null || baseOrderSet.has(base.order)) {
-        hasNullOrDuplicates = true
-        break
-      }
-      baseOrderSet.add(base.order)
-    }
-
-    if (!hasNullOrDuplicates) return
-
-    // update the local state and return updated bases payload
-    const updatedBasesOrder = basesArray.map((base, i) => {
-      bases.value.set(base.id!, { ...base, order: i + 1 })
-
-      return {
-        id: base.id,
-        order: i + 1,
-      }
+  // A store has no component of its own: only hook when created inside one.
+  if (getCurrentInstance())
+    onMounted(() => {
+      if (!activeProjectId.value) return
+      if (isProjectPopulated(activeProjectId.value)) return
+      loadProject(activeProjectId.value)
     })
-
-    try {
-      await Promise.all(
-        updatedBasesOrder.map(async (base) => {
-          await api.base.update(base.id!, { order: base.order })
-        }),
-      )
-    } catch (e: any) {
-      message.error(await extractSdkResponseErrorMsg(e))
-    }
-  }
-
-  onMounted(() => {
-    if (!activeProjectId.value) return
-    if (isProjectPopulated(activeProjectId.value)) return
-    loadProject(activeProjectId.value)
-  })
 
   const navigateToFirstProjectOrHome = async () => {
     // if active base id is deleted, navigate to first base or home page
@@ -401,35 +380,6 @@ export const useBases = defineStore('basesStore', () => {
     },
   )
 
-  /**
-   * Will have to show base home page sidebar if any base/table/view/script is active
-   */
-  watch(
-    [() => route.value.params.baseId, () => route.value.params.viewId, () => route.value.params.viewTitle],
-    ([newBaseId, newTableId, newViewId], [oldBaseId, oldTableId, oldViewId]) => {
-      const shouldShowProjectList = !(
-        (newBaseId && newBaseId !== oldBaseId) ||
-        newTableId !== oldTableId ||
-        newViewId !== oldViewId
-      )
-
-      if (showProjectList.value === shouldShowProjectList) return
-
-      showProjectList.value = shouldShowProjectList
-    },
-  )
-
-  watch([() => basesList.value.length, () => isProjectsLoaded.value], ([baseListLength, newIsProjectsLoaded]) => {
-    /**
-     * Use case:
-     * If project list is empty and showProjectList is false,
-     * then we have to show project list else it will stuck in loading state (blank sidebar state)
-     */
-    if (baseListLength || !newIsProjectsLoaded || showProjectList.value) return
-
-    showProjectList.value = true
-  })
-
   watch(activeProjectId, () => {
     ncLastVisitedBase().set(activeProjectId.value)
   })
@@ -438,7 +388,27 @@ export const useBases = defineStore('basesStore', () => {
     // this is a placeholder function
   }
 
+  /**
+   * Teams section start here
+   */
+  const isLoadingBaseTeams = ref(true)
+
+  const basesTeams = ref<Map<string, Record<string, any>[]>>(new Map())
+
+  const getBaseTeams = async (..._args: any[]) => {}
+
+  const baseTeamList = async (..._args: any[]) => {}
+  const baseTeamGet = async (..._args: any[]) => {}
+  const baseTeamAdd = async (..._args: any[]) => {}
+  const baseTeamUpdate = async (..._args: any[]) => {}
+  const baseTeamRemove = async (..._args: any[]) => {}
+
+  /**
+   * Teams section end here
+   */
+
   return {
+    baseCreateMode,
     bases,
     basesList,
     loadProjects,
@@ -455,6 +425,7 @@ export const useBases = defineStore('basesStore', () => {
     isProjectPopulated,
     isProjectsLoading,
     isProjectsLoaded,
+    setProjectsLoaded,
     activeProjectId,
     openedProject,
     openedProjectBasesMap,
@@ -468,10 +439,21 @@ export const useBases = defineStore('basesStore', () => {
     basesUser,
     clearBasesUser,
     isDataSourceLimitReached,
-    showProjectList,
     baseHomeSearchQuery,
     getBaseRoles,
     baseRoles,
+    workspaceBasesMap,
+
+    // Base Teams
+    isLoadingBaseTeams,
+    basesTeams,
+    getBaseTeams,
+    baseTeamList,
+    baseTeamGet,
+    baseTeamAdd,
+    baseTeamUpdate,
+    baseTeamRemove,
+    resolvedProject,
   }
 })
 

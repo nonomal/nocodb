@@ -2,6 +2,7 @@
 import {
   type ColumnType,
   type TableType,
+  UITypes,
   type ViewType,
   isCreatedOrLastModifiedTimeCol,
   isLinksOrLTAR,
@@ -16,6 +17,8 @@ const props = defineProps<{
   fields: string[]
   data: Row[]
   records: Row[]
+  /** Button fields render as real buttons and overflow the fixed row height. */
+  hideButtonFields?: boolean
 }>()
 
 const emits = defineEmits<{
@@ -24,27 +27,31 @@ const emits = defineEmits<{
 
 const { meta, viewMeta, where, records, fields: propsFields } = toRefs(props)
 
-const pv = computed(() => (meta.value.columns ?? []).find((c) => c.pv))
+const pv = computed(() => (meta.value?.columns ?? []).find((c) => c.pv))
 useProvideSmartsheetLtarHelpers(meta)
 
 const { isMobileMode } = useGlobal()
 
 const { getValidSearchQueryForColumn } = useFieldQuery()
 
-const _fields = computedInject(FieldsInj, (_fields) => {
+const _fields = computed<ColumnType[]>(() => {
   const conditionToCheck = (col: ColumnType) =>
-    !isSystemColumn(col) && !isPrimary(col) && !isLinksOrLTAR(col) && !isCreatedOrLastModifiedTimeCol(col)
+    !isSystemColumn(col) &&
+    !isPrimary(col) &&
+    !isLinksOrLTAR(col) &&
+    !isCreatedOrLastModifiedTimeCol(col) &&
+    !(props.hideButtonFields && col.uidt === UITypes.Button)
 
   if (propsFields.value?.length) {
-    return (meta.value.columns ?? []).filter((col) => propsFields.value.includes(col.title!) && conditionToCheck(col))
+    return (meta.value?.columns ?? []).filter((col) => propsFields.value.includes(col.title!) && conditionToCheck(col))
   }
 
-  return (meta.value.columns ?? [])
+  return (meta.value?.columns ?? [])
     .filter((col) => conditionToCheck(col))
     .sort((a, b) => {
       return (a.meta?.defaultViewColOrder ?? Infinity) - (b.meta?.defaultViewColOrder ?? Infinity)
     })
-}) as ComputedRef<ColumnType[]>
+})
 
 const fieldsToDisplay = computed(() => _fields.value.slice(0, isMobileMode.value ? 1 : 3))
 
@@ -167,11 +174,17 @@ const updateVisibleRows = async () => {
   clearCache(Math.max(0, start - BUFFER_SIZE), Math.min(totalRows.value, end + BUFFER_SIZE))
 }
 
+// Refs stay null after unmount, so an unguarded retry below would loop forever.
+let isUnmounted = false
+onUnmounted(() => {
+  isUnmounted = true
+})
+
 const calculateSlices = () => {
   // if the scrollWrapper is not rendered yet
   if (!scrollWrapper.value) {
     // try again until the grid is rendered
-    setTimeout(calculateSlices, 50)
+    if (!isUnmounted) setTimeout(calculateSlices, 50)
     return
   }
 
@@ -303,7 +316,10 @@ defineExpose({
 </script>
 
 <template>
-  <div v-if="where && !visibleRows.length" class="px-2 py-6 pt-24 text-gray-500 flex flex-col items-center gap-6 text-center">
+  <div
+    v-if="where && !visibleRows.length"
+    class="px-2 py-6 pt-24 text-nc-content-gray-muted flex flex-col items-center gap-6 text-center"
+  >
     <img src="~assets/img/placeholder/no-search-result-found.png" class="!w-[164px] flex-none" alt="No search results found" />
 
     {{ $t('title.noResultsMatchedYourSearch') }}

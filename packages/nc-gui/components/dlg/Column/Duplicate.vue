@@ -15,6 +15,8 @@ const dialogShow = useVModel(props, 'modelValue', emit)
 
 const { $e, $poller } = useNuxtApp()
 
+const { t } = useI18n()
+
 const { activeTable: _activeTable } = storeToRefs(useTablesStore())
 
 const reloadDataHook = inject(ReloadViewDataHookInj)
@@ -39,9 +41,9 @@ const optionsToExclude = computed(() => {
 const isLoading = ref(false)
 
 const reloadTable = async () => {
-  await getMeta(meta!.value!.id!, true)
+  await getMeta({ baseId: meta!.value!.base_id, tableIdOrTitle: meta!.value!.id!, force: true })
   eventBus.emit(SmartsheetStoreEvents.FIELD_RELOAD)
-  reloadDataHook?.trigger()
+  reloadDataHook?.trigger({ shouldShowLoading: false, inPlace: true })
 }
 
 const _duplicate = async () => {
@@ -68,6 +70,9 @@ const _duplicate = async () => {
         if (data.status !== 'close') {
           if (data.status === JobStatus.COMPLETED) {
             reloadTable()
+            if (data.data?.result?.droppedAttachments) {
+              message.warning(t('msg.warning.attachmentsNotCopied', { count: data.data.result.droppedAttachments }))
+            }
             isLoading.value = false
             dialogShow.value = false
           } else if (data.status === JobStatus.FAILED) {
@@ -134,7 +139,9 @@ defineExpose({
       <NcButton v-if="!isLoading" key="back" type="secondary" size="small" @click="dialogShow = false">
         {{ $t('general.cancel') }}
       </NcButton>
-      <NcButton key="submit" type="primary" size="small" :loading="isLoading" @click="_duplicate"> Duplicate Field </NcButton>
+      <NcButton key="submit" type="primary" size="small" :loading="isLoading" @click="_duplicate">
+        {{ $t('labels.duplicateField') }}
+      </NcButton>
     </div>
   </GeneralModal>
 </template>

@@ -1,7 +1,7 @@
 import type { Ref } from 'vue'
 import type { RuleObject } from 'ant-design-vue/es/form'
 import type { ColumnType, FilterType, FormType, TableType, ViewType } from 'nocodb-sdk'
-import { RelationTypes, UITypes, isLinksOrLTAR } from 'nocodb-sdk'
+import { RelationTypes, UITypes, groupFormColumnsByRow, isLinksOrLTAR } from 'nocodb-sdk'
 import type { ValidateInfo } from 'ant-design-vue/es/form/useForm'
 
 const useForm = Form.useForm
@@ -18,6 +18,10 @@ const [useProvideFormViewStore, useFormViewStore] = useInjectionState(
 
     const { t } = useI18n()
 
+    const { appInfo } = useGlobal()
+
+    const baseStore = useBase()
+
     const { isMysql } = useBase()
 
     const { getMeta } = useMetas()
@@ -32,8 +36,11 @@ const [useProvideFormViewStore, useFormViewStore] = useInjectionState(
 
     const localColumns = ref<Record<string, any>[]>([])
 
+    // Condition sources = rendered form columns + resolvable Lookup columns (see
+    // buildFormConditionSourceColumns). The rendered form (`localColumns`/`visibleColumns`)
+    // is unchanged — lookups are only added to this map, used for "Show on conditions".
     const localColumnsMapByFkColumnId = computed(() => {
-      return localColumns.value.reduce((acc, c) => {
+      return buildFormConditionSourceColumns(localColumns.value, _meta.value?.columns).reduce((acc, c) => {
         acc[c.fk_column_id] = c
 
         return acc
@@ -48,12 +55,16 @@ const [useProvideFormViewStore, useFormViewStore] = useInjectionState(
         formState: formState.value,
         isMysql,
         getMeta,
+        baseId: baseStore.baseId,
       })
     })
 
     const visibleColumns = computed(() =>
       localColumns.value.filter((f) => f.show).sort((a, b) => (a.order ?? Infinity) - (b.order ?? Infinity)),
     )
+
+    const rows = computed(() => groupFormColumnsByRow(visibleColumns.value))
+
     const activeField = computed(() => visibleColumns.value.find((c) => c.id === activeRow.value) || null)
 
     const activeColumn = computed(() => {
@@ -113,7 +124,11 @@ const [useProvideFormViewStore, useFormViewStore] = useInjectionState(
           },
         ]
 
-        const additionalRules = extractFieldValidator(parseProp(column.meta).validators ?? [], column)
+        const additionalRules = extractFieldValidator(
+          parseProp(column.meta).validators ?? [],
+          column,
+          appInfo.value.ncMaxTextLength,
+        )
         rules = [...rules, ...additionalRules]
 
         if (rules.length) {
@@ -179,17 +194,51 @@ const [useProvideFormViewStore, useFormViewStore] = useInjectionState(
       { maxWait: 2000 },
     )
 
-    const updateColMeta = useDebounceFn(async (col: Record<string, any>) => {
-      if (col.id && isEditable) {
+    const saveColMeta = async (col: Record<string, any>) => {
+      if (col?.id && isEditable) {
         validateActiveField(col)
 
         try {
-          await $api.dbView.formColumnUpdate(col.id, col)
+          await $api.internal.postOperation(
+            viewMeta.value!.fk_workspace_id!,
+            viewMeta.value!.base_id!,
+            { operation: 'formColumnUpdate', formColumnId: col.id },
+            pickFormColumnUpdateBody(col),
+          )
         } catch (e: any) {
           message.error(await extractSdkResponseErrorMsg(e))
         }
       }
-    }, 250)
+    }
+
+    // Debounced per column: a shared debounce let an edit on the next field drop this one's pending save.
+    const colMetaSavers = new Map<string, typeof saveColMeta>()
+
+    const updateColMeta = (col: Record<string, any>) => {
+      if (!col?.id) return
+      let save = colMetaSavers.get(col.id)
+      if (!save) {
+        save = useDebounceFn(saveColMeta, 250)
+        colMetaSavers.set(col.id, save)
+      }
+      return save(col)
+    }
+
+    /**
+     * Atomically re-layout multiple form columns after a drag-drop reflow.
+     * Each update carries the new `row_id` and/or `order` for a column.
+     * Throws on API failure so callers can roll back optimistic UI state.
+     */
+    async function bulkUpdateColumns(updates: Array<{ id: string; row_id?: string | null; order?: number }>) {
+      if (!isEditable || !updates.length || !viewMeta.value?.id) return
+
+      await $api.internal.postOperation(
+        viewMeta.value.fk_workspace_id!,
+        viewMeta.value.base_id!,
+        { operation: 'formColumnBulkUpdate', viewId: viewMeta.value.id },
+        { updates },
+      )
+    }
 
     function isRequired(_columnObj: Record<string, any>, required = false) {
       let columnObj = _columnObj
@@ -205,11 +254,18 @@ const [useProvideFormViewStore, useFormViewStore] = useInjectionState(
     const loadAllviewFilters = async () => {
       if (!viewMeta.value?.id) return
       try {
-        const formViewFilters = (await $api.dbTableFilter.read(viewMeta.value.id, { includeAllFilters: true })).list || []
+        const formViewFilters =
+          (
+            await $api.internal.getOperation(viewMeta.value!.fk_workspace_id!, viewMeta.value!.base_id!, {
+              operation: 'filterList',
+              viewId: viewMeta.value.id,
+              includeAllFilters: true,
+            })
+          ).list || []
 
         if (!formViewFilters.length) return
 
-        const formFilter = new FormFilters({ data: formViewFilters })
+        const formFilter = new FormFilters({ data: formViewFilters, baseId: viewMeta.value.base_id })
 
         const allFilters = formFilter.getNestedGroupedFilters()
 
@@ -228,12 +284,14 @@ const [useProvideFormViewStore, useFormViewStore] = useInjectionState(
       formState,
       localColumns,
       visibleColumns,
+      rows,
       activeRow,
       activeField,
       activeColumn,
       isRequired,
       updateView,
       updateColMeta,
+      bulkUpdateColumns,
       validate,
       validateInfos,
       clearValidate,

@@ -1,17 +1,25 @@
 <script lang="ts" setup>
 import { useTitle } from '@vueuse/core'
 
-const { isUIAllowed } = useRoles()
-
-const { hideSidebar } = storeToRefs(useSidebarStore())
+const { isUIAllowed, workspaceRoles } = useRoles()
 
 const workspaceStore = useWorkspace()
 
 const { loadRoles } = useRoles()
+
 const { activeWorkspace: _activeWorkspace } = storeToRefs(workspaceStore)
 const { loadCollaborators } = workspaceStore
 
 const { isFromIntegrationPage, integrationPaginationData, activeViewTab, loadIntegrations } = useProvideIntegrationViewStore()
+
+// Non-managers never see the catalog tab — land them on Connections instead
+// of a blank pane. Enforced only after workspace roles resolve.
+watchEffect(() => {
+  if (!Object.keys(workspaceRoles.value ?? {}).length) return
+  if (!isUIAllowed('integrationManage') && activeViewTab.value !== 'connections') {
+    activeViewTab.value = 'connections'
+  }
+})
 
 const currentWorkspace = computedAsync(async () => {
   await loadRoles(undefined, {}, _activeWorkspace.value?.id)
@@ -33,8 +41,6 @@ watch(
 )
 
 onMounted(() => {
-  hideSidebar.value = true
-
   isFromIntegrationPage.value = true
 
   until(() => currentWorkspace.value?.id)
@@ -46,8 +52,6 @@ onMounted(() => {
 
 onBeforeMount(() => {
   isFromIntegrationPage.value = false
-
-  hideSidebar.value = false
 })
 </script>
 
@@ -64,11 +68,12 @@ onBeforeMount(() => {
         </h1>
       </div>
     </div>
+
     <NcTabs v-model:active-key="activeViewTab">
       <template #leftExtra>
         <div class="w-3"></div>
       </template>
-      <template v-if="isUIAllowed('workspaceIntegrations')">
+      <template v-if="isUIAllowed('integrationManage')">
         <a-tab-pane key="integrations" class="w-full">
           <template #tab>
             <div class="tab-title" data-testid="nc-workspace-settings-tab-integrations">
@@ -99,7 +104,7 @@ onBeforeMount(() => {
               </div>
             </div>
           </template>
-          <div class="h-[calc(100vh-92px)] p-6">
+          <div class="px-6 h-[calc(100vh-92px)]">
             <WorkspaceIntegrationsConnectionsTab />
           </div>
         </a-tab-pane>
@@ -123,7 +128,7 @@ onBeforeMount(() => {
   @apply !pl-0;
 }
 :deep(.ant-tabs-tab) {
-  @apply pt-2 pb-3;
+  @apply pt-1.5 pb-2;
 }
 
 .ant-tabs-content-top {

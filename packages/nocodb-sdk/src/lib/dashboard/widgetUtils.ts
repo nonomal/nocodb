@@ -5,16 +5,40 @@ import {
   WidgetType,
   WidgetTypes,
 } from '.';
+import { DEFAULT_FUNNEL_POPULATION, defaultFunnelStageColumn } from './charts';
+import { ColumnType } from '~/lib/Api';
+import UITypes from '~/lib/UITypes';
+import { isSystemColumn } from '~/lib/helperFunctions';
+import { AllAggregations } from '~/lib/aggregationHelper';
 import {
-  AllAggregations,
-  ColumnType,
   isBarcode,
-  isButton,
   isLookup,
   isQrCode,
-  isSystemColumn,
-  UITypes,
-} from '~/lib';
+} from '~/lib/columnHelper/utils/virtualCell';
+import { isButton } from '~/lib/columnHelper/utils/cell';
+
+/** Initial grid dimensions for a new widget of this type. */
+export function getDefaultWidgetDimensions(widgetType: WidgetTypes): {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+} {
+  // A switch, not a module-scope map: `WidgetTypes` comes from a circular
+  // import and is undefined while this module evaluates.
+  switch (widgetType) {
+    case WidgetTypes.METRIC:
+      return { x: 0, y: 0, w: 1, h: 2 };
+    case WidgetTypes.IFRAME:
+      return { x: 0, y: 0, w: 2, h: 4 };
+    case WidgetTypes.TEXT:
+      return { x: 0, y: 0, w: 2, h: 1 };
+    case WidgetTypes.GAUGE:
+      return { x: 0, y: 0, w: 2, h: 3 };
+    default:
+      return { x: 0, y: 0, w: 2, h: 5 };
+  }
+}
 
 export const calculateNextPosition = (
   existingWidgets: WidgetType[],
@@ -38,6 +62,8 @@ export const calculateNextPosition = (
 
   // Build the occupation map
   for (const widget of existingWidgets) {
+    // widgets created over the API before positions were defaulted have none
+    if (!widget.position) continue;
     const { x, y, w, h } = widget.position;
     const endY = y + h;
     maxY = Math.max(maxY, endY);
@@ -80,6 +106,12 @@ export const calculateNextPosition = (
   return { x: 0, y: maxY };
 };
 
+const defaultGaugeWidgetRange = [
+  { color: '#FF6E76', min: 0, max: 33, label: 'Low' },
+  { color: '#FDDD60', min: 33, max: 67, label: 'Medium' },
+  { color: '#7CFFB2', min: 67, max: 100, label: 'High' },
+];
+
 const getDefaultConfig = (
   widgetType: WidgetTypes,
   chartType?: ChartTypes,
@@ -96,6 +128,19 @@ const getDefaultConfig = (
         appearance: {
           type: 'filled' as const,
           theme: 'purple' as const,
+        },
+      };
+
+    case WidgetTypes.GAUGE:
+      return {
+        dataSource: WidgetDataSourceTypes.MODEL,
+        metric: {
+          type: 'count' as const,
+          aggregation: 'count' as const,
+        },
+        appearance: {
+          showValue: true,
+          ranges: defaultGaugeWidgetRange,
         },
       };
 
@@ -200,6 +245,8 @@ const getDefaultChartConfig = (
             column_id: getDefaultCategoryColumn(columns),
             orderBy: 'default' as const,
             includeEmptyRecords: false,
+            includeOthers: true,
+            categoryLimit: 10,
           },
           value: {
             type: 'count' as const,
@@ -228,6 +275,8 @@ const getDefaultChartConfig = (
             column_id: getDefaultCategoryColumn(columns),
             orderBy: 'default' as const,
             includeEmptyRecords: false,
+            includeOthers: true,
+            categoryLimit: 10,
           },
           value: {
             type: 'count' as const,
@@ -263,6 +312,8 @@ const getDefaultChartConfig = (
             sortBy: 'xAxis' as const,
             orderBy: 'default' as const,
             includeEmptyRecords: false,
+            includeOthers: false,
+            categoryLimit: 10,
           },
           yAxis: {
             startAtZero: true,
@@ -281,6 +332,59 @@ const getDefaultChartConfig = (
         },
       };
 
+    case ChartTypes.TREEMAP:
+      return {
+        ...baseConfig,
+        chartType: ChartTypes.TREEMAP,
+        data: {
+          category: {
+            column_id: getDefaultCategoryColumn(columns),
+            orderBy: 'default' as const,
+            includeEmptyRecords: false,
+            includeOthers: false,
+            categoryLimit: 12,
+          },
+          value: {
+            type: 'count' as const,
+          },
+        },
+        appearance: {
+          size: 'medium' as const,
+          showValueInChart: true,
+          colorSchema: 'default' as const,
+        },
+        permissions: {
+          allowUserToPrint: true,
+          allowUsersToViewRecords: false,
+        },
+      };
+
+    case ChartTypes.FUNNEL:
+      return {
+        ...baseConfig,
+        chartType: ChartTypes.FUNNEL,
+        data: {
+          category: {
+            column_id: defaultFunnelStageColumn(columns)?.id ?? '',
+            excludedStages: [],
+          },
+          value: {
+            type: 'count' as const,
+          },
+          population: DEFAULT_FUNNEL_POPULATION,
+        },
+        appearance: {
+          size: 'medium' as const,
+          showValueInChart: true,
+          showConversionInChart: true,
+          colorSchema: 'default' as const,
+        },
+        permissions: {
+          allowUserToPrint: true,
+          allowUsersToViewRecords: false,
+        },
+      };
+
     default:
       return {
         ...baseConfig,
@@ -289,4 +393,4 @@ const getDefaultChartConfig = (
   }
 };
 
-export { getDefaultConfig };
+export { getDefaultConfig, defaultGaugeWidgetRange };

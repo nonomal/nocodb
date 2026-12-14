@@ -23,12 +23,20 @@ const { isParentOpen, toolbarMenu, searchInputPlaceholder, selectedOptionId, sho
 
 const { fieldsMap, isLocalMode } = useViewColumnsOrThrow()
 
+// Compact hosts (interface toolbar/panel): smaller, subtler field-type icons.
+const isCompact = inject(FieldListCompactInj, ref(false))
+
 const { $e } = useNuxtApp()
 
 const { t } = useI18n()
 
-const options = computed(() =>
-  (props.options || [])
+// The global search's "All fields" entry is not a column: it stays first and skips the field filters.
+const allFieldsOption = computed(() => props.options?.find((c) => c.id === ALL_FIELDS_SEARCH_FIELD))
+
+const options = computed(() => [
+  ...(allFieldsOption.value ? [allFieldsOption.value] : []),
+  ...(props.options || [])
+    .filter((c) => c.id !== ALL_FIELDS_SEARCH_FIELD)
     .filter((c) => (isLocalMode.value && c?.id && fieldsMap.value[c.id] ? fieldsMap.value[c.id]?.initialShow : true))
     .map((c) => c)
     .sort((field1, field2) => {
@@ -55,7 +63,7 @@ const options = computed(() =>
 
       return orderVal1 - orderVal2 || sortByOrder
     }),
-)
+])
 
 const configByToolbarMenu = computed(() => {
   switch (toolbarMenu.value) {
@@ -91,6 +99,14 @@ const handleSelect = (c: ColumnType) => {
 
 const isLocked = inject(IsLockedInj)
 
+// The all-fields picker uses 13px text, with icons scaled to match; other pickers keep their size.
+const isSmallPicker = computed(() => toolbarMenu.value === 'globalSearch' && !!allFieldsOption.value)
+
+const iconClass = computed(() => {
+  if (isCompact.value) return '!w-3 !h-3 opacity-75'
+  return isSmallPicker.value ? '!w-3 !h-3' : '!w-3.5 !h-3.5'
+})
+
 const fieldSearchBasisOptions = computed<NcListSearchBasisOptionType[]>(() => [
   {
     searchBasisInfo: t('msg.info.matchedByButtonLabel'),
@@ -122,6 +138,7 @@ const fieldSearchBasisOptions = computed<NcListSearchBasisOptionType[]>(() => [
     class="field-list-with-search"
     :class="{
       'nc-input-bordered': inputBordered,
+      'nc-field-list-sm': isSmallPicker,
     }"
     :search-input-placeholder="searchInputPlaceholder"
     :show-selected-option="showSelectedOption"
@@ -135,12 +152,18 @@ const fieldSearchBasisOptions = computed<NcListSearchBasisOptionType[]>(() => [
     :item-class-name="configByToolbarMenu.optionClassName"
     :list="options"
     :value="selectedOptionId"
-    :item-height="32"
+    variant="medium"
     :search-basis-options="fieldSearchBasisOptions"
     @change="handleSelect"
   >
     <template #listItemExtraLeft="{ option }">
-      <SmartsheetHeaderIcon :column="option" class="!w-3.5 !h-3.5" color="text-nc-content-gray-muted" />
+      <GeneralIcon
+        v-if="option.id === ALL_FIELDS_SEARCH_FIELD"
+        icon="fields"
+        :class="iconClass"
+        class="text-nc-content-gray-muted mx-1 flex-none"
+      />
+      <SmartsheetHeaderIcon v-else :column="option" :class="iconClass" color="text-nc-content-gray-muted" />
     </template>
   </NcList>
 </template>
@@ -153,6 +176,14 @@ const fieldSearchBasisOptions = computed<NcListSearchBasisOptionType[]>(() => [
 
   .nc-list-item {
     @apply h-8 hover:bg-nc-bg-gray-light gap-x-1.5;
+  }
+
+  &.nc-field-list-sm {
+    .nc-list-item,
+    .nc-toolbar-dropdown-search-field-input,
+    .nc-toolbar-dropdown-search-field-input input {
+      @apply text-bodyDefaultSm;
+    }
   }
 }
 </style>

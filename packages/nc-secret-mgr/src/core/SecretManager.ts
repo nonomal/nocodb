@@ -73,8 +73,14 @@ export class SecretManager {
 
     const integrations = await this.sqlClient.knex(MetaTable.INTEGRATIONS);
 
+    const syncSources = await this.sqlClient
+      .knex(MetaTable.SYNC_SOURCE)
+      .whereNotNull('details');
+
     const sourcesToUpdate: Record<string, any>[] = [];
     const integrationsToUpdate: Record<string, any>[] = [];
+    const syncSourcesToUpdate: Record<string, any>[] = [];
+    const pluginsToUpdate: Record<string, any>[] = [];
 
     let isValid = false;
     for (const source of sources) {
@@ -105,20 +111,71 @@ export class SecretManager {
       }
     }
 
+    for (const syncSource of syncSources) {
+      // Plain JSON predates encryption, so there is nothing to re-encrypt.
+      try {
+        JSON.parse(syncSource.details);
+        continue;
+      } catch {}
+
+      try {
+        const decrypted = decryptPropIfRequired({
+          data: syncSource,
+          secret: this.prevSecret,
+          prop: 'details',
+        });
+        isValid = true;
+        syncSourcesToUpdate.push({ ...syncSource, details: decrypted });
+      } catch (e) {
+        logger.error('Failed to decrypt sync source details : ' + (e as Error).message);
+      }
+    }
+
+    const plugins = await this.sqlClient
+      .knex(MetaTable.PLUGIN)
+      .whereNotNull('input');
+
+    for (const plugin of plugins) {
+      // Plain JSON predates encryption, so there is nothing to re-encrypt.
+      try {
+        JSON.parse(plugin.input);
+        continue;
+      } catch {}
+
+      try {
+        const decrypted = decryptPropIfRequired({
+          data: plugin,
+          secret: this.prevSecret,
+          prop: 'input',
+        });
+        isValid = true;
+        pluginsToUpdate.push({ ...plugin, input: decrypted });
+      } catch (e) {
+        logger.error('Failed to decrypt plugin input : ' + (e as Error).message);
+      }
+    }
+
     // If all decryptions have failed, then throw an error
     if (!isValid) {
       throw new NcError('Invalid old secret or no sources/integrations found');
     }
 
-    return { sourcesToUpdate, integrationsToUpdate };
+    return {
+      sourcesToUpdate,
+      integrationsToUpdate,
+      syncSourcesToUpdate,
+      pluginsToUpdate,
+    };
   }
 
   async updateSecret(
     sourcesToUpdate: Record<string, any>[],
     integrationsToUpdate: Record<string, any>[],
+    syncSourcesToUpdate: Record<string, any>[] = [],
+    pluginsToUpdate: Record<string, any>[] = [],
   ) {
     // start transaction
-    const transaction = await this.sqlClient.transaction();
+    const transaction = await this.sqlClient.knex.transaction();
 
     try {
       //  update sources
@@ -145,6 +202,30 @@ export class SecretManager {
             }),
           })
           .where('id', integration.id);
+      }
+
+      for (const syncSource of syncSourcesToUpdate) {
+        await transaction(MetaTable.SYNC_SOURCE)
+          .update({
+            details: encryptPropIfRequired({
+              data: syncSource,
+              secret: this.newSecret,
+              prop: 'details',
+            }),
+          })
+          .where('id', syncSource.id);
+      }
+
+      for (const plugin of pluginsToUpdate) {
+        await transaction(MetaTable.PLUGIN)
+          .update({
+            input: encryptPropIfRequired({
+              data: plugin,
+              secret: this.newSecret,
+              prop: 'input',
+            }),
+          })
+          .where('id', plugin.id);
       }
 
       await transaction.commit();

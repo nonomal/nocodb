@@ -6,6 +6,7 @@ export interface RecordField {
 
 export interface DataRecord {
   id?: string | number;
+  id_fields?: RecordField;
   fields: RecordField;
 }
 
@@ -33,10 +34,14 @@ export interface DataInsertRequest {
 export interface DataUpdateRequest {
   id: string | number;
   fields: RecordField;
+  /** Write only if the record still holds these values; 409 otherwise. */
+  expected?: RecordField;
 }
 
 export interface DataDeleteRequest {
   id: string | number;
+  /** Delete only if the record still holds these values; 409 otherwise. */
+  expected?: RecordField;
 }
 
 export interface DataListParams {
@@ -46,6 +51,9 @@ export interface DataListParams {
   viewId?: string;
   ignorePagination?: boolean;
   req: NcRequest;
+  // Reject a link filter its linked display field can't match (a non-date on a
+  // Date display value) instead of returning no rows. Not settable over HTTP.
+  strictLinkFilters?: boolean;
 }
 
 export interface DataInsertParams {
@@ -54,6 +62,11 @@ export interface DataInsertParams {
   modelId: string;
   body: DataInsertRequest | DataInsertRequest[];
   cookie: any;
+  maxPayloadOverride?: number;
+  /** Report the inserted ids with a warning instead of failing when the read-back fails. */
+  tolerateReadbackFailure?: boolean;
+  /** A retry with the same key returns the saved result instead of writing again. */
+  idempotencyKey?: string;
 }
 
 export interface DataUpdateParams {
@@ -62,6 +75,9 @@ export interface DataUpdateParams {
   viewId?: string;
   body: DataUpdateRequest | DataUpdateRequest[];
   cookie: any;
+  maxPayloadOverride?: number;
+  /** A retry with the same key returns the saved result instead of writing again. */
+  idempotencyKey?: string;
 }
 
 export interface DataDeleteParams {
@@ -71,6 +87,9 @@ export interface DataDeleteParams {
   cookie: any;
   body?: DataDeleteRequest | DataDeleteRequest[];
   queryRecords?: string | string[];
+  maxPayloadOverride?: number;
+  /** A retry with the same key returns the saved result instead of writing again. */
+  idempotencyKey?: string;
 }
 
 export interface NestedDataListParams {
@@ -88,4 +107,27 @@ export interface DataReadParams {
   query: any;
   viewId?: string;
   req: NcRequest;
+}
+
+export interface DataUpsertRecordRequest {
+  fields: RecordField;
+}
+
+export interface DataUpsertRequest {
+  fieldsToMergeOn: string[];
+  records: DataUpsertRecordRequest | DataUpsertRecordRequest[];
+}
+
+export interface DataUpsertRecordResponse extends DataRecord {
+  status: 'inserted' | 'updated';
+}
+
+export interface DataUpsertParams {
+  baseId?: string;
+  modelId: string;
+  body: DataUpsertRequest;
+  cookie: any;
+  maxPayloadOverride?: number;
+  /** A retry with the same key returns the saved result instead of writing again. */
+  idempotencyKey?: string;
 }

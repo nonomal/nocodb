@@ -48,7 +48,10 @@ export type FilterGroup = FilterGroupLevel1;
 export class FiltersV3Controller {
   constructor(protected readonly filtersV3Service: FiltersV3Service) {}
 
-  @Get(`${PREFIX_APIV3_METABASE}/views/:viewId/filters`)
+  @Get([
+    `${PREFIX_APIV3_METABASE}/tables/:tableId/views/:viewId/filters`,
+    `${PREFIX_APIV3_METABASE}/views/:viewId/filters`,
+  ])
   @Acl('filterList')
   async filterList(
     @TenantContext() context: NcContext,
@@ -63,18 +66,20 @@ export class FiltersV3Controller {
     };
   }
 
+  // Hook (`/hooks/:hookId/filters`) and link (`/links/:linkColumnId/filters`)
+  // creates were declared here but never worked: only `viewId` was forwarded, so
+  // the service got no owning key and Filter.insert 500'd. They are undocumented
+  // in swagger-v3 and have no list/update/delete counterpart; the routes are
+  // dropped rather than half-built. Re-add them with the full CRUD set.
   @Post([
+    `${PREFIX_APIV3_METABASE}/tables/:tableId/views/:viewId/filters`,
     `${PREFIX_APIV3_METABASE}/views/:viewId/filters`,
-    `${PREFIX_APIV3_METABASE}/hooks/:hookId/filters`,
-    `${PREFIX_APIV3_METABASE}/links/:linkColumnId/filters`,
   ])
   @HttpCode(200)
   @Acl('filterCreate')
   async filterCreate(
     @TenantContext() context: NcContext,
     @Param('viewId') viewId: string,
-    @Param('linkColumnId') linkColumnId: string,
-    @Param('hookId') hookId: string,
     @Body() body: FilterCreateV3Type,
     @Req() req: NcRequest,
   ) {
@@ -87,7 +92,10 @@ export class FiltersV3Controller {
     return filter;
   }
 
-  @Patch(`${PREFIX_APIV3_METABASE}/views/:viewId/filters`)
+  @Patch([
+    `${PREFIX_APIV3_METABASE}/tables/:tableId/views/:viewId/filters`,
+    `${PREFIX_APIV3_METABASE}/views/:viewId/filters`,
+  ])
   @Acl('filterUpdate')
   async filterUpdate(
     @TenantContext() context: NcContext,
@@ -105,7 +113,10 @@ export class FiltersV3Controller {
     return filter;
   }
 
-  @Put(`${PREFIX_APIV3_METABASE}/views/:viewId/filters`)
+  @Put([
+    `${PREFIX_APIV3_METABASE}/tables/:tableId/views/:viewId/filters`,
+    `${PREFIX_APIV3_METABASE}/views/:viewId/filters`,
+  ])
   @Acl('filterUpdate')
   async filterReplace(
     @TenantContext() context: NcContext,
@@ -122,7 +133,10 @@ export class FiltersV3Controller {
     return filter;
   }
 
-  @Delete(`${PREFIX_APIV3_METABASE}/views/:viewId/filters`)
+  @Delete([
+    `${PREFIX_APIV3_METABASE}/tables/:tableId/views/:viewId/filters`,
+    `${PREFIX_APIV3_METABASE}/views/:viewId/filters`,
+  ])
   @Acl('filterDelete')
   async filterDelete(
     @TenantContext() context: NcContext,

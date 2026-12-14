@@ -19,11 +19,17 @@ export default class Dashboard {
     return null;
   }
 
+  static async softDelete(..._args) {}
+
   static async delete(..._args) {
     return null;
   }
 
   async getWidgets(..._args) {
     return [];
+  }
+
+  static async deleteByBaseId(..._args) {
+    return true;
   }
 }

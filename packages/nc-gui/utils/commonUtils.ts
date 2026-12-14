@@ -1,4 +1,10 @@
 import type { DefaultOptionType } from 'ant-design-vue/lib/select'
+import type { SortableOptions } from 'sortablejs'
+import type { AutoScrollOptions } from 'sortablejs/plugins'
+import type { UserType } from 'nocodb-sdk'
+import { NOCO_SERVICE_USERS, ncIsArray } from 'nocodb-sdk'
+import GraphemeSplitter from 'grapheme-splitter'
+import { type EffectScope, getCurrentScope } from 'vue'
 
 export const modalSizes = {
   xs: {
@@ -12,14 +18,38 @@ export const modalSizes = {
   md: {
     width: 'min(80vw, 900px)',
     height: 'min(90vh, 540px)',
+    mobile: {
+      width: 'min(calc(100vw - 32px), 900px)',
+      height: 'min(90vh, 540px)',
+    },
   },
   lg: {
     width: 'min(80vw, 1280px)',
     height: 'min(90vh, 864px)',
+    mobile: {
+      width: 'min(calc(100vw - 32px), 1280px)',
+      height: 'min(90vh, 864px)',
+    },
+  },
+  xl: {
+    width: 'min(90vw, 1280px)',
+    height: 'min(90vh, 864px)',
+    mobile: {
+      width: 'min(calc(100vw - 32px), 1280px)',
+      height: 'min(90vh, 864px)',
+    },
+  },
+  feature: {
+    width: 'min(calc(100vw - 32px), 1280px)',
+    height: 'min(calc(100vh - 100px), 1024px)',
   },
   fullscreen: {
     width: '100vw',
     height: '100vh',
+  },
+  extensionFullscreen: {
+    width: 'calc(100vw - 32px)',
+    height: 'calc(100vh - var(--topbar-height) - 16px)',
   },
 }
 
@@ -75,7 +105,49 @@ export const ncArrayFrom = <T>(
  * ```
  */
 export const isUnicodeEmoji = (emoji: string) => {
-  return !!emoji?.match(/(\p{Emoji}|\p{Extended_Pictographic})/gu)
+  return typeof emoji === 'string' && !!emoji.match(/(\p{Emoji}|\p{Extended_Pictographic})/gu)
+}
+
+/**
+ * Get safe initials, emoji-safe & surrogate-safe.
+ *
+ * Rules: if limitEmojiToOne is true, then:
+ * - Emoji + Letter → keep both
+ * - Emoji + Emoji → keep only first emoji
+ */
+export const getSafeInitials = (title?: string, initialsLength: number = 2, limitEmojiToOne: boolean = false): string => {
+  if (!title?.trim()) return ''
+
+  const splitter = new GraphemeSplitter()
+  const splitGraphemes = (str: string) => splitter.splitGraphemes(str)
+
+  const words = title.trim().split(/\s+/).filter(Boolean)
+  const initials: string[] = []
+
+  // First take initials from each word
+  for (const word of words) {
+    if (initials.length >= initialsLength) break
+    const g = splitGraphemes(word)
+    if (g.length > 0) initials.push(g[0]!)
+  }
+
+  // If only 1 word or initialsLength > words.length
+  if (initials.length < initialsLength && words.length > 0) {
+    const g = splitGraphemes(words[0] ?? '')
+    const remaining = initialsLength - initials.length
+    initials.push(...g.slice(1, 1 + remaining)) // continue slicing same word
+  }
+
+  // Final slice by allowed length
+  const resultClusters = splitGraphemes(initials.join('')).slice(0, initialsLength)
+
+  // ✅ Smart emoji limit:
+  // If ALL characters are emoji & more than 1 → limit to 1
+  if (limitEmojiToOne && resultClusters.length > 1 && resultClusters.every((ch) => isUnicodeEmoji(ch))) {
+    return resultClusters[0] ?? '' // only first emoji
+  }
+
+  return resultClusters.join('')
 }
 
 /**
@@ -165,18 +237,105 @@ export const antSelectFilterOption = (
 export const extractNameFromEmail = (email?: string) => {
   if (!email) return ''
 
-  return email?.slice(0, email.indexOf('@'))
+  return email?.slice(0, email.indexOf('@')) ?? ''
+}
+
+/**
+ * Derives a human-friendly display name from an email address, used as the
+ * fallback when a user has no `display_name` set.
+ *
+ * Takes the local part (before `@`), splits on common separators (`.`, `_`,
+ * `-`, `+`), and capitalises each word — so `kalp.soni@nocodb.com` becomes
+ * `Kalp Soni`. This keeps user names consistent across the app instead of
+ * showing raw `firstname.lastname` or full email addresses.
+ *
+ * @param email - The email address to derive the name from.
+ * @returns A capitalised, space-separated name (empty string if no email).
+ *
+ * @example
+ * ```typescript
+ * formatUserNameFromEmail('kalp.soni@nocodb.com'); // => 'Kalp Soni'
+ * ```
+ */
+export const formatUserNameFromEmail = (email?: string) => {
+  const localPart = extractNameFromEmail(email)
+
+  if (!localPart) return ''
+
+  return localPart
+    .split(/[._\-+]+/)
+    .filter(Boolean)
+    .map((part) => part.charAt(0).toUpperCase() + part.slice(1))
+    .join(' ')
+}
+
+/**
+ * Extracts the display name from a user object, falling back to a
+ * human-friendly name derived from the email when `display_name` is absent.
+ *
+ * This is the canonical helper for rendering a user's name anywhere in the UI —
+ * prefer it (or the `<GeneralUserName>` component) over hand-rolled
+ * `display_name || email` fallbacks so names render consistently.
+ *
+ * @param user - The user object to extract the display name from.
+ * @returns The display name, or a name derived from the email.
+ *
+ * @example
+ * ```typescript
+ * extractUserDisplayNameOrEmail({ display_name: 'John Doe', email: 'j.doe@x.com' }); // => 'John Doe'
+ * extractUserDisplayNameOrEmail({ email: 'kalp.soni@x.com' });                       // => 'Kalp Soni'
+ */
+export const extractUserDisplayNameOrEmail = (user?: UserType | Record<string, string>) => {
+  if (!user) return ''
+
+  // Guard the type explicitly — `display_name` is typed as string but this helper
+  // runs against loosely-typed objects too; `nonString?.trim()` would throw.
+  const displayName = typeof user.display_name === 'string' ? user.display_name.trim() : ''
+
+  if (displayName) return displayName
+
+  return formatUserNameFromEmail(user.email)
+}
+
+/**
+ * The subset of `UserType` audit/comment feeds read off a resolved user.
+ * `meta` is included even though `NOCO_SERVICE_USERS` literals never carry
+ * one — `meta?: MetaType` is optional on `UserType`, so the literal still
+ * structurally satisfies this type, AND it lets callers `?.meta` without
+ * a cast when unioning with a real `baseUsers` entry.
+ */
+export type ResolvedUserLike = Pick<UserType, 'id' | 'email' | 'display_name' | 'meta'>
+
+/**
+ * Resolves a built-in NocoDB service user (sync, automation, workflow, trash-cleanup)
+ * by id or email. Returns `undefined` if no match.
+ *
+ * Service users do not appear in `baseUsers`/collaborator lists, so audit and comment
+ * feeds need this fallback to render `display_name` (e.g. "NocoDB Sync") instead of
+ * the raw service email (e.g. "sync-service@nocodb.com").
+ */
+export const findServiceUser = (idOrEmail?: string | null): ResolvedUserLike | undefined => {
+  if (!idOrEmail) return undefined
+
+  return Object.values(NOCO_SERVICE_USERS).find((su) => su.id === idOrEmail || su.email === idOrEmail)
 }
 
 /**
  * Wait for a condition to be truthy
  * @param conditionFn - Function that returns the condition to check
  * @param interval - Polling interval in milliseconds (default: 100)
+ * @param scope - Polling stops, leaving the promise pending, once this scope is stopped (default: the current scope)
  * @returns Promise that resolves when condition becomes truthy
  */
-export function waitForCondition(conditionFn: () => unknown, interval: number = 100): Promise<void> {
+export function waitForCondition(
+  conditionFn: () => unknown,
+  interval: number = 100,
+  scope: EffectScope | undefined = getCurrentScope(),
+): Promise<void> {
   return new Promise((resolve) => {
     const check = (): void => {
+      if (scope && !scope.active) return
+
       if (conditionFn()) {
         resolve()
       } else {
@@ -206,50 +365,73 @@ export const pollUntil = <T>(conditionFn: () => T | null | undefined | false, in
   })
 }
 
-/**
- * Removes all `undefined` values and empty objects (`{}`) from an object.
- * Can optionally run recursively with the `deep` flag.
- *
- * - Works only on plain objects (`ncIsObject`).
- * - Arrays are preserved as-is (including `undefined` entries).
- * - Empty objects are always removed if they occur as object values.
- *
- * @typeParam T - Type of the input value.
- * @param obj - The object or value to clean.
- * @param deep - If `true`, cleans recursively. If `false`, cleans only top-level. Defaults to `true`.
- * @returns A cleaned copy of `obj`.
- *
- * @example
- * ```ts
- * const data = {
- *   a: 1,
- *   b: undefined,
- *   c: { d: 2, e: undefined, f: { g: undefined } },
- *   arr: [1, undefined, { x: undefined, y: 5 }]
- * }
- *
- * removeUndefinedFromObj(data)
- * // → { a: 1, c: { d: 2 }, arr: [1, undefined, { y: 5 }] }
- *
- * removeUndefinedFromObj(data, false)
- * // → { a: 1, c: { d: 2, f: { g: undefined } }, arr: [1, undefined, { x: undefined, y: 5 }] }
- * ```
- */
-export const removeUndefinedFromObj = <T>(obj: T, deep = true): T => {
-  if (ncIsObject(obj)) {
-    const cleanedEntries = Object.entries(obj)
-      .map(([k, v]) => {
-        const cleanedValue = deep && (ncIsObject(v) || Array.isArray(v)) ? removeUndefinedFromObj(v, deep) : v
-        return [k, cleanedValue] as const
-      })
-      .filter(([_, v]) => {
-        if (v === undefined) return false
-        if (ncIsObject(v) && !Array.isArray(v) && ncIsEmptyObject(v)) return false
-        return true
-      })
-
-    return Object.fromEntries(cleanedEntries) as T
+export const getDraggableAutoScrollOptions = (
+  params: Partial<AutoScrollOptions & { direction: SortableOptions['direction'] }> = {},
+): Partial<AutoScrollOptions & { direction: SortableOptions['direction'] }> => {
+  return {
+    /**
+     * scroll property is used to enable auto scroll plugin
+     */
+    scroll: true,
+    /**
+     * force the autoscroll fallback to kick in
+     * if this value is false then updated `scrollSensitivity` will not work
+     */
+    forceAutoScrollFallback: true,
+    /**
+     * px, how near the mouse must be to an edge to start scrolling.
+     */
+    scrollSensitivity: 50,
+    direction: 'vertical',
+    ...params,
   }
+}
 
-  return obj
+/**
+ * Sorts two objects based on the provided sorting options.
+ * @param a - The first object to sort.
+ * @param b - The second object to sort.
+ * @param sortOption - The sorting options to apply.
+ * @returns The sorted objects.
+ */
+export const ncArrSortCallback = <T>(
+  a: T,
+  b: T,
+  sortOption: {
+    /** The key of the object being used for sorting. */
+    key: keyof T & string
+    /**
+     * The type of sorting to apply (e.g., string, number).
+     * @default 'number'
+     */
+    sortType?: 'string' | 'number' | 'boolean' | 'count'
+    /** Optional formatter to preprocess the value before sorting. */
+    format?: (value: any) => any
+  },
+) => {
+  const { key, sortType = 'number', format } = sortOption || {}
+
+  const valueA = format ? format(a[key]) : a[key]
+  const valueB = format ? format(b[key]) : b[key]
+
+  switch (sortType) {
+    case 'number':
+      return (valueA ?? Infinity) - (valueB ?? Infinity)
+    case 'string': {
+      return String(valueA).localeCompare(String(valueB))
+    }
+    case 'boolean': {
+      return valueA === valueB ? 0 : valueA ? 1 : -1
+    }
+    case 'count': {
+      const lengthA = ncIsString(valueA) || ncIsArray(valueA) ? valueA.length : Infinity
+      const lengthB = ncIsString(valueB) || ncIsArray(valueB) ? valueB.length : Infinity
+
+      return lengthA === lengthB ? 0 : lengthA > lengthB ? 1 : -1
+    }
+
+    default: {
+      return 0
+    }
+  }
 }

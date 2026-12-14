@@ -1,4 +1,4 @@
-import type { AppEvents } from 'nocodb-sdk';
+import type { NotificationKind } from 'nocodb-sdk';
 import { extractProps } from '~/helpers/extractProps';
 import Noco from '~/Noco';
 import { MetaTable, RootScopes } from '~/utils/globals';
@@ -12,7 +12,7 @@ export default class Notification {
   fk_user_id?: string;
   created_at?: string | Date;
   updated_at?: string | Date;
-  type?: AppEvents;
+  type?: NotificationKind;
 
   constructor(notification: Partial<Notification>) {
     Object.assign(this, notification);
@@ -30,12 +30,14 @@ export default class Notification {
       'is_deleted',
     ]);
 
-    return await ncMeta.metaInsert2(
+    const { id } = await ncMeta.metaInsert2(
       RootScopes.ROOT,
       RootScopes.ROOT,
       MetaTable.NOTIFICATION,
       prepareForDb(insertData, 'body'),
     );
+
+    return this.get({ id, fk_user_id: notification.fk_user_id }, ncMeta);
   }
 
   public static async get(
@@ -98,6 +100,7 @@ export default class Notification {
       fk_user_id: string;
       is_read?: boolean;
       is_deleted?: boolean;
+      type?: NotificationKind;
     },
     ncMeta = Noco.ncMeta,
   ) {
@@ -105,6 +108,7 @@ export default class Notification {
       'is_read',
       'is_deleted',
       'fk_user_id',
+      'type',
     ]);
     const count = await ncMeta.metaCount(
       RootScopes.ROOT,

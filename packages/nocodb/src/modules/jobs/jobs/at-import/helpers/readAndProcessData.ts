@@ -13,10 +13,25 @@ import type { NcContext } from '~/interface/config';
 
 const logger = new Logger('at-import:readAndProcessData');
 
+// What the import reads records through: the Airtable SDK base, or a stand-in
+// serving rows from another source (shared-view payload, mock engine).
+export type AtRecordSource =
+  | AirtableBase
+  | ((tableName: string) => {
+      select(params?: unknown): {
+        eachPage(
+          page: (records: any[], fetchNextPage: () => void) => unknown,
+          done: (err?: unknown) => unknown,
+        ): void;
+      };
+    });
+
 const BULK_DATA_BATCH_COUNT =
   +process.env.AT_IMPORT_BULK_DATA_BATCH_COUNT || 10; // check size for every N records
 const BULK_DATA_BATCH_SIZE =
   +process.env.AT_IMPORT_BULK_DATA_BATCH_SIZE || 20 * 1024; // import N bytes at a time
+// tiny rows can stay under the byte threshold for thousands of records
+const BULK_DATA_MAX_ROWS = +process.env.AT_IMPORT_BULK_DATA_MAX_ROWS || 1000;
 const BULK_LINK_BATCH_COUNT =
   +process.env.AT_IMPORT_BULK_LINK_BATCH_COUNT || 500; // import N links at a time
 const BULK_PARALLEL_PROCESS = +process.env.AT_IMPORT_BULK_PARALLEL_PROCESS || 2; // process N records at a time
@@ -39,7 +54,7 @@ async function readAllData({
 }: {
   table: { title?: string };
   fields?;
-  atBase: AirtableBase;
+  atBase: AtRecordSource;
   dataStream: Readable;
   counter?: { streamingCounter: number };
   logBasic?: (string) => void;
@@ -131,7 +146,7 @@ export async function importData(
     baseName: string;
     table: { title?: string; id?: string };
     fields?;
-    atBase: AirtableBase;
+    atBase: AtRecordSource;
     source: Source;
     logBasic: (string) => void;
     logDetailed: (string) => void;
@@ -139,11 +154,7 @@ export async function importData(
     nocoBaseDataProcessing_v2;
     // link related props start
     insertedAssocRef: { [assocTableId: string]: boolean };
-    atNcAliasRef: {
-      [ncTableId: string]: {
-        [ncTitle: string]: string;
-      };
-    };
+    atNcAliasRef: Map<string, Map<string, string>>;
     ncLinkMappingTable: Record<string, Record<string, any>>[];
     // link related props end
     syncDB;
@@ -239,7 +250,10 @@ export async function importData(
                 tempCount++;
 
                 if (tempCount >= BULK_DATA_BATCH_COUNT) {
-                  if (sizeof(tempData) >= BULK_DATA_BATCH_SIZE) {
+                  if (
+                    tempData.length >= BULK_DATA_MAX_ROWS ||
+                    sizeof(tempData) >= BULK_DATA_BATCH_SIZE
+                  ) {
                     let insertArray = tempData.splice(0, tempData.length);
 
                     await services.bulkDataService.bulkDataInsert(context, {
@@ -250,6 +264,9 @@ export async function importData(
                       skip_hooks: true,
                       foreign_key_checks: !!source.isMeta(),
                       allowSystemColumn: true,
+                      // allow passing id
+                      undo: true,
+                      skipPayloadLimit: true,
                     });
 
                     logBasic(
@@ -297,6 +314,9 @@ export async function importData(
               skip_hooks: true,
               foreign_key_checks: !!source.isMeta(),
               allowSystemColumn: true,
+              // allow passing id
+              undo: true,
+              skipPayloadLimit: true,
             });
 
             logBasic(
@@ -354,11 +374,7 @@ export async function importLTARData(
     table: { title?: string; id?: string };
     insertedAssocRef: { [assocTableId: string]: boolean };
     dataStream?: Readable;
-    atNcAliasRef: {
-      [ncTableId: string]: {
-        [ncTitle: string]: string;
-      };
-    };
+    atNcAliasRef: Map<string, Map<string, string>>;
     ncLinkMappingTable: Record<string, Record<string, any>>[];
     syncDB;
     source: Source;
@@ -459,8 +475,10 @@ export async function importLTARData(
                 }
 
                 // todo: use actual alias instead of sanitized
-                const links =
-                  rec?.[atNcAliasRef[table.id][assocMeta.colMeta.title]] || [];
+                const linkField = atNcAliasRef
+                  .get(table.id)
+                  ?.get(assocMeta.colMeta.title);
+                const links = (linkField && rec?.[linkField]) || [];
                 for (const id of links) {
                   if (!idMap.has(id)) {
                     idMap.set(
@@ -504,6 +522,9 @@ export async function importLTARData(
                       skip_hooks: true,
                       foreign_key_checks: !!source.isMeta(),
                       allowSystemColumn: true,
+                      // allow passing id
+                      undo: true,
+                      skipPayloadLimit: true,
                     });
 
                     insertArray = [];
@@ -548,6 +569,9 @@ export async function importLTARData(
               skip_hooks: true,
               foreign_key_checks: !!source.isMeta(),
               allowSystemColumn: true,
+              // allow passing id
+              undo: true,
+              skipPayloadLimit: true,
             });
 
             importedCount += assocTableData[assocMeta.modelMeta.id].length;

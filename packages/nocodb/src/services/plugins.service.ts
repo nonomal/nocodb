@@ -6,6 +6,7 @@ import { AppHooksService } from '~/services/app-hooks/app-hooks.service';
 import { validatePayload } from '~/helpers';
 import NcPluginMgrv2 from '~/helpers/NcPluginMgrv2';
 import { Plugin } from '~/models';
+import { isPlayWrightNode } from '~/helpers/utils';
 
 @Injectable()
 export class PluginsService {
@@ -37,6 +38,27 @@ export class PluginsService {
     req: NcRequest;
   }) {
     validatePayload('swagger.json#/components/schemas/PluginReq', param.plugin);
+
+    const pluginInfo = await Plugin.get(param.pluginId);
+
+    // Only run the adapter connection test when the plugin is being activated
+    // with a non-empty input. Deactivating/resetting a plugin sends
+    // `{ input: null, active: false }` (e.g. when switching storage providers),
+    // and running the test in that case would instantiate the adapter with a
+    // null config and crash (e.g. `Cannot read properties of null (reading 'region')`).
+    if (
+      param.plugin.active &&
+      param.plugin.input &&
+      pluginInfo?.title &&
+      pluginInfo.category &&
+      !isPlayWrightNode()
+    ) {
+      await NcPluginMgrv2.test({
+        title: pluginInfo.title,
+        category: pluginInfo.category,
+        input: param.plugin.input,
+      });
+    }
 
     const plugin = await Plugin.update(param.pluginId, param.plugin);
 

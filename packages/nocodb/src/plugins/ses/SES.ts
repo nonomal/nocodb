@@ -1,9 +1,11 @@
 import nodemailer from 'nodemailer';
 
-import { SendRawEmailCommand, SES as SESClient } from '@aws-sdk/client-ses';
+import { SendEmailCommand, SESv2Client } from '@aws-sdk/client-sesv2';
 import type { IEmailAdapter } from '~/types/nc-plugin';
 import type Mail from 'nodemailer/lib/mailer';
 import type { XcEmail } from '~/interface/IEmailAdapter';
+import { NcError } from '~/helpers/ncError';
+import { emailAddressOnly } from '~/helpers/emailFrom';
 
 export default class SES implements IEmailAdapter {
   private transporter: Mail;
@@ -14,8 +16,7 @@ export default class SES implements IEmailAdapter {
   }
 
   public async init(): Promise<any> {
-    const ses = new SESClient({
-      apiVersion: '2006-03-01',
+    const sesClient = new SESv2Client({
       region: this.input.region,
       credentials: {
         accessKeyId: this.input.access_key,
@@ -25,24 +26,24 @@ export default class SES implements IEmailAdapter {
 
     this.transporter = nodemailer.createTransport({
       SES: {
-        ses,
-        aws: { SendRawEmailCommand },
+        sesClient,
+        SendEmailCommand,
       },
+      // Message fields can come from scripts and workflows: never read a local file or URL.
+      disableFileAccess: true,
+      disableUrlAccess: true,
     });
   }
 
   public async mailSend(mail: XcEmail): Promise<any> {
     if (this.transporter) {
-      this.transporter.sendMail(
-        { ...mail, from: this.input.from },
-        (err, info) => {
-          if (err) {
-            console.log(err);
-          } else {
-            console.log('Message sent: ' + info.response);
-          }
-        },
-      );
+      const { fromName, ...rest } = mail;
+      // Override only the display name (keep the verified SES sender address)
+      // when a sender name is supplied (white-label); otherwise unchanged.
+      const from = fromName
+        ? { name: fromName, address: emailAddressOnly(this.input.from) }
+        : this.input.from;
+      return this.transporter.sendMail({ ...rest, from });
     }
   }
 
@@ -55,7 +56,7 @@ export default class SES implements IEmailAdapter {
       } as any);
       return true;
     } catch (e) {
-      throw e;
+      NcError.pluginTestError(e?.message);
     }
   }
 }

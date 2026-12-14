@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { ColumnHelper, UITypes, ncIsNaN } from 'nocodb-sdk'
 interface Props {
   modelValue?: number | string | null
   localEditEnabled?: boolean
@@ -9,6 +10,8 @@ const props = defineProps<Props>()
 const emits = defineEmits(['update:localEditEnabled'])
 
 const column = inject(ColumnInj)!
+
+const cellAriaLabel = useCellAriaLabel()
 
 const readOnly = inject(ReadonlyInj, ref(false))
 
@@ -26,23 +29,27 @@ const localEditEnabled = useVModel(props, 'localEditEnabled', emits, { defaultVa
 
 const expandedEditEnabled = ref(false)
 
+const percentMeta = computed(() => {
+  return {
+    ...ColumnHelper.getColumnDefaultMeta(UITypes.Percent),
+    ...parseProp(column?.value?.meta),
+    is_progress: isUnderLookup.value && !isLinkRecordDropdown.value ? false : parseProp(column?.value?.meta).is_progress ?? false,
+  }
+})
+
+const progressColor = useProgressBarColor(percentMeta, () => props.modelValue)
+
 const percentValue = computed(() => {
-  return !ncIsNull(props.modelValue) && !ncIsUndefined(props.modelValue) && !isNaN(Number(props.modelValue))
-    ? `${props.modelValue}%`
+  return !ncIsNull(props.modelValue) && !ncIsUndefined(props.modelValue) && !ncIsNaN(props.modelValue)
+    ? `${formatPercentage(Number(props.modelValue), percentMeta.value.precision ?? 2)}`
     : props.modelValue
 })
+
 const percentValueNumber = computed(() => {
-  if (props.modelValue && props.modelValue !== '' && !isNaN(Number(props.modelValue))) {
+  if (props.modelValue && props.modelValue !== '' && !ncIsNaN(props.modelValue)) {
     return Number(props.modelValue)
   }
   return 0
-})
-
-const percentMeta = computed(() => {
-  return {
-    is_progress: false,
-    ...parseProp(column.value?.meta),
-  }
 })
 
 const onWrapperFocus = () => {
@@ -65,7 +72,7 @@ const progressPercent = computed(() => {
     !!percentMeta.value.is_progress &&
     !ncIsNull(props.modelValue) &&
     !ncIsUndefined(props.modelValue) &&
-    !isUnderLookup
+    !isUnderLookup.value
   ) {
     return Number(parseFloat(props.modelValue!.toString()).toFixed(2))
   }
@@ -74,7 +81,7 @@ const progressPercent = computed(() => {
 })
 
 const showAsProgres = computed(
-  () => (column.value.meta as any)?.is_progress && (isLinkRecordDropdown.value || (!isUnderLTAR.value && !isUnderLookup.value)),
+  () => percentMeta.value.is_progress && (isLinkRecordDropdown.value || (!isUnderLTAR.value && !isUnderLookup.value)),
 )
 
 const showInput = computed(() => !readOnly.value && (!isGrid.value || isExpandedFormOpen.value))
@@ -91,18 +98,22 @@ const showInput = computed(() => !readOnly.value && (!isGrid.value || isExpanded
   >
     <div
       class="w-full min-w-[100px]"
-      :style="{
-        ...(!isExpandedFormOpen && { height: '4px' }),
-      }"
       style="min-height: 4px"
       @mouseover="onMouseover"
       @mouseleave="onMouseleave"
       @focus="onWrapperFocus"
       @click="onWrapperFocus"
     >
-      <CellPercentProgressBar :percentage="percentValueNumber" :is-show-number="isExpandedFormOpen">
+      <CellPercentProgressBar
+        :percentage="percentValueNumber"
+        :is-show-number="isExpandedFormOpen"
+        :precision="percentMeta.precision"
+        :shape="percentMeta.shape"
+        :color="progressColor"
+      >
         <template v-if="showInput" #default>
           <input
+            :aria-label="cellAriaLabel"
             class="w-full !border-none !outline-none focus:ring-0 min-h-[10px]"
             :value="modelValue"
             @click="onWrapperFocus"
@@ -124,11 +135,23 @@ const showInput = computed(() => !readOnly.value && (!isGrid.value || isExpanded
   >
     <div v-if="progressPercent !== null" class="px-2">
       <a-progress
+        v-if="percentMeta.shape === 'circle'"
+        type="circle"
+        :percent="progressPercent"
+        :width="18"
+        :stroke-width="12"
+        status="normal"
+        :stroke-color="progressColor ?? 'var(--nc-content-brand)'"
+        trail-color="var(--nc-bg-brand-inverted)"
+        :show-info="false"
+      />
+      <a-progress
+        v-else
         :percent="progressPercent"
         size="small"
         status="normal"
-        stroke-color="#3366FF"
-        trail-color="#E5E5E5"
+        :stroke-color="progressColor ?? 'var(--nc-content-brand)'"
+        trail-color="var(--nc-bg-brand-inverted)"
         :show-info="false"
       />
     </div>

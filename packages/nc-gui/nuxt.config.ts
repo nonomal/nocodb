@@ -4,48 +4,43 @@ import Icons from 'unplugin-icons/vite'
 import IconsResolver from 'unplugin-icons/resolver'
 import Components from 'unplugin-vue-components/vite'
 import { AntDesignVueResolver } from 'unplugin-vue-components/resolvers'
-import { NodeModulesPolyfillPlugin } from '@esbuild-plugins/node-modules-polyfill'
 import { FileSystemIconLoader } from 'unplugin-icons/loaders'
 
 import PurgeIcons from 'vite-plugin-purge-icons'
-
 // https://nuxt.com/docs/api/configuration/nuxt-config
 export default defineNuxtConfig({
   future: {
     compatibilityVersion: 4,
   },
 
-  ignore: [
-    // 'pages/playground/**/*'
-  ],
+  ignore: [...(process.env.NODE_ENV === 'production' ? ['pages/playground.vue', 'pages/playground/**/*'] : [])],
 
-  modules: ['@vueuse/nuxt', 'nuxt-windicss', '@nuxt/image', '@pinia/nuxt', '@productdevbook/chatwoot'],
+  /**
+   * `@productdevbook/chatwoot` is intentionally not registered as a module: its client plugin injects
+   * `<baseUrl>/packs/js/sdk.js` on app boot, before the backend has told us whether support chat is
+   * enabled. The SDK is instead installed on demand from `useProvideChatwoot`, so an instance running
+   * with `NC_DISABLE_SUPPORT_CHAT=true` never reaches out to chatwoot.
+   */
+  modules: ['@vueuse/nuxt', '@unocss/nuxt', '@nuxt/image', '@pinia/nuxt'],
   ssr: false,
+
+  // 'uno.css' is imported from the `css` array instead, so it keeps WindiCSS's position.
+  unocss: { autoImport: false },
+
+  // Nuxt 4 defaults srcDir to `app/`; this project keeps the flat v3 layout.
+  srcDir: '.',
 
   router: {
     options: {
-      hashMode: true,
-    },
-  },
-  chatwoot: {
-    init: {
-      websiteToken: 'ke2YjiPnKw9gnz4PCq4RuQqR',
-      baseUrl: 'https://app.chatwoot.com',
-    },
-    settings: {
-      darkMode: 'light',
-      hideMessageBubble: true,
+      hashMode: false,
     },
   },
   spaLoadingTemplate: false,
 
   app: {
-    pageTransition: process.env.NUXT_PAGE_TRANSITION_DISABLE
-      ? false
-      : {
-          name: 'page',
-          mode: 'out-in',
-        },
+    // out-in page transitions permanently blank the outlet on Nuxt 4: a re-keyed page <Suspense>
+    // makes Transition wait for an afterLeave that Vue never fires for Suspense children
+    pageTransition: false,
     // layoutTransition: process.env.NUXT_PAGE_TRANSITION_DISABLE
     //   ? false
     //   : {
@@ -55,14 +50,20 @@ export default defineNuxtConfig({
     // todo: enable it back after fixing the issue with layout transition
     layoutTransition: false,
 
-    /** In production build we need to load assets using relative path, to achieve the result we are using cdnURL */
-    cdnURL: process.env.NODE_ENV === 'production' ? process.env.NC_CDN_URL || '.' : undefined,
+    /** In production build we need to load assets using absolute path for history-mode routing */
+    cdnURL: process.env.NODE_ENV === 'production' ? process.env.NC_CDN_URL || '/' : undefined,
     head: {
+      htmlAttrs: { lang: 'en' },
       link: [
         {
           rel: 'icon',
           type: 'image/x-icon',
-          href: './favicon.ico',
+          href: '/favicon.ico',
+        },
+        {
+          rel: 'apple-touch-icon',
+          href: '/apple-touch-icon-180x180.png',
+          sizes: '180x180',
         },
 
         ...(process.env.NC_CDN_URL
@@ -83,6 +84,10 @@ export default defineNuxtConfig({
         {
           name: 'viewport',
           content: 'width=device-width, initial-scale=1',
+        },
+        {
+          name: 'theme-color',
+          content: '#3366FF',
         },
         {
           hid: 'description',
@@ -125,8 +130,11 @@ export default defineNuxtConfig({
 
   css: [
     ...(process.env.NC_CDN_URL ? [] : ['~/assets/style/fonts-new.css']),
-    'virtual:windi.css',
-    'virtual:windi-devtools',
+    // Where 'virtual:windi.css' sat. @unocss/nuxt's own injection is a plugin, which lands after
+    // every entry below — that would put the base reset on top of the app's global stylesheets
+    // and flip every utility-vs-global tie. Paired with `unocss.autoImport: false`.
+    '~/assets/css/theme-overrides-base.scss',
+    'uno.css',
     '~/assets/css/global.css',
     '~/assets/style.scss',
     '~/assets/css/theme-overrides.scss',
@@ -137,12 +145,28 @@ export default defineNuxtConfig({
       ncBackendUrl: '',
       env: 'production',
       maxPageDesignerTableRows: 100,
+      // dev picker listener (scripts/dev-comments.mjs): nc-dev sets one per instance; 0 = the page's port + 100
+      devCommentsPort: 0,
+      // NC_CLAUDE_COMMENTS=false turns Claude comments off: no dock, no picks, no listener
+      claudeComments: process.env.NC_CLAUDE_COMMENTS !== 'false',
+      chatwoot: {
+        init: {
+          websiteToken: 'ke2YjiPnKw9gnz4PCq4RuQqR',
+          baseUrl: 'https://app.chatwoot.com',
+        },
+        settings: {
+          darkMode: 'light',
+          hideMessageBubble: true,
+        },
+      },
     },
   },
 
   build: {},
 
   // disabling devtools since causing some significant performance issues when browser console open in development mode
+  // Re-enabling needs @nuxt/devtools >= 4: 3.4.x does `import Git from 'simple-git'`, and the
+  // simple-git@^4 override in the root package.json drops that default export.
   devtools: { enabled: false },
 
   vite: {
@@ -154,73 +178,97 @@ export default defineNuxtConfig({
         ignoreTryCatch: true,
       },
       minify: true,
-      rollupOptions: {},
+      rollupOptions: {
+        output: {
+          manualChunks(id) {
+            if (id.includes('/nocodb-sdk/')) {
+              return 'nocodb-sdk'
+            }
+          },
+        },
+      },
     },
     plugins: [
-      VueI18nPlugin({
-        include: [resolve(dirname('./lang/*.json'))],
-        runtimeOnly: false,
-      }),
-      Icons({
-        autoInstall: false,
-        compiler: 'vue3',
-        defaultClass: 'nc-icon',
-        customCollections: {
-          'nc-icons': FileSystemIconLoader('./assets/nc-icons', (svg) =>
-            svg.replace(/^<svg (?!=\s*data-ignore)/, '<svg stroke="currentColor" '),
-          ),
-          'nc-icons-v2': FileSystemIconLoader('./assets/nc-icons-v2', (svg) =>
-            svg.replace(/^<svg (?!=\s*data-ignore)/, '<svg stroke="currentColor" '),
-          ),
-        },
-      }),
-      Components({
-        resolvers: [
-          AntDesignVueResolver({
-            importStyle: false,
-            resolveIcons: false,
-          }),
-          IconsResolver({
-            prefix: false,
-            enabledCollections: [
-              'ant-design',
-              'bi',
-              'cil',
-              'clarity',
-              'eva',
-              'ic',
-              'logos',
-              'lucide',
-              'material-symbols',
-              'mdi',
-              'mi',
-              'ph',
-              'ri',
-              'system-uicons',
-              'vscode-icons',
-              'simple-icons',
-              'nc-icons',
-              'ion',
-              'tabler',
-              'carbon',
-            ],
-          }),
-        ],
-      }),
-      PurgeIcons({
-        /* PurgeIcons Options */
-        includedCollections: ['emojione'],
-      }),
+      // ee/nuxt.config.ts re-declares these four, and Nuxt's `extends` concatenates
+      // arrays — registering them here too made every SFC run through
+      // unplugin-vue-components twice. EE owns its copies.
+      ...(process.env.EE === 'true'
+        ? []
+        : [
+            VueI18nPlugin({
+              include: [resolve(dirname('./lang/*.json'))],
+              runtimeOnly: false,
+            }),
+            Icons({
+              autoInstall: false,
+              compiler: 'vue3',
+              defaultClass: 'nc-icon',
+              customCollections: {
+                'nc-icons': FileSystemIconLoader('./assets/nc-icons', (svg) =>
+                  svg.replace(/^<svg (?!=\s*data-ignore)/, '<svg stroke="currentColor" '),
+                ),
+                'nc-icons-v2': FileSystemIconLoader('./assets/nc-icons-v2', (svg) =>
+                  svg.replace(/^<svg (?!=\s*data-ignore)/, '<svg stroke="currentColor" '),
+                ),
+              },
+            }),
+            Components({
+              resolvers: [
+                AntDesignVueResolver({
+                  importStyle: false,
+                  resolveIcons: false,
+                }),
+                IconsResolver({
+                  prefix: false,
+                  enabledCollections: [
+                    'ant-design',
+                    'bi',
+                    'cil',
+                    'clarity',
+                    'eva',
+                    'ic',
+                    'logos',
+                    'lucide',
+                    'material-symbols',
+                    'mdi',
+                    'mi',
+                    'ph',
+                    'ri',
+                    'system-uicons',
+                    'vscode-icons',
+                    'simple-icons',
+                    'nc-icons',
+                    'ion',
+                    'tabler',
+                    'carbon',
+                  ],
+                }),
+              ],
+            }),
+            PurgeIcons({
+              /* PurgeIcons Options */
+              includedCollections: ['emojione'],
+            }),
+          ]),
     ],
     define: {
       'process.env.DEBUG': 'false',
       'process.nextTick': 'globalThis.setImmediate',
       'process.env.ANT_MESSAGE_DURATION': process.env.ANT_MESSAGE_DURATION,
+      // CJS deps referencing bare `global` used to be rewritten by rollup's commonjs plugin.
+      // Rolldown's CJS interop leaves the identifier alone, so the app threw
+      // "global is not defined" at boot in production builds.
+      'global': 'globalThis',
     },
     server: {
       watch: {
-        usePolling: true,
+        // Polling is the portable option (Docker / network FS); NC_DEV_FAST=true
+        // swaps in native fs events, which is much cheaper on a local checkout.
+        usePolling: process.env.NC_DEV_FAST !== 'true',
       },
+      // Vite turns this on under coding agents with warn included; a Vue warn
+      // serializes its vnode trace (MBs per line), stalling the page and the log.
+      forwardConsole: { unhandledErrors: true, logLevels: ['error'] },
     },
     resolve: {
       alias: {
@@ -228,6 +276,29 @@ export default defineNuxtConfig({
         util: 'rollup-plugin-node-polyfills/polyfills/util',
         url: 'rollup-plugin-node-polyfills/polyfills/url',
       },
+      // Collaborative editing: TipTap (via @tiptap/pm/* → bare prosemirror-*) and
+      // y-prosemirror both import the same bare prosemirror-*/yjs packages. pnpm
+      // hoisting leaves multiple physical copies (e.g. prosemirror-view 1.37.1 vs
+      // 1.37.2), so y-prosemirror builds decorations with a different
+      // prosemirror-view class than TipTap's EditorView renders with → runtime
+      // "Cannot read properties of undefined (reading 'localsInner')". Force a
+      // single copy of each across the bundle.
+      dedupe: [
+        'yjs',
+        'y-prosemirror',
+        'y-protocols',
+        'lib0',
+        'prosemirror-view',
+        'prosemirror-state',
+        'prosemirror-model',
+        'prosemirror-transform',
+        'prosemirror-keymap',
+        'prosemirror-commands',
+        'prosemirror-schema-list',
+        'prosemirror-history',
+        'prosemirror-gapcursor',
+        'prosemirror-dropcursor',
+      ],
     },
     optimizeDeps: {
       include: [
@@ -254,6 +325,7 @@ export default defineNuxtConfig({
         '@tiptap/vue-3',
         '@vue-flow/additional-components',
         '@vue-flow/core',
+        '@vue-flow/minimap',
         '@vuelidate/core',
         '@vuelidate/validators',
         '@vueuse/integrations/useQRCode',
@@ -264,6 +336,7 @@ export default defineNuxtConfig({
         'dagre',
         'dayjs/plugin/utc',
         'dayjs/plugin/timezone',
+        'dayjs/plugin/relativeTime',
         'deep-object-diff',
         'diff',
         'embla-carousel-vue',
@@ -280,9 +353,12 @@ export default defineNuxtConfig({
         'markdown-it-regexp',
         'markdown-it-task-lists',
         'marked',
+        'mermaid',
         'monaco-editor',
         'monaco-editor/esm/vs/basic-languages/javascript/javascript',
         'papaparse',
+        'prosemirror-changeset',
+        'y-prosemirror',
         'rehype-sanitize',
         'rehype-stringify',
         'remark-parse',
@@ -291,14 +367,11 @@ export default defineNuxtConfig({
         'splitpanes',
         'tippy.js',
         'tiptap-markdown',
-        'turndown',
         'unified',
         'v3-infinite-loading',
         'validator',
         'validator/es/lib/isEmail',
-        'validator/lib/isMobilePhone',
         'vue-advanced-cropper',
-        'vue-barcode-reader',
         'vuedraggable',
         'xlsx',
         'youtube-vue3',
@@ -311,14 +384,60 @@ export default defineNuxtConfig({
         'typesense',
         'vue3-moveable',
         'vue-fullscreen',
+        'cronstrue',
+        'plyr',
+        'leaflet',
+        'leaflet.markercluster',
+        'uuid',
+        '@tiptap/extension-collaboration',
+        '@tiptap/extension-collaboration-cursor',
+        'y-monaco',
+        'yjs',
+        'lib0/encoding',
+        'lib0/decoding',
+        'y-protocols/sync',
+        'y-protocols/awareness',
+        'lib0/buffer',
+        'nocodb-sdk',
+        '@tiptap/extension-task-item',
+        // Vite finds these on first use otherwise, and a mid-session re-optimize
+        // reloads the page.
+        '@ant-design/icons-vue',
+        '@iconify/vue',
+        '@sentry/vue',
+        '@tiptap/extension-paragraph',
+        '@unocss/preset-mini/colors',
+        '@vueuse/integrations/useJwt',
+        'ant-design-vue',
+        'ant-design-vue/es',
+        'ant-design-vue/es/index.js',
+        'axios',
+        'dayjs',
+        'dayjs/plugin/advancedFormat',
+        'dayjs/plugin/customParseFormat.js',
+        'dayjs/plugin/duration.js',
+        'dayjs/plugin/isBetween',
+        'dayjs/plugin/isSameOrAfter',
+        'dayjs/plugin/isSameOrBefore',
+        'dayjs/plugin/relativeTime.js',
+        'dayjs/plugin/timezone.js',
+        'dayjs/plugin/updateLocale',
+        'dayjs/plugin/utc.js',
+        'dayjs/plugin/weekday.js',
+        'grapheme-splitter',
+        'html-entities',
+        'inflection',
+        'pdfjs-dist/legacy/build/pdf.mjs',
+        'pdfobject-vue',
+        'pinia',
+        'rfdc',
+        'socket.io-client',
+        'tinycolor2',
+        'unique-names-generator',
+        'validator/lib/isURL',
+        'vue-dompurify-html',
+        'vue3-text-clamp',
       ],
-      esbuildOptions: {
-        define: {
-          global: 'globalThis',
-        },
-        // Enable esbuild polyfill plugins
-        plugins: [NodeModulesPolyfillPlugin()],
-      },
     },
   },
 
@@ -335,10 +454,10 @@ export default defineNuxtConfig({
     dirs: ['./context', './utils/**', './lib', './composables/**', './store/**', './helpers'],
     imports: [
       { name: 'useI18n', from: 'vue-i18n' },
-      { name: 'message', from: 'ant-design-vue/es' },
-      { name: 'Modal', from: 'ant-design-vue/es' },
-      { name: 'Empty', from: 'ant-design-vue/es' },
-      { name: 'Form', from: 'ant-design-vue/es' },
+      { name: 'message', from: 'ant-design-vue/es/index.js' },
+      { name: 'Modal', from: 'ant-design-vue/es/index.js' },
+      { name: 'Empty', from: 'ant-design-vue/es/index.js' },
+      { name: 'Form', from: 'ant-design-vue/es/index.js' },
       { name: 'useJwt', from: '@vueuse/integrations/useJwt' },
       { name: 'storeToRefs', from: 'pinia' },
     ],

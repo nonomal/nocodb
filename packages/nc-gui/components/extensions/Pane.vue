@@ -137,10 +137,16 @@ const handleAutoScroll = async (id: string) => {
   }
 }
 
-eventBus.on((event, payload) => {
+const extensionEventBusEvent = (event: ExtensionsEvents, payload: any) => {
   if ([ExtensionsEvents.DUPLICATE, ExtensionsEvents.ADD].includes(event) && payload) {
     handleAutoScroll(payload)
   }
+}
+
+eventBus.on(extensionEventBusEvent)
+
+onBeforeUnmount(() => {
+  eventBus.off(extensionEventBusEvent)
 })
 
 onMounted(() => {
@@ -168,7 +174,7 @@ onMounted(() => {
       <div v-show="isPanelExpanded" class="flex flex-col h-full">
         <div
           ref="extensionHeaderRef"
-          class="h-[var(--toolbar-height)] flex items-center gap-3 px-4 py-2 border-b-1 border-gray-200 bg-white"
+          class="h-[var(--toolbar-height)] flex items-center gap-2 px-4 py-2 border-b-1 border-nc-border-gray-medium bg-nc-bg-default"
         >
           <div
             class="flex"
@@ -179,10 +185,10 @@ onMounted(() => {
             <NcTooltip :title="$t('title.hideExtensions')" hide-on-click>
               <div
                 v-e="['c:extension-toggle']"
-                class="flex items-center gap-3 font-weight-700 text-gray-700 text-base cursor-pointer"
+                class="flex items-center gap-3 font-weight-700 text-nc-content-gray-subtle text-base cursor-pointer"
                 @click="toggleExtensionPanel"
               >
-                <GeneralIcon icon="ncPuzzleSolid" class="h-5 w-5 text-gray-700 opacity-85" />
+                <GeneralIcon icon="ncPuzzleSolid" class="h-5 w-5 text-nc-content-gray-subtle opacity-85" />
                 <span v-if="!isOpenSearchBox || width >= 507">{{ $t('general.extensions') }}</span>
               </div>
             </NcTooltip>
@@ -194,7 +200,7 @@ onMounted(() => {
             }"
           >
             <NcButton v-if="!isOpenSearchBox" size="xs" type="text" class="!px-1" @click="handleShowSearchInput">
-              <GeneralIcon icon="search" class="flex-none !text-gray-500" />
+              <GeneralIcon icon="search" class="flex-none !text-nc-content-gray-muted" />
             </NcButton>
             <div v-else class="flex flex-grow items-center justify-end !max-w-[300px]">
               <a-input
@@ -202,12 +208,15 @@ onMounted(() => {
                 v-model:value="searchQuery"
                 type="text"
                 class="nc-input-border-on-value !h-7 !px-3 !py-1 !rounded-lg"
-                placeholder="Search Extension"
+                :placeholder="$t('placeholder.searchExtension')"
                 allow-clear
                 @keydown.esc="handleCloseSearchbox"
               >
                 <template #prefix>
-                  <GeneralIcon icon="search" class="mr-2 h-4 w-4 text-gray-500 group-hover:text-black" />
+                  <GeneralIcon
+                    icon="search"
+                    class="mr-2 h-4 w-4 text-nc-content-gray-muted group-hover:text-nc-content-gray-extreme"
+                  />
                 </template>
               </a-input>
             </div>
@@ -218,13 +227,25 @@ onMounted(() => {
               {{ $t('general.add') }}
             </div>
           </NcButton>
+          <NcTooltip :title="$t('general.close')">
+            <NcButton
+              v-e="['c:extension-toggle']"
+              size="xs"
+              type="text"
+              :aria-label="$t('general.close')"
+              data-testid="nc-extension-pane-close"
+              class="!px-1"
+              @click="toggleExtensionPanel"
+            >
+              <GeneralIcon icon="close" class="w-4 h-4" />
+            </NcButton>
+          </NcTooltip>
         </div>
         <template v-if="extensionList.length === 0">
           <div class="flex-1 flex items-center justify-center flex-col gap-4 w-full nc-scrollbar-md text-center p-4">
-            <div class="text-base font-bold text-nc-content-gray">Supercharge Your Workflow with Extensions</div>
+            <div class="text-base font-bold text-nc-content-gray">{{ $t('labels.extensionsEmptyTitle') }}</div>
             <div class="text-sm text-nc-content-gray-subtle2">
-              Unlock powerful scripts and tools to enhance how you work with your databases. Get started by exploring available
-              extensions.
+              {{ $t('msg.info.extensionsEmptyDescription') }}
             </div>
             <NcButton size="small" @click="toggleMarket">
               <div class="flex items-center gap-1 -ml-3px">
@@ -246,6 +267,7 @@ onMounted(() => {
         <template v-else>
           <Draggable
             :model-value="filteredExtensionList"
+            v-bind="getDraggableAutoScrollOptions({ scrollSensitivity: 100 })"
             draggable=".nc-extension-item"
             item-key="id"
             handle=".nc-extension-drag-handler"
@@ -265,7 +287,7 @@ onMounted(() => {
             </template>
             <template v-if="searchQuery && !filteredExtensionList.length && extensionList.length" #header>
               <div class="w-full h-full flex-1 flex items-center justify-center">
-                <div class="pb-6 text-gray-500 flex flex-col items-center gap-6 text-center">
+                <div class="pb-6 text-nc-content-gray-muted flex flex-col items-center gap-6 text-center">
                   <img
                     src="~assets/img/placeholder/no-search-result-found.png"
                     class="!w-[164px] flex-none"
@@ -298,7 +320,7 @@ onMounted(() => {
 }
 
 .nc-extension-pane {
-  @apply flex flex-col bg-gray-50 rounded-l-xl border-1 border-gray-200 z-30 -mt-1px;
+  @apply flex flex-col bg-nc-bg-gray-extralight rounded-l-xl border-1 border-nc-border-gray-medium z-30 -mt-1px;
 
   box-shadow: 0px 0px 16px 0px rgba(0, 0, 0, 0.16), 0px 8px 8px -4px rgba(0, 0, 0, 0.04);
 }

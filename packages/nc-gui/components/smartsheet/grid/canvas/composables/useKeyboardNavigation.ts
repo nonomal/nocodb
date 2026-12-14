@@ -1,13 +1,37 @@
-import { type ColumnType, UITypes } from 'nocodb-sdk'
+import { type ColumnType, UITypes, isAutoSaved, isManualSaved, isNumericCol } from 'nocodb-sdk'
 import { NO_EDITABLE_CELL } from '../utils/cell'
 import { EDIT_INTERACTABLE } from '../utils/constants'
-import { findFirstExpandedGroupWithPath, findGroupByPath, getDefaultGroupData } from '../utils/groupby'
+import { findFirstExpandedGroupWithPath, findGroupByPath, getDefaultGroupData, getGroupSampleRow } from '../utils/groupby'
+import { throttleHeldKeys } from '../utils/keyboard'
 
 // column types which support delete even when it's in edit state
-const EDIT_MODE_CLEARABLE_TYPES = [UITypes.SingleSelect, UITypes.MultiSelect, UITypes.User]
+const EDIT_MODE_CLEARABLE_TYPES = [UITypes.SingleSelect, UITypes.MultiSelect, UITypes.User, UITypes.GeoData]
 
-const MAX_SELECTION_LIMIT = 100
 const MIN_COLUMN_INDEX = 1
+
+/**
+ * Esc cancels the edit. If this edit's autosave already sent a value, restore the value from before
+ * editing and write it back on close; otherwise keep the stored value, which may be a teammate's.
+ */
+function revertEdit(edit: { row: Row; column: ColumnType; originalValue?: unknown }) {
+  const title = edit.column?.title
+  if (!title || !edit.row?.row || !('originalValue' in edit)) return
+  // Fields that save on every change have nothing left to cancel
+  if (!isAutoSaved(edit.column) && !isManualSaved(edit.column)) return
+
+  const rowMeta = edit.row.rowMeta
+  const autosaved = !!rowMeta.autosavedDuringEdit
+  delete rowMeta.autosavedDuringEdit
+
+  const target = autosaved ? edit.originalValue : edit.row.oldRow?.[title]
+
+  if (!autosaved && deepCompare(edit.row.row[title], target)) return
+
+  edit.row.row[title] = deepClone(target)
+  rowMeta.changed = false
+  rowMeta.skipPendingAutosave = true
+  if (autosaved) rowMeta.writeBackOnClose = true
+}
 export function useKeyboardNavigation({
   activeCell,
   columns,
@@ -30,8 +54,14 @@ export function useKeyboardNavigation({
   isGroupBy,
   getDataCache,
   removeInlineAddRecord,
+  maxSelectionLimit,
+  anchorActiveCell,
+  hostEl,
+  commentCell,
 }: {
   isGroupBy: ComputedRef<boolean>
+  /** Open the selected cell's comment thread (Alt+M). */
+  commentCell?: (row: Row, column: CanvasGridColumn, path: Array<number>) => void
   activeCell: Ref<{ row: number; column: number; path?: Array<number> }>
   triggerReRender: () => void
   columns: ComputedRef<CanvasGridColumn[]>
@@ -45,6 +75,7 @@ export function useKeyboardNavigation({
     y: number
     width: number
     height: number
+    originalValue?: unknown
   } | null>
   copyValue: (target?: Cell, path?: Array<number>) => void
   clearCell: (ctx: { row: number; col: number; path?: Array<number> } | null, skipUpdate?: boolean) => Promise<void>
@@ -79,13 +110,28 @@ export function useKeyboardNavigation({
     isRowSortRequiredRows: ComputedRef<Array<Row>>
   }
   removeInlineAddRecord: Ref<boolean>
+  maxSelectionLimit: ComputedRef<number>
+  /** Interface pages: select the record-sheet's row when nothing is selected. */
+  anchorActiveCell?: () => void
+  /** This grid's element — lets the record-sheet guard tell an embedded grid from the one behind the sheet. */
+  hostEl?: Ref<HTMLElement | null>
 }) {
   const { isDataReadOnly } = useRoles()
   const { $e } = useNuxtApp()
   const meta = inject(MetaInj, ref())
 
   const _handleKeyDown = async (e: KeyboardEvent) => {
-    if (isViewSearchActive() || isCreateViewActive() || isActiveElementInsideExtension()) return
+    // Skip keyboard handling during IME composition (e.g. Japanese, Chinese, Korean input)
+    if (e.isComposing) return
+    // An IME is starting in the proxy textarea; its committed text opens the editor on compositionend
+    if (isGridImeProxy(e.target) && (e.key === 'Process' || e.keyCode === 229)) return
+
+    if ((e.target as HTMLElement)?.closest?.('.nc-smart-text-panel')) return
+    if (isViewSearchActive() || isCreateViewActive() || isActiveElementInsideScriptPane() || isActiveElementInsideExtension())
+      return
+    // Interface editor: keystrokes belong to the properties panel's inputs,
+    // not the grid canvas mounted in the page preview.
+    if (isActiveElementInsideInterfacePanel() || isInterfaceRecordSheetOpen(hostEl?.value)) return
     const activeDropdownEl = document.querySelector(
       '.nc-dropdown-single-select-cell.active,.nc-dropdown-multi-select-cell.active',
     )
@@ -93,20 +139,31 @@ export function useKeyboardNavigation({
       e.preventDefault()
       return true
     }
-    if (isExpandedCellInputExist()) return
+
+    if (isExpandedCellInputExist() || isNcListSearchInputActive()) return
     if (isNcDropdownOpen()) return
     if (isCmdJActive() || cmdKActive()) return
+
     if (isDrawerOrModalExist() || isLinkDropdownExist() || isGeneralOverlayActive()) {
       // If Extension Pane is Active, ignore
       if (!isExtensionPaneActive()) return
+      else if (!isActiveElementInsideExtension() && !isActiveElementInsideScriptPane() && isDrawerOrModalExist()) {
+        // If extension pane open and active drawer or modal is not extension modal then we have to return, else it will prevent keyboard events
+        return
+      }
     }
     const cmdOrCtrl = isMac() ? e.metaKey : e.ctrlKey
     const altOrOptionKey = e.altKey
+    // Alt+R/C/M are grid shortcuts; keep them from reaching cell handlers that start editing on any character.
+    const isAltShortcut = altOrOptionKey && [67, 77, 82].includes(e.keyCode)
 
     let groupPath: Array<number> = []
     let group: CanvasGroup
 
     let defaultData = {}
+
+    // No selection yet (sheet opened by deep link / expand icon) — arrows step from the sheet's record.
+    if (activeCell.value.row === -1 && e.key.startsWith('Arrow')) anchorActiveCell?.()
 
     if (isGroupBy.value) {
       if (activeCell.value.path?.length) {
@@ -117,7 +174,7 @@ export function useKeyboardNavigation({
         else return
       }
       group = findGroupByPath(cachedGroups.value, groupPath)
-      defaultData = getDefaultGroupData(group)
+      defaultData = getDefaultGroupData(group, meta.value?.columns, getGroupSampleRow(getDataCache(groupPath)?.cachedRows.value))
     }
 
     if (cmdOrCtrl && e.key === 'f' && editEnabled.value) {
@@ -144,7 +201,13 @@ export function useKeyboardNavigation({
       }
     }
 
-    if (activeCell.value.row !== -1 && activeCell.value.column !== -1 && selection.value.isSingleCell() && !cmdOrCtrl) {
+    if (
+      activeCell.value.row !== -1 &&
+      activeCell.value.column !== -1 &&
+      selection.value.isSingleCell() &&
+      !cmdOrCtrl &&
+      !isAltShortcut
+    ) {
       const column = columns.value[activeCell.value.column]
       const row = cachedRows.value.get(activeCell.value.row)
       if (row && column?.columnObj && !editEnabled.value) {
@@ -166,6 +229,9 @@ export function useKeyboardNavigation({
     if (cmdOrCtrl && (!editEnabled.value || EDIT_INTERACTABLE.includes(editEnabled.value?.column?.uidt))) {
       switch (e.key.toLowerCase()) {
         case 'c':
+          // If cell is not selected then return
+          if (activeCell.value.row === -1 || activeCell.value.column === -1) return
+
           e.preventDefault()
           copyValue({ row: activeCell.value.row, col: activeCell.value.column }, groupPath)
           return
@@ -204,6 +270,17 @@ export function useKeyboardNavigation({
           // ALT + C
           addNewColumn()
           break
+        }
+        case 77: {
+          // ALT + M
+          const row = cachedRows.value.get(activeCell.value.row)
+          const column = columns.value[activeCell.value.column]
+          if (commentCell && row && column?.columnObj?.id && selection.value.isSingleCell()) {
+            e.preventDefault()
+            $e('c:shortcut', { key: 'ALT + M' })
+            commentCell(row, column, groupPath)
+          }
+          return
         }
       }
     }
@@ -266,6 +343,7 @@ export function useKeyboardNavigation({
 
       case 'Escape':
         if (editEnabled.value) {
+          revertEdit(editEnabled.value)
           editEnabled.value = null
           selection.value.clear()
           selection.value.startRange({ row: activeCell.value.row, col: activeCell.value.column })
@@ -281,7 +359,7 @@ export function useKeyboardNavigation({
           const newRow = moveToExtreme ? 0 : currentEndRow - 1
           if (e.shiftKey) {
             const newEnd = {
-              row: Math.max((selection.value._start?.row ?? 0) - MAX_SELECTION_LIMIT - 1, newRow),
+              row: Math.max((selection.value._start?.row ?? 0) - maxSelectionLimit.value - 1, newRow),
               col: selection.value._end?.col ?? activeCell.value.column,
             }
             selection.value.endRange(newEnd)
@@ -303,7 +381,7 @@ export function useKeyboardNavigation({
           const newRow = moveToExtreme ? lastRow : currentEndRow + 1
           if (e.shiftKey) {
             const newEnd = {
-              row: Math.min((selection.value._start?.row ?? 0) + MAX_SELECTION_LIMIT - 1, newRow),
+              row: Math.min((selection.value._start?.row ?? 0) + maxSelectionLimit.value - 1, newRow),
               col: selection.value._end?.col ?? activeCell.value.column,
             }
             selection.value.endRange(newEnd)
@@ -356,6 +434,13 @@ export function useKeyboardNavigation({
       }
 
       case 'Tab': {
+        // No active cell — nothing to walk from, so let the browser move focus
+        // instead of stepping onto a phantom cell and scrolling to it. This is
+        // what makes Tab behave after an interface-config click deselects: the
+        // grid stands down and native focus traversal takes over. Mirrors the
+        // `case 'c'` precondition above.
+        if (activeCell.value.row === -1 || activeCell.value.column === -1) return
+
         let isAdded = false
         e.preventDefault()
         if (!e.shiftKey && activeCell.value.row === lastRow && activeCell.value.column === lastCol) {
@@ -406,7 +491,68 @@ export function useKeyboardNavigation({
     triggerReRender()
   }
 
-  const handleKeyDown = useThrottleFn(_handleKeyDown, 50)
+  const handleKeyDown = throttleHeldKeys(_handleKeyDown, 50)
 
   useEventListener('keydown', handleKeyDown)
+
+  function isImeEditorTarget(el: Element | null, proxy: HTMLTextAreaElement) {
+    return (
+      el !== proxy &&
+      (el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement || !!(el as HTMLElement)?.isContentEditable)
+    )
+  }
+
+  // Some editors (rich text) focus a few frames after they mount
+  async function waitForImeEditorFocus(proxy: HTMLTextAreaElement) {
+    for (let i = 0; i < 20 && editEnabled.value && !isImeEditorTarget(document.activeElement, proxy); i++) {
+      await new Promise((resolve) => setTimeout(resolve, 25))
+    }
+    return editEnabled.value && isImeEditorTarget(document.activeElement, proxy)
+  }
+
+  // Committed IME text: open the editor the way a typed key does, then type the text into it
+  async function onImeCommit(e: CompositionEvent, proxy: HTMLTextAreaElement) {
+    proxy.value = ''
+    const columnObj = columns.value[activeCell.value.column]?.columnObj
+    // An IME commits full-width digits (e.g. `１` from Windows MS-IME); numeric cells only take ASCII
+    const text =
+      columnObj && isNumericCol(columnObj)
+        ? e.data?.replace(/[０-９．－＋]/g, (c) => String.fromCharCode(c.charCodeAt(0) - 0xfee0))
+        : e.data
+    if (!text) return
+
+    // A lone IME space (full-width in Japanese mode) is the Space shortcut, as on develop
+    if (!editEnabled.value && /^[ \u3000]+$/.test(text)) {
+      await _handleKeyDown(new KeyboardEvent('keydown', { key: ' ' }))
+      return
+    }
+
+    // Committed while the editor was opening (e.g. Korean starts the next syllable on the same key)
+    if (editEnabled.value) {
+      if (await waitForImeEditorFocus(proxy)) document.execCommand('insertText', false, text)
+      return
+    }
+
+    const title = columnObj?.title
+    const row = getDataCache(activeCell.value.path).cachedRows.value.get(activeCell.value.row)?.row
+    const before = title && row ? row[title] : undefined
+
+    await _handleKeyDown(new KeyboardEvent('keydown', { key: text[0] }))
+    if (!editEnabled.value || !(await waitForImeEditorFocus(proxy))) return
+
+    // Handlers that seed the value with the typed key already hold the first character
+    const after = title && row ? row[title] : undefined
+    const seeded = after !== before && typeof after === 'string' && after.endsWith(text[0]!)
+    document.execCommand('insertText', false, seeded ? text.slice(1) : text)
+  }
+
+  // One commit at a time, so a commit that lands while the editor opens is typed after the first
+  let imeCommitQueue: Promise<void> = Promise.resolve()
+
+  useEventListener('compositionend', (e: CompositionEvent) => {
+    const proxy = e.target
+    // The proxy sits beside this grid's canvas; another grid's proxy is not ours
+    if (!isGridImeProxy(proxy) || (hostEl?.value && !proxy.parentElement?.contains(hostEl.value))) return
+    imeCommitQueue = imeCommitQueue.then(() => onImeCommit(e, proxy)).catch(() => {})
+  })
 }

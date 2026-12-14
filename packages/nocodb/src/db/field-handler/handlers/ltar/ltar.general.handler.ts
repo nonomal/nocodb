@@ -1,16 +1,93 @@
-import { RelationTypes } from 'nocodb-sdk';
+import { isDateType, isMMOrMMLike, RelationTypes } from 'nocodb-sdk';
+import { LookupGeneralHandler } from '../lookup/lookup.general.handler';
+import type { UITypes } from 'nocodb-sdk';
 import type CustomKnex from '~/db/CustomKnex';
 import type { Column, LinkToAnotherRecordColumn } from '~/models';
-import type { FilterOptions } from '~/db/field-handler/field-handler.interface';
+import type {
+  FilterOptions,
+  FilterVerificationResult,
+  SortOptions,
+} from '~/db/field-handler/field-handler.interface';
 import type { Knex } from '~/db/CustomKnex';
+import { Filter, Model } from '~/models';
 import {
   getAlias,
   negatedMapping,
 } from '~/db/field-handler/utils/handlerUtils';
-import { Filter, Model } from '~/models';
 import { GenericFieldHandler } from '~/db/field-handler/handlers/generic';
+import { getAliasedSoftDeleteFilter } from '~/helpers/dbHelpers';
+import { getRefTableColumnForFilter } from '~/db/generateLookupSelectQuery';
+
+// Answered by the link itself (has linked records or not), never by the
+// display field.
+const LINK_EMPTINESS_OPS = [
+  'blank',
+  'notblank',
+  'empty',
+  'notempty',
+  'null',
+  'notnull',
+  'checked',
+  'notchecked',
+];
 
 export class LtarGeneralHandler extends GenericFieldHandler {
+  /**
+   * Sort by the linked record's display value — delegates to
+   * `LookupGeneralHandler.applySort` since both produce SQL via
+   * `generateLookupSelectQuery`. Keeps the lookup-chain logic in one place.
+   */
+  override async applySort(
+    qb: Knex.QueryBuilder,
+    column: Column,
+    direction: 'asc' | 'desc',
+    options: SortOptions,
+  ): Promise<void> {
+    return new LookupGeneralHandler().applySort(qb, column, direction, options);
+  }
+
+  /**
+   * A link filter compares against the linked record's display value. In
+   * strict mode a Date display value is checked like a Date filter, so text the
+   * link displays (or `like`) is rejected instead of matching nothing.
+   */
+  override async verifyFilter(
+    filter: Filter,
+    column: Column,
+    options: FilterOptions = {},
+  ): Promise<FilterVerificationResult> {
+    if (
+      !options.strictLinkFilters ||
+      LINK_EMPTINESS_OPS.includes(filter.comparison_op)
+    ) {
+      return { isValid: true };
+    }
+
+    const displayColumn = await getRefTableColumnForFilter(
+      options.context,
+      column,
+      filter.meta?.ltarSubField,
+    );
+    if (!displayColumn || !isDateType(displayColumn.uidt as UITypes)) {
+      return { isValid: true };
+    }
+
+    const result = await options.fieldHandler.verifyFilter(
+      new Filter({ ...filter, fk_column_id: displayColumn.id }),
+      displayColumn,
+      options,
+    );
+    if (result.isValid) return result;
+
+    return {
+      isValid: false,
+      errors: (result.errors ?? []).map(
+        (error) =>
+          `${column.title} filters by its linked ${displayColumn.uidt} field ${displayColumn.title}: ${error}`,
+      ),
+    };
+  }
+
   override async filter(
     knex: CustomKnex,
     filter: Filter,
@@ -25,22 +102,47 @@ export class LtarGeneralHandler extends GenericFieldHandler {
       throwErrorIfInvalid,
       conditionParser: parseConditionV2,
     } = options;
-    const colOptions = (await column.getColOptions(
-      context,
-    )) as LinkToAnotherRecordColumn;
+    // A Date display value can't be matched by text or `like`; reject as no match
+    // instead of sending the SQL a failing comparison.
+    if (!LINK_EMPTINESS_OPS.includes(filter.comparison_op)) {
+      const displayColumn = await getRefTableColumnForFilter(
+        context,
+        column,
+        filter.meta?.ltarSubField,
+      );
+      if (displayColumn && isDateType(displayColumn.uidt as UITypes)) {
+        const verdict = await options.fieldHandler?.verifyFilter(
+          new Filter({ ...filter, fk_column_id: displayColumn.id }),
+          displayColumn,
+          options,
+        );
+        if (verdict && !verdict.isValid) {
+          const negated = filter.comparison_op in negatedMapping;
+          return {
+            clause: (qb: Knex.QueryBuilder) =>
+              qb.whereRaw(negated ? '1 = 1' : '1 = 0'),
+            rootApply: () => {},
+          };
+        }
+      }
+    }
+
+    const isMMLike = isMMOrMMLike(column);
+    const colOptions =
+      (await column.getColOptions()) as LinkToAnotherRecordColumn;
     let rootApply: ((qb: Knex.QueryBuilder) => void) | undefined = undefined;
 
     const { parentContext, childContext, mmContext } =
-      await colOptions.getParentChildContext(context, column);
+      await colOptions.getParentChildContext(column);
 
-    const childColumn = await colOptions.getChildColumn(context);
-    const parentColumn = await colOptions.getParentColumn(context);
-    const childModel = await childColumn.getModel(childContext);
-    await childModel.getColumns(childContext);
-    const parentModel = await parentColumn.getModel(parentContext);
-    await parentModel.getColumns(parentContext);
+    const childColumn = await colOptions.getChildColumn();
+    const parentColumn = await colOptions.getParentColumn();
+    const childModel = await childColumn.getModel();
+    await childModel.getColumns();
+    const parentModel = await parentColumn.getModel();
+    await parentModel.getColumns();
 
-    let relationType = colOptions.type;
+    let relationType = isMMLike ? RelationTypes.MANY_TO_MANY : colOptions.type;
 
     if (relationType === RelationTypes.ONE_TO_ONE) {
       relationType = column.meta?.bt
@@ -80,6 +182,14 @@ export class LtarGeneralHandler extends GenericFieldHandler {
           .count(childColumn.column_name)
           .whereRaw('?? = ??', [childColumnRef, parentColumnRef]);
 
+        const hmCountSoftDeleteFilter = await getAliasedSoftDeleteFilter(
+          childBaseModel,
+          childTableAlias,
+        );
+        if (hmCountSoftDeleteFilter) {
+          selectHmCount.where(hmCountSoftDeleteFilter);
+        }
+
         return {
           rootApply,
           clause: (qb) => {
@@ -94,6 +204,15 @@ export class LtarGeneralHandler extends GenericFieldHandler {
       const selectQb = knex(
         childBaseModel.getTnPath(childModel.table_name, childTableAlias),
       ).select(childColumnRef);
+
+      const hmSoftDeleteFilter = await getAliasedSoftDeleteFilter(
+        childBaseModel,
+        childTableAlias,
+      );
+      if (hmSoftDeleteFilter) {
+        selectQb.where(hmSoftDeleteFilter);
+      }
+
       const parseOperationResult = await parseConditionV2(
         childBaseModel,
         new Filter({
@@ -102,7 +221,13 @@ export class LtarGeneralHandler extends GenericFieldHandler {
             ? negatedMapping[filter.comparison_op]
             : {}),
           fk_model_id: childModel.id,
-          fk_column_id: childModel?.displayValue?.id,
+          fk_column_id: (
+            await getRefTableColumnForFilter(
+              context,
+              column,
+              filter.meta?.ltarSubField,
+            )
+          )?.id,
         }),
         aliasCount,
         childTableAlias,
@@ -149,30 +274,19 @@ export class LtarGeneralHandler extends GenericFieldHandler {
           filter.comparison_op,
         )
       ) {
-        // handle self reference
-        if (parentModel.id === childModel.id) {
-          if (filter.comparison_op === 'blank') {
-            return {
-              rootApply,
-              clause: (qb) => {
-                qb.whereNull(childColumnRef);
-              },
-            };
-          } else {
-            return {
-              rootApply,
-              clause: (qb) => {
-                qb.whereNotNull(childColumnRef);
-              },
-            };
-          }
-        }
-
         const selectBtCount = knex(
           parentBaseModel.getTnPath(parentModel.table_name, parentTableAlias),
         )
           .count(parentColumnRef)
           .where(parentColumnRef, childColumnRef);
+
+        const btCountSoftDeleteFilter = await getAliasedSoftDeleteFilter(
+          parentBaseModel,
+          parentTableAlias,
+        );
+        if (btCountSoftDeleteFilter) {
+          selectBtCount.where(btCountSoftDeleteFilter);
+        }
 
         return {
           rootApply,
@@ -190,6 +304,14 @@ export class LtarGeneralHandler extends GenericFieldHandler {
         parentBaseModel.getTnPath(parentModel.table_name, parentTableAlias),
       ).select(parentColumn.column_name);
 
+      const btSoftDeleteFilter = await getAliasedSoftDeleteFilter(
+        parentBaseModel,
+        parentTableAlias,
+      );
+      if (btSoftDeleteFilter) {
+        selectQb.where(btSoftDeleteFilter);
+      }
+
       const parseOperationResult = await parseConditionV2(
         parentBaseModel,
         new Filter({
@@ -198,7 +320,13 @@ export class LtarGeneralHandler extends GenericFieldHandler {
             ? negatedMapping[filter.comparison_op]
             : {}),
           fk_model_id: parentModel.id,
-          fk_column_id: parentModel?.displayValue?.id,
+          fk_column_id: (
+            await getRefTableColumnForFilter(
+              context,
+              column,
+              filter.meta?.ltarSubField,
+            )
+          )?.id,
         }),
         aliasCount,
         parentTableAlias,
@@ -234,9 +362,9 @@ export class LtarGeneralHandler extends GenericFieldHandler {
         dbDriver: baseModelSqlv2.dbDriver,
       });
 
-      const mmModel = await colOptions.getMMModel(context);
-      const mmParentColumn = await colOptions.getMMParentColumn(context);
-      const mmChildColumn = await colOptions.getMMChildColumn(context);
+      const mmModel = await colOptions.getMMModel();
+      const mmParentColumn = await colOptions.getMMParentColumn();
+      const mmChildColumn = await colOptions.getMMChildColumn();
 
       const assocBaseModel = await Model.getBaseModelSQL(mmContext, {
         model: mmModel,
@@ -293,6 +421,25 @@ export class LtarGeneralHandler extends GenericFieldHandler {
           .count(mmChildColumnRef)
           .where(mmChildColumnRef, childColumnRef);
 
+        // For MM blank/notblank, also check that the referenced parent records aren't deleted
+        // We need a join to the parent table to check soft delete
+        const mmCountSoftDeleteFilter = await getAliasedSoftDeleteFilter(
+          parentBaseModel,
+          parentTableAlias,
+        );
+        if (mmCountSoftDeleteFilter) {
+          selectMmCount
+            .join(
+              parentBaseModel.getTnPath(
+                parentModel.table_name,
+                parentTableAlias,
+              ),
+              mmParentColumnRef,
+              parentColumnRef,
+            )
+            .where(mmCountSoftDeleteFilter);
+        }
+
         return {
           rootApply,
           clause: (qb) => {
@@ -315,6 +462,14 @@ export class LtarGeneralHandler extends GenericFieldHandler {
           parentColumnRef,
         );
 
+      const mmSoftDeleteFilter = await getAliasedSoftDeleteFilter(
+        parentBaseModel,
+        parentTableAlias,
+      );
+      if (mmSoftDeleteFilter) {
+        selectQb.where(mmSoftDeleteFilter);
+      }
+
       const parseOperationResult = await parseConditionV2(
         parentBaseModel,
         new Filter({
@@ -323,7 +478,13 @@ export class LtarGeneralHandler extends GenericFieldHandler {
             ? negatedMapping[filter.comparison_op]
             : {}),
           fk_model_id: parentModel.id,
-          fk_column_id: parentModel?.displayValue?.id,
+          fk_column_id: (
+            await getRefTableColumnForFilter(
+              context,
+              column,
+              filter.meta?.ltarSubField,
+            )
+          )?.id,
         }),
         aliasCount,
         parentTableAlias,

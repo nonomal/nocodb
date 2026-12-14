@@ -8,15 +8,16 @@ import {
   Req,
   UseGuards,
 } from '@nestjs/common';
-import { MigrateService } from 'src/modules/jobs/jobs/export-import/migrate.service';
 import { GlobalGuard } from '~/guards/global/global.guard';
 import { Acl } from '~/middlewares/extract-ids/extract-ids.middleware';
 import { BasesService } from '~/services/bases.service';
 import { Base } from '~/models';
 import { MetaApiLimiterGuard } from '~/guards/meta-api-limiter.guard';
 import { IJobsService } from '~/modules/jobs/jobs-service.interface';
+import { MigrateService } from '~/modules/jobs/jobs/export-import/migrate.service';
 import { TenantContext } from '~/decorators/tenant-context.decorator';
 import { NcContext, NcRequest } from '~/interface/config';
+import { NcError } from '~/helpers/ncError';
 
 @Controller()
 @UseGuards(MetaApiLimiterGuard, GlobalGuard)
@@ -42,16 +43,25 @@ export class MigrateController {
     const base = await Base.get(context, baseId);
 
     if (!base) {
-      throw new Error(`Base not found for id '${baseId}'`);
+      NcError.get(context).baseNotFound(baseId);
     }
 
     const source = (await base.getSources())[0];
 
     if (!source) {
-      throw new Error(`Source not found!`);
+      NcError.get(context).noSourcesFound();
     }
 
-    const url = new URL(body.migrationUrl);
+    let url: URL;
+    try {
+      url = new URL(body.migrationUrl);
+    } catch {
+      NcError.get(context).badRequest('Invalid migration url');
+    }
+
+    if (url.protocol !== 'https:' && url.protocol !== 'http:') {
+      NcError.get(context).badRequest('Invalid migration url protocol');
+    }
 
     const instanceUrl = url.origin;
 
@@ -59,7 +69,7 @@ export class MigrateController {
     const secret = url.searchParams.get('secret');
 
     if (!instanceUrl || !secret) {
-      throw new Error(`Invalid migration url`);
+      NcError.get(context).badRequest('Invalid migration url');
     }
 
     return await this.migrateService.migrateBase({

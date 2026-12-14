@@ -2,34 +2,44 @@ import process from 'process';
 import { Injectable, Logger } from '@nestjs/common';
 import axios from 'axios';
 import { compareVersions, validate } from 'compare-versions';
-import { ViewTypes } from 'nocodb-sdk';
+import { getCircularReplacer, OperationSource, ViewTypes } from 'nocodb-sdk';
 import { ConfigService } from '@nestjs/config';
-import { useAgent } from 'request-filtering-agent';
 import dayjs from 'dayjs';
 import type { ErrorReportReqType } from 'nocodb-sdk';
 import type { AppConfig, NcRequest } from '~/interface/config';
+import { getFilteredAgents } from '~/utils/ssrf';
 import {
-  NC_APP_SETTINGS,
   NC_ATTACHMENT_FIELD_SIZE,
+  NC_BULK_UPDATE_UNDO_LIMIT,
+  NC_DATA_IMPORT_FILE_SIZE,
+  NC_GRID_MAX_SELECTION_LIMIT,
   NC_MAX_ATTACHMENTS_ALLOWED,
+  NC_MAX_TEXT_LENGTH,
 } from '~/constants';
 import SqlMgrv2 from '~/db/sql-mgr/v2/SqlMgrv2';
 import { NcError } from '~/helpers/catchError';
-import { Base, Store, User } from '~/models';
+import { getInstanceCurrencyDefault } from '~/helpers/instanceCurrencyDefault';
+import { checkReadiness } from '~/helpers/healthCheck';
+import { fetchForDataImport } from '~/helpers/dataImportFetch';
+import { Base, User } from '~/models';
 import Noco from '~/Noco';
-import { isCloud, isOnPrem, T } from '~/utils';
-import NcConnectionMgrv2 from '~/utils/common/NcConnectionMgrv2';
+import { isCloud, isEE, isOnPrem, T } from '~/utils';
 import getInstance from '~/utils/getInstance';
 import { CacheScope, MetaTable, RootScopes } from '~/utils/globals';
 import { jdbcToXcConfig } from '~/utils/nc-config/helpers';
+import { NC_DISABLE_UNDO_REDO } from '~/utils/nc-config/constants';
 import { packageVersion } from '~/utils/packageVersion';
 import {
   defaultGroupByLimitConfig,
   defaultLimitConfig,
 } from '~/helpers/extractLimitAndOffset';
-import { DriverClient, NC_DISABLE_SUPPORT_CHAT } from '~/utils/nc-config';
+import {
+  DriverClient,
+  NC_DISABLE_GROUP_BY_AGG,
+  NC_DISABLE_SUPPORT_CHAT,
+} from '~/utils/nc-config';
 import NocoCache from '~/cache/NocoCache';
-import { getCircularReplacer } from '~/utils';
+import { isGlobalSearchEnabled } from '~/db/search/searchIndexMeta';
 
 const versionCache = {
   releaseVersion: null,
@@ -69,7 +79,7 @@ interface AllMeta {
         webhookCount: number | null;
         filterCount: number | null;
         sortCount: number | null;
-        rowCount: ({ totalRecords: number } | null)[] | null;
+        rowCount: null;
         userCount: number | null;
       }
     | { error: string }
@@ -130,6 +140,10 @@ export class UtilsService {
     };
   }
 
+  async appReadiness() {
+    return checkReadiness();
+  }
+
   async _axiosRequestMake(param: {
     body: {
       apiMeta: any;
@@ -176,14 +190,12 @@ export class UtilsService {
         : {},
       responseType: apiMeta.responseType || 'json',
       withCredentials: true,
-      httpAgent: useAgent(apiMeta.url, {
-        stopPortScanningByUrlRedirection: true,
-      }),
-      httpsAgent: useAgent(apiMeta.url, {
-        stopPortScanningByUrlRedirection: true,
+      ...getFilteredAgents({
+        url: apiMeta.url,
+        source: OperationSource.DATA_IMPORT,
       }),
     };
-    const data = await axios(_req);
+    const data = await fetchForDataImport(_req);
     return data?.data;
   }
 
@@ -195,19 +207,21 @@ export class UtilsService {
     const {
       apiMeta: { url },
     } = param.body;
-    const isExcelImport = /.*\.(xls|xlsx|xlsm|ods|ots)/;
-    const isCSVImport = /.*\.(csv)/;
-    const ipBlockList =
-      /(10)(\.([2]([0-5][0-5]|[01234][6-9])|[1][0-9][0-9]|[1-9][0-9]|[0-9])){3}|(172)\.(1[6-9]|2[0-9]|3[0-1])(\.(2[0-4][0-9]|25[0-5]|[1][0-9][0-9]|[1-9][0-9]|[0-9])){2}|(192)\.(168)(\.(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9][0-9]|[0-9])){2}|(0.0.0.0)|localhost?/g;
-    if (
-      ipBlockList.test(url) ||
-      (!isCSVImport.test(url) && !isExcelImport.test(url))
-    ) {
+    // Test the extension against the URL's pathname only, so callers can't
+    // smuggle a non-spreadsheet target by appending `?.csv` to the query
+    // string. `useAgent` in _axiosRequestMake handles SSRF at the socket.
+    let pathname: string;
+    try {
+      pathname = new URL(url).pathname;
+    } catch {
       return {};
     }
-    if (isCSVImport || isExcelImport) {
-      param.body.apiMeta.responseType = 'arraybuffer';
+    const isExcelImport = /\.(xls|xlsx|xlsm|ods|ots)$/i;
+    const isCSVImport = /\.(csv)$/i;
+    if (!isCSVImport.test(pathname) && !isExcelImport.test(pathname)) {
+      return {};
     }
+    param.body.apiMeta.responseType = 'arraybuffer';
     return await this._axiosRequestMake({
       body: param.body,
     });
@@ -255,7 +269,6 @@ export class UtilsService {
               webhookCount,
               filterCount,
               sortCount,
-              rowCount,
               userCount,
             ] = this.extractResultOrNull(
               await Promise.allSettled([
@@ -333,11 +346,19 @@ export class UtilsService {
                     },
                   );
                 })(),
-                // webhooks count
+                // webhooks count (excluding trashed)
                 Noco.ncMeta.metaCount(
                   base.fk_workspace_id,
                   base.id,
                   MetaTable.HOOKS,
+                  {
+                    xcCondition: {
+                      _or: [
+                        { deleted: { eq: false } },
+                        { deleted: { eq: null } },
+                      ],
+                    },
+                  },
                 ),
                 // filters count
                 Noco.ncMeta.metaCount(
@@ -351,18 +372,6 @@ export class UtilsService {
                   base.id,
                   MetaTable.SORT,
                 ),
-                // row count per base
-                base.getSources().then(async (sources) => {
-                  return this.extractResultOrNull(
-                    await Promise.allSettled(
-                      sources.map(async (source) =>
-                        (await NcConnectionMgrv2.getSqlClient(source))
-                          .totalRecords?.()
-                          ?.then((result) => result?.data),
-                      ),
-                    ),
-                  );
-                }),
                 // base users count
                 Noco.ncMeta.metaCount(
                   base.fk_workspace_id,
@@ -385,7 +394,8 @@ export class UtilsService {
               webhookCount,
               filterCount,
               sortCount,
-              rowCount,
+              // Counting rows opens a pool to every source (nocodb/nocodb#12554).
+              rowCount: null,
               userCount,
             };
           }),
@@ -406,17 +416,14 @@ export class UtilsService {
   };
 
   async testConnection(param: { body: any }) {
-    return await SqlMgrv2.testConnection(param.body);
+    return await SqlMgrv2.testConnection(param.body, { requireDatabase: true });
   }
 
   async appInfo(param: { req: { ncSiteUrl: string } }) {
     const baseHasAdmin = !(await User.isFirst());
     const instance = await getInstance();
 
-    let settings: { invite_only_signup?: boolean } = {};
-    try {
-      settings = JSON.parse((await Store.get(NC_APP_SETTINGS, true))?.value);
-    } catch {}
+    const settings = await Noco.getAppSettings();
 
     const oidcAuthEnabled = ['openid', 'oidc'].includes(
       process.env.NC_SSO?.toLowerCase(),
@@ -461,18 +468,26 @@ export class UtilsService {
       ),
       defaultGroupByLimit: defaultGroupByLimitConfig,
       timezone: defaultConnectionConfig.timezone,
+      defaultCurrency: getInstanceCurrencyDefault(),
       ncMin: !!process.env.NC_MIN,
       teleEnabled: process.env.NC_DISABLE_TELE !== 'true',
+      globalSearchEnabled: isGlobalSearchEnabled(),
       errorReportingEnabled: process.env.NC_DISABLE_ERR_REPORTS !== 'true',
       sentryDSN:
         process.env.NC_DISABLE_ERR_REPORTS !== 'true'
           ? process.env.NC_SENTRY_DSN
           : null,
+      sentryEnvironment: process.env.NC_SENTRY_ENVIRONMENT || null,
       auditEnabled: process.env.NC_DISABLE_AUDIT !== 'true',
+      undoRedoEnabled: !NC_DISABLE_UNDO_REDO,
       ncSiteUrl: (param.req as any).ncSiteUrl,
       ee: Noco.isEE(),
       ncAttachmentFieldSize: NC_ATTACHMENT_FIELD_SIZE,
       ncMaxAttachmentsAllowed: NC_MAX_ATTACHMENTS_ALLOWED,
+      ncMaxTextLength: NC_MAX_TEXT_LENGTH,
+      ncDataImportFileSize: NC_DATA_IMPORT_FILE_SIZE,
+      ncGridMaxSelectionLimit: NC_GRID_MAX_SELECTION_LIMIT,
+      ncBulkUpdateUndoLimit: NC_BULK_UPDATE_UNDO_LIMIT,
       isCloud: isCloud,
       automationLogLevel: process.env.NC_AUTOMATION_LOG_LEVEL || 'OFF',
       baseHostName: process.env.NC_BASE_HOST_NAME,
@@ -483,13 +498,19 @@ export class UtilsService {
       mainSubDomain: this.configService.get('mainSubDomain', { infer: true }),
       dashboardPath: this.configService.get('dashboardPath', { infer: true }),
       inviteOnlySignup: settings.invite_only_signup,
+      restrictWorkspaceCreation: settings.restrict_workspace_creation,
+      allowEmailSigninWithSso: settings.allow_email_signin_with_sso,
+      allowReportingAbuse: settings.allow_reporting_abuse,
       samlProviderName,
       samlAuthEnabled,
       giftUrl,
       prodReady: Noco.getConfig()?.meta?.db?.client !== DriverClient.SQLITE,
-      allowLocalUrl: process.env.NC_ALLOW_LOCAL_HOOKS === 'true',
+      allowLocalUrl:
+        process.env.NC_WEBHOOK_ALLOW_PRIVATE_NETWORK === 'true' ||
+        process.env.NC_ALLOW_LOCAL_HOOKS === 'true',
       isOnPrem,
       disableSupportChat: NC_DISABLE_SUPPORT_CHAT,
+      disableGroupByAggregation: NC_DISABLE_GROUP_BY_AGG,
       /**
        * Allow disabling onboarding flow based on env variable or development mode
        *
@@ -499,6 +520,22 @@ export class UtilsService {
         process.env.NC_DISABLE_ONBOARDING_FLOW === 'true' ||
         process.env.NODE_ENV === 'development' ||
         process.env.NODE_ENV === 'test',
+      /**
+       * Kill switch for in-app product tours.
+       *
+       * Hard-disabled under `test` so tour overlays can never intercept clicks
+       * in the Playwright suite. Unlike `disableOnboardingFlow` this stays
+       * ENABLED in `development` — engineers need to see tours while authoring
+       * them.
+       */
+      disableTours:
+        process.env.NC_DISABLE_TOURS === 'true' ||
+        process.env.NODE_ENV === 'test',
+      ...(isEE === false
+        ? {
+            defaultWorkspaceId: Noco.ncDefaultWorkspaceId || null,
+          }
+        : {}),
     };
 
     return result;
@@ -533,14 +570,14 @@ export class UtilsService {
 
     const cacheKey = `${CacheScope.PRODUCT_FEED}:${type}:${pageNum}:${perPage}`;
 
-    const cachedData = await NocoCache.get(cacheKey, 'json');
+    const cachedData = await NocoCache.get('root', cacheKey, 'json');
 
     if (cachedData) {
       try {
         return JSON.parse(cachedData);
       } catch (e) {
         this.logger.error(e?.message, e);
-        await NocoCache.del(cacheKey);
+        await NocoCache.del('root', cacheKey);
       }
     }
 
@@ -575,8 +612,9 @@ export class UtilsService {
     // The feed includes the attachments, which has the presigned URL
     // So the cache should match the presigned URL cache
     await NocoCache.setExpiring(
+      'root',
       cacheKey,
-      JSON.stringify(response.data, getCircularReplacer),
+      JSON.stringify(response.data, getCircularReplacer()),
       Number.isNaN(parseInt(process.env.NC_ATTACHMENT_EXPIRE_SECONDS))
         ? 2 * 60 * 60
         : parseInt(process.env.NC_ATTACHMENT_EXPIRE_SECONDS),
@@ -588,14 +626,14 @@ export class UtilsService {
   async cloudFeatures(_req: NcRequest) {
     const cacheKey = `${CacheScope.CLOUD_FEATURES}`;
 
-    const cachedData = await NocoCache.get(cacheKey, 'json');
+    const cachedData = await NocoCache.get('root', cacheKey, 'json');
 
     if (cachedData) {
       try {
         return JSON.parse(cachedData);
       } catch (e) {
         this.logger.error(e?.message, e);
-        await NocoCache.del(cacheKey);
+        await NocoCache.del('root', cacheKey);
       }
     }
 
@@ -621,8 +659,9 @@ export class UtilsService {
     }
 
     await NocoCache.setExpiring(
+      'root',
       cacheKey,
-      JSON.stringify(response.data, getCircularReplacer),
+      JSON.stringify(response.data, getCircularReplacer()),
       3 * 60 * 60,
     );
 

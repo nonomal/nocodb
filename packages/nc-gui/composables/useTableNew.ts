@@ -1,12 +1,12 @@
 import type { ColumnType, LinkToAnotherRecordType, TableType } from 'nocodb-sdk'
-import { UITypes, isSystemColumn } from 'nocodb-sdk'
+import { UITypes, getFirstNonPersonalView, isSystemColumn } from 'nocodb-sdk'
 import type { SidebarTableNode } from '~/lib/types'
 import { generateUniqueTitle as generateTitle } from '#imports'
 
 export function useTableNew(param: {
   onTableCreate?: (tableMeta: TableType) => void
   baseId: string
-  sourceId?: ComputedRef<string | undefined>
+  sourceId?: Ref<string | undefined>
 }) {
   const table = reactive<{ title: string; table_name: string; description?: string; columns: string[]; is_hybrid: boolean }>({
     title: '',
@@ -37,7 +37,7 @@ export function useTableNew(param: {
 
   const { loadTables, baseUrl, isXcdbBase } = useBase()
 
-  const { loadViews } = useViewsStore()
+  const { loadViews, getViewReadableUrlSlug } = useViewsStore()
 
   const { openedViewsTab, viewsByTable } = storeToRefs(useViewsStore())
 
@@ -72,8 +72,22 @@ export function useTableNew(param: {
 
     const navigateToTable = async () => {
       if (navigate && openedViewsTab.value === 'view') {
+        // TODO: use getFirstNonPersonalView(table?.views ?? [], { includeViewType: ViewTypes.GRID }) so we don't default to a personal or non-grid view
+        let defaultView = table?.views?.[0]
+
+        if (!defaultView && table.base_id) {
+          const key = `${table.base_id}:${table.id}`
+          const views = viewsByTable.value.get(key) ?? []
+
+          defaultView = getFirstNonPersonalView(views)
+        }
+
+        const slug = defaultView ? getViewReadableUrlSlug({ tableTitle: table.title, viewOrViewTitle: defaultView }) : ''
+
         await navigateTo(
-          `${cmdOrCtrl ? '#' : ''}/${workspaceIdOrType}/${baseIdOrBaseId}/${table?.id}`,
+          `${cmdOrCtrl ? '#' : ''}/${workspaceIdOrType}/${baseIdOrBaseId}/${table?.id}${
+            slug ? `/${defaultView!.id}/${slug}` : ''
+          }`,
           cmdOrCtrl
             ? {
                 open: navigateToBlankTargetOpenOption,
@@ -85,23 +99,26 @@ export function useTableNew(param: {
       table.isViewsLoading = true
 
       try {
-        await loadViews({ tableId: table.id as string })
+        await loadViews({ tableId: table.id as string, baseId: table.base_id as string })
 
-        const views = viewsByTable.value.get(table.id as string) ?? []
-        if (navigate && openedViewsTab.value !== 'view' && views.length && views[0].id) {
-          // find the default view and navigate to it, if not found navigate to the first one
-          const defaultView = views.find((v) => v.is_default) || views[0]
+        if (table.base_id) {
+          const key = `${table.base_id}:${table.id}`
+          const views = viewsByTable.value.get(key) ?? []
+          if (navigate && openedViewsTab.value !== 'view' && views.length && views[0].id) {
+            // find the default view and navigate to it, if not found navigate to the first one
+            const defaultView = getFirstNonPersonalView(views)
 
-          await navigateTo(
-            `${cmdOrCtrl ? '#' : ''}/${workspaceIdOrType}/${baseIdOrBaseId}/${table?.id}/${defaultView.id}/${
-              openedViewsTab.value
-            }`,
-            cmdOrCtrl
-              ? {
-                  open: navigateToBlankTargetOpenOption,
-                }
-              : undefined,
-          )
+            await navigateTo(
+              `${cmdOrCtrl ? '#' : ''}/${workspaceIdOrType}/${baseIdOrBaseId}/${table?.id}/${
+                defaultView.id
+              }/${getViewReadableUrlSlug({ tableTitle: table.title, viewOrViewTitle: defaultView })}}/${openedViewsTab.value}`,
+              cmdOrCtrl
+                ? {
+                    open: navigateToBlankTargetOpenOption,
+                  }
+                : undefined,
+            )
+          }
         }
       } catch (e) {
         console.error(e)
@@ -114,7 +131,7 @@ export function useTableNew(param: {
       table.isMetaLoading = true
 
       try {
-        await getMeta(table.id as string)
+        await getMeta({ baseId: table.base_id as string, tableIdOrTitle: table.id as string })
       } catch (e) {
         console.error(e)
       } finally {
@@ -209,33 +226,40 @@ export function useTableNew(param: {
       width: 450,
       async onOk() {
         try {
-          const meta = (await getMeta(table.id as string, true)) as TableType
+          const meta = (await getMeta({
+            baseId: table.base_id as string,
+            tableIdOrTitle: table.id as string,
+            force: true,
+          })) as TableType
           const relationColumns = meta?.columns?.filter((c) => c.uidt === UITypes.LinkToAnotherRecord && !isSystemColumn(c))
 
           if (relationColumns?.length && !isXcdbBase(table.source_id)) {
             const refColMsgs = await Promise.all(
               relationColumns.map(async (c, i) => {
-                const refMeta = (await getMeta(
-                  (c?.colOptions as LinkToAnotherRecordType)?.fk_related_model_id as string,
-                )) as TableType
+                const refMeta = (await getMeta({
+                  baseId: table.base_id as string,
+                  tableIdOrTitle: (c?.colOptions as LinkToAnotherRecordType)?.fk_related_model_id as string,
+                })) as TableType
                 return `${i + 1}. ${c.title} is a LinkToAnotherRecord of ${(refMeta && refMeta.title) || c.title}`
               }),
             )
-            message.info(
-              h('div', {
-                innerHTML: `<div style="padding:10px 4px">Unable to delete tables because of the following.
-              <br><br>${refColMsgs.join('<br>')}<br><br>
-              Delete them & try again</div>`,
-              }),
-            )
+            message.info({ content: buildTableDeleteDependencyMessage(refColMsgs) })
             return
           }
 
-          await $api.dbTable.delete(table?.id as string)
+          await $api.internal.postOperation(
+            table.fk_workspace_id!,
+            table.base_id!,
+            {
+              operation: 'tableDelete',
+              tableId: table.id as string,
+            },
+            {},
+          )
 
           await loadTables()
 
-          removeMeta(table.id as string)
+          removeMeta(table.base_id as string, table.id as string, true)
           refreshCommandPalette()
           // Deleted table successfully
           message.info(t('msg.info.tableDeleted'))

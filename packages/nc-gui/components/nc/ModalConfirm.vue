@@ -74,6 +74,9 @@ export interface NcConfirmModalProps extends NcModalProps {
 
   cancelProps?: Partial<NcButtonProps>
 
+  /** Extra HTML attributes for the `.nc-modal-confirm` wrapper div */
+  wrapperProps?: Record<string, any>
+
   /** Determines which button gets focus on open */
   focusBtn?: 'ok' | 'cancel' | null
 }
@@ -106,7 +109,10 @@ const props = withDefaults(defineProps<NcConfirmModalProps>(), {
 
 const emits = defineEmits<Emits>()
 
-const { visible: _visible, showOkBtn: _showOkBtn, showCancelBtn: _showCancelBtn, ...restProps } = props
+const restProps = computed(() => {
+  const { visible: _visible, showOkBtn: _showOkBtn, showCancelBtn: _showCancelBtn, ...rest } = props
+  return rest
+})
 
 const initialFocus = ref<boolean>(false)
 
@@ -218,7 +224,7 @@ useSelectedCellKeydownListener(
 
 <template>
   <NcModal v-bind="restProps" v-model:visible="vModel" title="" wrap-class-name="nc-modal-confirm-wrapper">
-    <div class="nc-modal-confirm flex flex-col gap-5" :class="[`nc-modal-confirm-type-${type}`]">
+    <div class="nc-modal-confirm flex flex-col gap-5" :class="[`nc-modal-confirm-type-${type}`]" v-bind="wrapperProps">
       <div class="flex gap-4">
         <div v-if="showIcon" class="nc-modal-confirm-icon-wrapper">
           <slot name="icon">
@@ -239,7 +245,7 @@ useSelectedCellKeydownListener(
       </div>
       <slot name="extraContent"></slot>
 
-      <div class="flex flex-row w-full justify-end gap-2">
+      <div class="flex flex-row w-full justify-end gap-2 empty:hidden">
         <NcButton
           v-if="showCancelBtn"
           ref="cancelBtnRef"
@@ -291,19 +297,19 @@ useSelectedCellKeydownListener(
 
   &.nc-modal-confirm-type-success {
     .nc-modal-confirm-icon-wrapper {
-      @apply text-nc-content-green-dark;
+      @apply text-green-700;
     }
   }
 
   &.nc-modal-confirm-type-error {
     .nc-modal-confirm-icon-wrapper {
-      @apply text-nc-content-red-dark;
+      @apply text-red-700;
     }
   }
 
   &.nc-modal-confirm-type-warning {
     .nc-modal-confirm-icon-wrapper {
-      @apply text-nc-content-orange-medium;
+      @apply text-orange-500;
     }
   }
 

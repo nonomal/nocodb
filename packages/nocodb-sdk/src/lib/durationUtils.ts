@@ -14,36 +14,68 @@ export const convertMS2Duration = (val: any, durationType: number) => {
   if (val === '' || val === null || val === undefined) {
     return val;
   }
-  // 600.000 s --> 10:00 (10 mins)
-  const milliseconds = Math.round((val % 1) * 1000);
-  const centiseconds = Math.round(milliseconds / 10);
-  const deciseconds = Math.round(centiseconds / 10);
-  const hours = Math.floor(parseInt(val, 10) / (60 * 60));
-  const minutes = Math.floor((parseInt(val, 10) - hours * 60 * 60) / 60);
-  const seconds = parseInt(val, 10) - hours * 60 * 60 - minutes * 60;
-
   if (durationType === 0) {
     // h:mm
-    return `${padZero(hours)}:${padZero(minutes + (seconds >= 30 ? 1 : 0))}`;
-  } else if (durationType === 1) {
+    const totalMinutes = Math.round(val / 60);
+    return `${padZero(Math.floor(totalMinutes / 60))}:${padZero(
+      totalMinutes % 60
+    )}`;
+  }
+
+  // Round the total once so fractional units carry into seconds and minutes.
+  const precision =
+    durationType >= 2 && durationType <= 4 ? 10 ** (durationType - 1) : 1;
+  const totalUnits =
+    precision > 1 ? Math.round(val * precision) : parseInt(val, 10);
+  const totalSeconds = Math.floor(totalUnits / precision);
+  const hours = Math.floor(totalSeconds / 3600);
+  const minutes = Math.floor((totalSeconds - hours * 3600) / 60);
+  const seconds = totalSeconds - hours * 3600 - minutes * 60;
+  const fraction = totalUnits % precision;
+
+  if (durationType === 1) {
     // h:mm:ss
     return `${padZero(hours)}:${padZero(minutes)}:${padZero(seconds)}`;
   } else if (durationType === 2) {
     // h:mm:ss.s
     return `${padZero(hours)}:${padZero(minutes)}:${padZero(
       seconds
-    )}.${deciseconds}`;
+    )}.${fraction}`;
   } else if (durationType === 3) {
     // h:mm:ss.ss
     return `${padZero(hours)}:${padZero(minutes)}:${padZero(seconds)}.${padZero(
-      centiseconds
+      fraction
     )}`;
   } else if (durationType === 4) {
     // h:mm:ss.sss
     return `${padZero(hours)}:${padZero(minutes)}:${padZero(seconds)}.${padZero(
-      milliseconds,
+      fraction,
       true
     )}`;
+  } else if (durationType >= 5) {
+    const totalSec = parseInt(val, 10);
+    const days = Math.floor(totalSec / 86400);
+    const rem = totalSec % 86400;
+    const remH = Math.floor(rem / 3600);
+    const remM = Math.floor((rem % 3600) / 60);
+    const remS = rem % 60;
+
+    if (durationType === 5) {
+      // d h
+      return `${days}d ${remH}h`;
+    } else if (durationType === 6) {
+      // d h:mm
+      return `${days}d ${padZero(remH)}:${padZero(remM)}`;
+    } else if (durationType === 7) {
+      // d h:mm:ss
+      return `${days}d ${padZero(remH)}:${padZero(remM)}:${padZero(remS)}`;
+    } else if (durationType === 8) {
+      // d h m
+      return `${days}d ${remH}h ${remM}m`;
+    } else if (durationType === 9) {
+      // d h m s
+      return `${days}d ${remH}h ${remM}m ${remS}s`;
+    }
   }
   return val;
 };
@@ -54,11 +86,29 @@ export const convertDurationToSeconds = (val: any, durationType: number) => {
     _sec: 0,
     _isValid: true,
   };
+  // The unanchored h:mm regexes would read "-60" as 60 minutes.
+  if (typeof val === 'string' && val.trim().startsWith('-')) {
+    res._isValid = false;
+    return res;
+  }
   const durationRegex = durationOptions[durationType].regex;
   if (durationRegex.test(val)) {
     let h, mm, ss;
     const groups = val.match(durationRegex);
-    if (groups[0] && groups[1] && !groups[2] && !groups[3] && !groups[4]) {
+    if (durationType >= 5) {
+      // Day-based formats: groups are (days, hours, minutes, seconds)
+      const d = parseInt(groups[1] || '0', 10);
+      h = parseInt(groups[2] || '0', 10);
+      mm = parseInt(groups[3] || '0', 10);
+      ss = parseInt(groups[4] || '0', 10);
+      res._sec = d * 86400 + h * 3600 + mm * 60 + ss;
+    } else if (
+      groups[0] &&
+      groups[1] &&
+      !groups[2] &&
+      !groups[3] &&
+      !groups[4]
+    ) {
       const val = parseInt(groups[1], 10);
       if (groups.input.slice(-1) === ':') {
         // e.g. 30:

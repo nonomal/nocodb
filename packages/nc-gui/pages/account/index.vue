@@ -3,23 +3,18 @@ definePageMeta({
   hideHeader: true,
 })
 
-const { emailConfigured, storageConfigured, loadSetupApps } = useProvideAccountSetupStore()
-
-const { isUIAllowed } = useRoles()
-
 const $route = useRoute()
 
-const { appInfo, signedIn, signOut } = useGlobal()
+const { signedIn, signOut, isMobileMode } = useGlobal()
 
-const selectedKeys = computed(() => [
-  /^\/account\/users\/?$/.test($route.fullPath)
-    ? isUIAllowed('superAdminUserManagement')
-      ? 'list'
-      : 'settings'
-    : $route.params.nestedPage ?? $route.params.page,
-])
+const selectedKeys = computed(() => [$route.params.nestedPage ?? $route.params.page])
 
-const openKeys = ref([/^\/account\/users/.test($route.fullPath) && 'users'])
+const openKeys = ref([])
+
+// Phones show either the menu or the page, never both side by side
+const isMobileMenuOpen = ref(false)
+
+const backRoute = computed(() => ncBackRoute().get())
 
 const logout = async () => {
   await signOut({
@@ -27,15 +22,12 @@ const logout = async () => {
   })
 }
 
-const isSetupPageAllowed = computed(() => isUIAllowed('superAdminSetup') && (!isEeUI || appInfo.value.isOnPrem))
-
-watchEffect(() => {
-  if (isSetupPageAllowed.value) {
-    loadSetupApps()
-  }
-})
-
-const isPending = computed(() => !emailConfigured.value || !storageConfigured.value)
+watch(
+  () => $route.fullPath,
+  () => {
+    isMobileMenuOpen.value = false
+  },
+)
 </script>
 
 <template>
@@ -45,13 +37,17 @@ const isPending = computed(() => !emailConfigured.value || !storageConfigured.va
         <div class="h-full flex">
           <!-- Side tabs -->
 
-          <div class="h-full bg-white nc-user-sidebar overflow-y-auto nc-scrollbar-thin min-w-[312px]">
+          <div
+            v-show="!isMobileMode || isMobileMenuOpen"
+            class="h-full bg-nc-bg-gray-sidebar nc-user-sidebar overflow-y-auto nc-scrollbar-thin min-w-[312px] xs:(min-w-0 w-full)"
+          >
             <NcMenu
               v-model:open-keys="openKeys"
               v-model:selected-keys="selectedKeys"
               :inline-indent="16"
               class="tabs-menu h-full"
               mode="inline"
+              @click="isMobileMenuOpen = false"
             >
               <div class="h-[var(--topbar-height)] flex items-center children:flex-none">
                 <NcButton
@@ -59,9 +55,9 @@ const isPending = computed(() => !emailConfigured.value || !storageConfigured.va
                   v-e="['c:navbar:home']"
                   type="text"
                   size="small"
-                  class="transition-all duration-200 mx-2 cursor-pointer transform hover:bg-gray-100 nc-noco-brand-icon"
+                  class="transition-all duration-200 mx-2 cursor-pointer transform hover:bg-nc-bg-gray-light nc-noco-brand-icon"
                   data-testid="nc-noco-brand-icon"
-                  @click="navigateTo('/')"
+                  @click="navigateTo(backRoute)"
                 >
                   <div class="flex flex-row gap-x-2 items-center">
                     <GeneralIcon icon="ncArrowLeft" />
@@ -72,32 +68,6 @@ const isPending = computed(() => !emailConfigured.value || !storageConfigured.va
               <NcDivider class="!mt-0" />
 
               <div class="text-sm text-nc-content-gray-muted font-semibold ml-4 py-1.5 mt-2">{{ $t('labels.account') }}</div>
-              <NcMenuItem
-                v-if="isSetupPageAllowed"
-                key="profile"
-                class="item"
-                :class="{
-                  active: $route.path?.startsWith('/account/setup'),
-                }"
-                @click="navigateTo('/account/setup')"
-              >
-                <div class="flex items-center space-x-2 w-full">
-                  <GeneralIcon icon="ncSliders" class="!h-4 !w-4" />
-
-                  <div class="select-none">
-                    {{ $t('labels.setup') }}
-                  </div>
-                  <span class="flex-grow" />
-                  <NcTooltip v-if="isPending">
-                    <template #title>
-                      <span>
-                        {{ $t('activity.pending') }}
-                      </span>
-                    </template>
-                    <GeneralIcon icon="ncAlertCircle" class="text-orange-500 w-4 h-4 nc-pending" />
-                  </NcTooltip>
-                </div>
-              </NcMenuItem>
 
               <NcMenuItem
                 key="profile"
@@ -114,113 +84,85 @@ const isPending = computed(() => !emailConfigured.value || !storageConfigured.va
                 </div>
               </NcMenuItem>
               <NcMenuItem
+                key="preferences"
+                class="item"
+                :class="{
+                  active: $route.params.page === 'preferences',
+                }"
+                data-testid="nc-account-sidebar-preferences"
+                @click="navigateTo('/account/preferences')"
+              >
+                <div class="flex items-center space-x-2">
+                  <GeneralIcon icon="ncSlidersHorizontal" class="!h-4 !w-4" />
+
+                  <div class="select-none">{{ $t('labels.preferences') }}</div>
+                </div>
+              </NcMenuItem>
+              <NcMenuItem
                 key="tokens"
                 class="item"
                 :class="{
-                  active: $route.params.page === 'tokens',
+                  active: $route.params.page === 'tokens' || $route.path.startsWith('/account/tokens'),
                 }"
                 @click="navigateTo('/account/tokens')"
               >
                 <div class="flex items-center space-x-2">
-                  <MdiShieldKeyOutline />
+                  <GeneralIcon icon="ncKey2" class="h-4 w-4 flex-none" />
 
-                  <div class="select-none">{{ $t('title.tokens') }}</div>
+                  <div class="select-none">{{ $t('title.apiTokens') }}</div>
                 </div>
               </NcMenuItem>
               <NcMenuItem
-                v-if="isUIAllowed('superAdminAppStore') && !isEeUI"
-                key="apps"
-                class="item w-full"
+                key="mcp"
                 :class="{
-                  active: $route.params.page === 'apps',
+                  active: $route.params.page === 'mcp',
                 }"
-                @click="navigateTo('/account/apps')"
+                class="item"
+                @click="navigateTo('/account/mcp')"
               >
-                <div class="flex items-center gap-2 w-full">
-                  <component :is="iconMap.appStore" />
+                <div class="flex items-center space-x-2">
+                  <GeneralIcon icon="mcp" class="h-4 w-4 flex-none" />
 
-                  <div class="select-none text-sm">{{ $t('title.appStore') }}</div>
-                  <span class="flex-grow" />
-                  <NcToolti>
-                    <template #title>
-                      <span>
-                        App store will soon be removed. Email & Storage plugins are now available in Accounts/Setup page. Rest of
-                        the plugins here will be moved to integrations.
-                      </span>
-                    </template>
-                    <GeneralIcon icon="ncAlertCircle" class="text-orange-500 w-4 h-4 nc-pending" />
-                  </NcToolti>
+                  <div class="select-none">{{ $t('title.mcpServer') }}</div>
                 </div>
               </NcMenuItem>
-              <a-sub-menu key="users" class="!bg-white !my-0">
-                <template #icon>
-                  <GeneralIcon icon="ncUsers" class="!h- !w-4" />
-                </template>
-                <template #title>{{ $t('objects.users') }}</template>
-
-                <template #expandIcon="{ isOpen }">
-                  <NcButton type="text" size="xxsmall" class="">
-                    <GeneralIcon
-                      icon="chevronRight"
-                      class="flex-none cursor-pointer transform transition-transform duration-200 text-[20px]"
-                      :class="{ '!rotate-90': isOpen }"
-                    />
-                  </NcButton>
-                </template>
-
-                <NcMenuItem
-                  v-if="isUIAllowed('superAdminUserManagement') && !isEeUI"
-                  key="list"
-                  class="text-xs item"
-                  :class="{
-                    active: $route.params.nestedPage === 'list',
-                  }"
-                  @click="navigateTo('/account/users/list')"
-                >
-                  <span class="ml-4">{{ $t('title.userManagement') }}</span>
-                </NcMenuItem>
-                <NcMenuItem
-                  key="password-reset"
-                  class="text-xs item"
-                  :class="{
-                    active: $route.params.nestedPage === 'password-reset',
-                  }"
-                  @click="navigateTo('/account/users/password-reset')"
-                >
-                  <span class="ml-4">{{ $t('title.resetPasswordMenu') }}</span>
-                </NcMenuItem>
-                <NcMenuItem
-                  v-if="isUIAllowed('superAdminAppSettings') && !isEeUI"
-                  key="settings"
-                  class="text-xs item"
-                  :class="{
-                    active: $route.params.nestedPage === 'settings',
-                  }"
-                  @click="navigateTo('/account/users/settings')"
-                >
-                  <span class="ml-4">{{ $t('activity.settings') }}</span>
-                </NcMenuItem>
-              </a-sub-menu>
+              <NcMenuItem
+                key="password-reset"
+                class="item"
+                :class="{
+                  active: $route.params.nestedPage === 'password-reset',
+                }"
+                @click="navigateTo('/account/users/password-reset')"
+              >
+                <div class="flex items-center space-x-2">
+                  <GeneralIcon icon="ncLock" class="!h-4 !w-4" />
+                  <div class="select-none">{{ $t('title.resetPasswordMenu') }}</div>
+                </div>
+              </NcMenuItem>
             </NcMenu>
           </div>
 
           <!-- Sub Tabs -->
 
-          <div class="h-full flex-1 flex flex-col overflow-y-auto nc-scrollbar-thin">
+          <div
+            v-show="!isMobileMode || !isMobileMenuOpen"
+            class="h-full flex-1 flex flex-col overflow-y-auto nc-scrollbar-thin min-w-0"
+          >
             <div class="flex flex-row pt-2 px-2 items-center">
-              <div class="flex-1">
-                <LazyAccountBreadcrumb />
+              <NcButton
+                v-if="isMobileMode"
+                class="nc-account-mobile-menu-btn mr-1"
+                type="text"
+                size="small"
+                @click="isMobileMenuOpen = true"
+              >
+                <GeneralIcon icon="menu" />
+              </NcButton>
+              <div class="nc-account-breadcrumb flex-1 min-w-0 overflow-hidden">
+                <AccountBreadcrumb />
               </div>
 
-              <LazyGeneralReleaseInfo />
-
-              <NcTooltip placement="bottom" class="mr-4">
-                <template #title>{{ $t('labels.community.communityTranslated') }}</template>
-
-                <div class="flex items-center">
-                  <LazyGeneralLanguage button class="cursor-pointer text-2xl hover:text-gray-800" />
-                </div>
-              </NcTooltip>
+              <GeneralReleaseInfo />
 
               <template v-if="signedIn">
                 <NcDropdown :trigger="['click']" overlay-class-name="nc-dropdown-user-accounts-menu">
@@ -228,7 +170,7 @@ const isPending = computed(() => !emailConfigured.value || !storageConfigured.va
                     <component
                       :is="iconMap.threeDotVertical"
                       data-testid="nc-menu-accounts"
-                      class="md:text-lg cursor-pointer hover:text-gray-800 nc-menu-accounts"
+                      class="md:text-lg cursor-pointer hover:text-nc-content-gray nc-menu-accounts"
                       @click.prevent
                     />
                   </NcButton>
@@ -270,29 +212,33 @@ const isPending = computed(() => !emailConfigured.value || !storageConfigured.va
 
 :deep(.nc-user-sidebar .ant-menu-item-only-child),
 :deep(.ant-menu-submenu-title) {
-  @apply !h-[30px] !leading-[30px];
+  @apply !h-[28px] !leading-[28px];
 }
 
 :deep(.ant-menu-submenu-arrow) {
-  @apply !text-gray-400;
+  @apply !text-nc-content-gray-disabled;
 }
 
 :deep(.ant-menu-submenu-selected .ant-menu-submenu-arrow) {
   @apply !text-inherit;
 }
 .tabs-menu {
+  @apply bg-nc-bg-gray-sidebar;
+
   :deep(.item) {
-    @apply select-none mx-2 !px-3 !text-sm !rounded-md !mb-1 text-nc-content-gray-subtle !hover:(bg-nc-bg-gray-medium text-nc-content-gray-subtle) font-medium;
+    @apply select-none mx-2 !px-3 !text-bodyDefaultSm font-medium !rounded-md !mb-0.5 text-nc-content-gray-subtle !hover:(bg-nc-bg-gray-medium text-nc-content-gray-subtle) font-medium;
+
     width: calc(100% - 1rem);
   }
 
-  :deep(.active) {
-    @apply !bg-nc-bg-brand !text-nc-content-brand-disabled !hover:(bg-nc-bg-brand text-nc-content-brand-disabled ) font-semibold;
+  :deep(.nc-menu-item-inner),
+  :deep(.nc-submenu-title) {
+    @apply !text-bodyDefaultSm font-medium;
   }
 }
 
 :deep(.ant-menu-submenu-title) {
-  @apply select-none mx-2 !pl-3 !pr-1 !text-sm !rounded-md !mb-1 !hover:(bg-nc-bg-gray-medium text-nc-content-gray-subtle);
+  @apply select-none mx-2 !pl-3 !pr-1 !text-bodyDefaultSm font-medium !rounded-md !mb-0.5 !hover:(bg-nc-bg-gray-medium text-nc-content-gray-subtle);
   width: calc(100% - 1rem);
 
   & + ul {
@@ -301,10 +247,30 @@ const isPending = computed(() => !emailConfigured.value || !storageConfigured.va
 }
 
 :deep(.ant-menu) {
-  @apply !pt-0 !rounded-none !border-gray-200;
+  @apply !pt-0 !rounded-none !border-nc-border-gray-medium;
 }
 
 .nc-account-dropdown-item {
-  @apply flex flex-row px-4 items-center py-2 gap-x-2 hover:bg-gray-100 cursor-pointer;
+  @apply flex flex-row px-4 items-center py-2 gap-x-2 hover:bg-nc-bg-gray-light cursor-pointer;
+}
+</style>
+
+<style lang="scss">
+// Phones: only the current page's crumb, so the header controls keep their room
+.mobile .nc-account-breadcrumb {
+  .nc-breadcrumb-item:not(:last-of-type),
+  .nc-breadcrumb-divider {
+    @apply !hidden;
+  }
+
+  .nc-breadcrumb-item {
+    @apply !block truncate leading-8;
+  }
+}
+
+.nc-user-sidebar {
+  .tabs-menu .active {
+    @apply !bg-nc-bg-brand !text-nc-content-brand-disabled !hover:(bg-nc-bg-brand text-nc-content-brand-disabled) dark:(!bg-nc-bg-gray-medium !hover:bg-nc-bg-gray-medium) font-semibold;
+  }
 }
 </style>

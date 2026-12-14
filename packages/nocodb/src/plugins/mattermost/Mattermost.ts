@@ -1,6 +1,7 @@
 import axios from 'axios';
-import { useAgent } from 'request-filtering-agent';
+import { OperationSource } from 'nocodb-sdk';
 import type { IWebhookNotificationAdapter } from '~/types/nc-plugin';
+import { getFilteredAgents } from '~/utils/ssrf';
 
 export default class Mattermost implements IWebhookNotificationAdapter {
   public init(): Promise<any> {
@@ -10,15 +11,14 @@ export default class Mattermost implements IWebhookNotificationAdapter {
   public async sendMessage(text: string, payload: any): Promise<any> {
     for (const { webhook_url } of payload?.channels || []) {
       try {
-        return await axios.post(webhook_url, {
-          text,
-          httpAgent: useAgent(webhook_url, {
-            stopPortScanningByUrlRedirection: true,
+        return await axios.post(
+          webhook_url,
+          { text },
+          getFilteredAgents({
+            url: webhook_url,
+            source: OperationSource.PLUGINS,
           }),
-          httpsAgent: useAgent(webhook_url, {
-            stopPortScanningByUrlRedirection: true,
-          }),
-        });
+        );
       } catch (e) {
         console.log(e);
         throw e;

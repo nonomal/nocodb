@@ -1,5 +1,11 @@
-import { ncIsString, RelationTypes, UITypes } from 'nocodb-sdk';
+import {
+  getRollupResultUidt,
+  ncIsString,
+  RelationTypes,
+  UITypes,
+} from 'nocodb-sdk';
 import { v4 as uuidv4 } from 'uuid';
+import { Logger } from '@nestjs/common';
 import type {
   LinkToAnotherRecordColumn,
   LookupColumn,
@@ -9,6 +15,8 @@ import type { NcContext } from '~/interface/config';
 import { Column, Model, View } from '~/models';
 import { sanitizeUserForHook } from '~/helpers/webhookHelpers';
 import { isEE } from '~/utils';
+
+const logger = new Logger('populateSamplePayload');
 
 export async function populateSamplePayload(
   context: NcContext,
@@ -20,15 +28,15 @@ export async function populateSamplePayload(
   let columns: Column[] = [];
   let model: Model;
   if (viewOrModel instanceof View) {
-    const viewColumns = await viewOrModel.getColumns(context);
+    const viewColumns = await viewOrModel.getColumns();
     for (const col of viewColumns) {
       if (col.show)
         columns.push(await Column.get(context, { colId: col.fk_column_id }));
     }
-    model = await viewOrModel.getModel(context);
-    await model.getColumns(context);
+    model = await viewOrModel.getModel();
+    await model.getColumns();
   } else if (viewOrModel instanceof Model) {
-    columns = await viewOrModel.getColumns(context);
+    columns = await viewOrModel.getColumns();
     model = viewOrModel;
   }
 
@@ -56,10 +64,72 @@ export interface SampleUser {
   roles?: string | Record<string, any>;
 }
 
+export async function populateSamplePayloadView(
+  context: NcContext,
+  param: {
+    viewOrModel: View | Model;
+    operation: string;
+    includeUser;
+    user?: SampleUser;
+    version;
+  },
+) {
+  const { viewOrModel, includeUser = false, user, version = 'v2' } = param;
+
+  const { operation = 'insert' } = param;
+
+  let columns: Column[] = [];
+  let model: Model;
+  if (viewOrModel instanceof View) {
+    const viewColumns = await viewOrModel.getColumns();
+    for (const col of viewColumns) {
+      if (col.show)
+        columns.push(await Column.get(context, { colId: col.fk_column_id }));
+    }
+    model = await viewOrModel.getModel();
+    await model.getColumns();
+  } else if (viewOrModel instanceof Model) {
+    columns = await viewOrModel.getColumns();
+    model = viewOrModel;
+  }
+
+  await model.getViews();
+
+  const sampleUser = includeUser
+    ? user || {
+        id: 'usr_sample_user_id',
+        email: 'user@example.com',
+        display_name: 'Sample User',
+        user_name: 'sample_user',
+        roles: 'user',
+      }
+    : null;
+
+  const samplePayload = {
+    type: `view.after.${operation}`,
+    id: uuidv4(),
+    ...(includeUser && isEE && sampleUser
+      ? { user: sanitizeUserForHook(sampleUser) }
+      : {}),
+    ...(version === 'v3' ? { version } : {}),
+    data: {
+      table_id: model.id,
+      table_name: model.title,
+    },
+  };
+
+  // TODO: generate sample payload for view
+
+  samplePayload.data = {
+    ...samplePayload.data,
+  };
+
+  return samplePayload;
+}
+
 export async function populateSamplePayloadV2(
   context: NcContext,
   viewOrModel: View | Model,
-  includeNested = false,
   operation = 'insert',
   scope = 'records',
   includeUser = false,
@@ -70,19 +140,19 @@ export async function populateSamplePayloadV2(
   let columns: Column[] = [];
   let model: Model;
   if (viewOrModel instanceof View) {
-    const viewColumns = await viewOrModel.getColumns(context);
+    const viewColumns = await viewOrModel.getColumns();
     for (const col of viewColumns) {
       if (col.show)
         columns.push(await Column.get(context, { colId: col.fk_column_id }));
     }
-    model = await viewOrModel.getModel(context);
-    await model.getColumns(context);
+    model = await viewOrModel.getModel();
+    await model.getColumns();
   } else if (viewOrModel instanceof Model) {
-    columns = await viewOrModel.getColumns(context);
+    columns = await viewOrModel.getColumns();
     model = viewOrModel;
   }
 
-  await model.getViews(context);
+  await model.getViews();
 
   if (ncIsString(operation) && version === 'v3') {
     operation = operation.replace('bulk', '').toLowerCase();
@@ -112,13 +182,16 @@ export async function populateSamplePayloadV2(
   };
 
   for (const column of columns) {
-    if (
-      !includeNested &&
-      [UITypes.LinkToAnotherRecord, UITypes.Lookup].includes(column.uidt)
-    )
-      continue;
-
-    rows[column.title] = await getSampleColumnValue(context, column);
+    try {
+      rows[column.title] = isLinkColumn(column)
+        ? await getSampleLinkValue(column)
+        : await getSampleColumnValue(context, column);
+    } catch (e) {
+      // a broken link/lookup (e.g. to a deleted table) is left out, not a failed sample
+      logger.warn(
+        `Skipped column ${column.id} in webhook sample payload: ${e?.message}`,
+      );
+    }
   }
 
   let prevRows;
@@ -141,6 +214,40 @@ export async function populateSamplePayloadV2(
   return samplePayload;
 }
 
+const isLinkColumn = (column: Column) =>
+  [UITypes.LinkToAnotherRecord, UITypes.Links].includes(column.uidt);
+
+// Matches what a record read puts in a hook payload: a Links field is its count, a
+// single link is the linked record's { pk, display value }, a list link is a list of those.
+async function getSampleLinkValue(column: Column): Promise<any> {
+  // hidden link columns, e.g. the junction side of a many-to-many
+  if (column.system) return undefined;
+  if (column.uidt === UITypes.Links) return 1;
+
+  const colOpt = await column.getColOptions<LinkToAnotherRecordColumn>();
+  const { refContext } = colOpt.getRelContext();
+  const relatedModel = await colOpt.getRelatedTable();
+  if (!relatedModel) return undefined;
+  await relatedModel.getColumns();
+  const { primaryKey, displayValue } = relatedModel;
+  const linkedRecord = {
+    ...(primaryKey && { [primaryKey.title]: 1 }),
+    ...(displayValue &&
+      displayValue.id !== primaryKey?.id && {
+        [displayValue.title]: await getSampleColumnValue(
+          refContext,
+          displayValue,
+        ),
+      }),
+  };
+
+  return [RelationTypes.BELONGS_TO, RelationTypes.ONE_TO_ONE].includes(
+    colOpt.type as RelationTypes,
+  )
+    ? linkedRecord
+    : [linkedRecord];
+}
+
 async function getSampleColumnValue(
   context: NcContext,
   column: Column,
@@ -153,12 +260,10 @@ async function getSampleColumnValue(
       break;
     case UITypes.LinkToAnotherRecord:
       {
-        const colOpt = await column.getColOptions<LinkToAnotherRecordColumn>(
-          context,
-        );
+        const colOpt = await column.getColOptions<LinkToAnotherRecordColumn>();
         const sampleVal = await populateSamplePayload(
           context,
-          await colOpt.getRelatedTable(context),
+          await colOpt.getRelatedTable(),
         );
         if (colOpt.type !== RelationTypes.BELONGS_TO) {
           return undefined;
@@ -175,15 +280,14 @@ async function getSampleColumnValue(
       break;
     case UITypes.Lookup:
       {
-        const colOpt = await column.getColOptions<LookupColumn>(context);
+        const colOpt = await column.getColOptions<LookupColumn>();
         const relColOpt = await colOpt
-          .getRelationColumn(context)
-          .then((r) => r.getColOptions<LinkToAnotherRecordColumn>(context));
-        const { refContext } = relColOpt.getRelContext(context);
-        const sampleVal = await getSampleColumnValue(
-          context,
-          await colOpt.getLookupColumn(refContext),
-        );
+          .getRelationColumn()
+          .then((r) => r.getColOptions<LinkToAnotherRecordColumn>());
+        const lookupCol = await colOpt.getLookupColumn();
+        const sampleVal = isLinkColumn(lookupCol)
+          ? await getSampleLinkValue(lookupCol)
+          : await getSampleColumnValue(context, lookupCol);
         return relColOpt.type === RelationTypes.BELONGS_TO
           ? sampleVal
           : [sampleVal].flat();
@@ -218,7 +322,7 @@ async function getSampleColumnValue(
       break;
     case UITypes.MultiSelect:
       {
-        const colOpt = await column.getColOptions<SelectOption[]>(context);
+        const colOpt = await column.getColOptions<SelectOption[]>();
         return (
           colOpt?.[0]?.title ||
           column?.dtxp?.split(',')?.[0]?.replace(/^['"]|['"]$/g, '')
@@ -227,7 +331,7 @@ async function getSampleColumnValue(
       break;
     case UITypes.SingleSelect:
       {
-        const colOpt = await column.getColOptions<SelectOption[]>(context);
+        const colOpt = await column.getColOptions<SelectOption[]>();
         return (
           colOpt?.[0]?.title ||
           column?.dtxp?.split(',')?.[0]?.replace(/^['"]|['"]$/g, '')
@@ -301,6 +405,14 @@ async function getSampleColumnValue(
       break;
     case UITypes.Rollup:
       {
+        // a rollup samples as its result type
+        const resultUidt = getRollupResultUidt(column);
+        if (resultUidt) {
+          return getSampleColumnValue(
+            context,
+            new Column({ ...column, uidt: resultUidt }),
+          );
+        }
         return 1;
       }
       break;
@@ -375,4 +487,95 @@ async function getSampleColumnValue(
       }
       break;
   }
+}
+
+// Sample payload for comment-source webhooks (event = 'comment'). Mirrors the
+// envelope produced at fire time by CommentHookHandlerService +
+// WebhookInvoker.constructCommentWebHookData so the modal preview and the
+// "Test Webhook" output match a real delivery.
+export async function populateSampleCommentPayload(
+  context: NcContext,
+  model: Model,
+  operation = 'insert',
+  version = 'v3',
+  includeUser = false,
+  user?: SampleUser,
+) {
+  await model.getColumns();
+
+  const pvColumn =
+    model.columns?.find((c) => c.pv) ?? model.columns?.[0] ?? null;
+  const displayValue = pvColumn
+    ? await getSampleColumnValue(context, pvColumn)
+    : 'Sample record';
+
+  const sampleUser = user || {
+    id: 'usr_sample_user_id',
+    email: 'user@example.com',
+    display_name: 'Sample User',
+    user_name: 'sample_user',
+    roles: 'user',
+  };
+
+  const now = new Date().toISOString();
+
+  const data: Record<string, any> = {
+    table_id: model.id,
+    base_id: model.base_id,
+    comment: {
+      id: 'cmt_sample_comment_id',
+      body: 'Looks good @(usr_sample_user_id|user@example.com|Sample User)',
+      body_plain: 'Looks good @Sample User',
+      author: {
+        id: sampleUser.id,
+        name: sampleUser.display_name,
+        email: sampleUser.email,
+      },
+      created_at: now,
+      updated_at: now,
+    },
+    parent_comment_id: null,
+    // A cell comment names its field; a comment on the whole record sends null.
+    field: pvColumn ? { id: pvColumn.id, title: pvColumn.title } : null,
+    record: {
+      id: 1,
+      display_value: displayValue,
+    },
+    mentions: [
+      {
+        id: sampleUser.id,
+        name: sampleUser.display_name,
+        email: sampleUser.email,
+      },
+    ],
+  };
+
+  if (operation === 'update') {
+    data.previous = {
+      body: 'Looks ok @(usr_sample_user_id|user@example.com|Sample User)',
+      body_plain: 'Looks ok @Sample User',
+    };
+  }
+
+  if (operation === 'resolved' || operation === 'reopened') {
+    data.resolution = {
+      state: operation,
+      actor: {
+        id: sampleUser.id,
+        name: sampleUser.display_name,
+        email: sampleUser.email,
+      },
+      timestamp: now,
+    };
+  }
+
+  return {
+    type: `comment.${operation}`,
+    id: uuidv4(),
+    ...(includeUser && isEE && sampleUser
+      ? { user: sanitizeUserForHook(sampleUser) }
+      : {}),
+    version,
+    data,
+  };
 }

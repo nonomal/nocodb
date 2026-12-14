@@ -1,5 +1,5 @@
 <script setup lang="ts">
-const { sharedViewMeta, sharedFormView } = useSharedFormStoreOrThrow()
+const { sharedViewMeta, backgroundAndTextColor } = useSharedFormStoreOrThrow()
 
 const route = useRoute()
 
@@ -25,17 +25,22 @@ const shouldRedirect = (to: string) => {
 
 shouldRedirect(route.name as string)
 
-router.afterEach((to) => shouldRedirect(to.name as string))
+// Only within this form: left unscoped it pulled later navigation back to the form.
+const removeAfterEach = router.afterEach((to) => {
+  if (isSharedFormViewRoute(to)) shouldRedirect(to.name as string)
+})
+
+onBeforeUnmount(removeAfterEach)
 </script>
 
 <template>
   <div
-    class="scrollbar-thin scrollbar-track-transparent scrollbar-thumb-gray-200 hover-scrollbar-thumb-gray-300 h-[100vh] overflow-y-auto overflow-x-hidden flex flex-col color-transition p-4 lg:p-6 nc-form-view min-h-[600px]"
+    class="scrollbar-thin scrollbar-track-transparent scrollbar-thumb-gray-200 hover-scrollbar-thumb-gray-300 nc-h-screen overflow-y-auto overflow-x-hidden flex flex-col color-transition p-4 lg:p-6 nc-form-view min-h-[600px]"
     :class="{
       'children:(!h-auto my-auto)': sharedViewMeta?.surveyMode,
     }"
     :style="{
-      background: parseProp(sharedFormView?.meta)?.background_color || '#F9F9FA',
+      background: backgroundAndTextColor.bgColor,
     }"
   >
     <NuxtPage />
@@ -43,18 +48,6 @@ router.afterEach((to) => shouldRedirect(to.name as string))
 </template>
 
 <style lang="scss">
-html,
-body,
-h1,
-h2,
-h3,
-h4,
-h5,
-h6,
-p {
-  @apply dark:text-white color-transition;
-}
-
 .nc-form-view {
   .nc-data-cell {
     @apply !border-none rounded-none;
@@ -64,9 +57,17 @@ p {
     }
   }
 
+  .nc-input {
+    &:not(.layout-list) {
+      &:not(:has(.form-attachment-cell.nc-has-attachments)) {
+        @apply !bg-nc-bg-default rounded-lg border-solid border-1 border-nc-border-gray-medium !focus-within:border-nc-border-brand;
+      }
+    }
+  }
+
   .nc-cell,
   .nc-virtual-cell {
-    @apply bg-white dark:bg-slate-500 appearance-none;
+    @apply bg-nc-bg-default  appearance-none;
 
     &.nc-cell-checkbox {
       @apply color-transition !border-0;
@@ -85,16 +86,16 @@ p {
     }
 
     &:not(.nc-cell-checkbox) {
-      @apply bg-white dark:bg-slate-500;
+      @apply bg-nc-bg-default;
 
       &.nc-input {
         @apply w-full h-10;
 
         &:not(.layout-list) {
-          @apply rounded-lg border-solid border-1 border-gray-200 focus-within:border-brand-500 overflow-hidden;
+          @apply rounded-lg border-solid border-1 border-nc-border-gray-medium focus-within:border-nc-border-brand overflow-hidden;
 
           &.readonly {
-            @apply bg-gray-50 cursor-not-allowed;
+            @apply bg-nc-bg-gray-extralight cursor-not-allowed;
 
             input,
             textarea {
@@ -117,7 +118,7 @@ p {
             @apply !outline-none;
 
             &::placeholder {
-              @apply text-gray-400 dark:text-slate-300;
+              @apply text-nc-content-gray-disabled;
             }
           }
         }
@@ -127,35 +128,13 @@ p {
             input,
             textarea,
             &.nc-virtual-cell {
-              @apply bg-white !disabled:bg-transparent;
+              @apply bg-nc-bg-default !disabled:bg-transparent;
             }
           }
           &.nc-cell-longtext {
             textarea {
-              @apply bg-white !disabled:bg-transparent;
+              @apply bg-nc-bg-default !disabled:bg-transparent;
             }
-          }
-        }
-
-        input,
-        textarea,
-        &.nc-virtual-cell {
-          .ant-btn {
-            @apply dark:(bg-slate-300);
-          }
-
-          .chip {
-            @apply dark:(bg-slate-700 text-white);
-          }
-        }
-
-        &.layout-list > div {
-          .ant-btn {
-            @apply dark:(bg-slate-300);
-          }
-
-          .chip {
-            @apply dark:(bg-slate-700 text-white);
           }
         }
 
@@ -205,7 +184,7 @@ p {
           @apply !py-0 !pl-0 flex items-stretch;
 
           .nc-currency-code {
-            @apply !bg-gray-100;
+            @apply !bg-nc-bg-gray-light;
           }
         }
         &.nc-cell-attachment {
@@ -213,16 +192,16 @@ p {
         }
       }
     }
-
-    .nc-attachment-cell > div {
-      @apply dark:(bg-slate-100);
-    }
   }
 }
 
-.nc-form-column-label {
-  > * {
-    @apply dark:text-slate-300;
+/* dark: fill the input rather than painting it the page colour — same treatment as the
+   expanded record and the in-app form view (components/smartsheet/form/FieldBody.vue).
+   Covers survey mode too: it renders inside .nc-form-view. */
+[theme='dark'] .nc-form-view {
+  .nc-input:not(.layout-list):not(.nc-cell-attachment):not(:has(.form-attachment-cell.nc-has-attachments)) {
+    background-color: var(--nc-bg-input) !important;
+    border-color: var(--nc-border-input);
   }
 }
 </style>

@@ -1,5 +1,12 @@
 <script lang="ts" setup>
-import { type ColumnType, isLinksOrLTAR, isSystemColumn, isVirtualCol } from 'nocodb-sdk'
+import {
+  type ColumnType,
+  type TableType,
+  isLinksOrLTAR,
+  isSingleRecordLinkColumn,
+  isSystemColumn,
+  isVirtualCol,
+} from 'nocodb-sdk'
 
 const props = withDefaults(
   defineProps<{
@@ -40,6 +47,8 @@ const { isMobileMode } = useGlobal()
 
 const { getPossibleAttachmentSrc } = useAttachment()
 
+const { isMounted } = useIsMounted()
+
 interface Attachment {
   url: string
   title: string
@@ -51,7 +60,39 @@ const displayValueColumn = computed(() => {
   return props.displayValueColumn || (allColumns.value || []).find((c) => c?.pv ?? null) || (allColumns.value || [])?.[0]
 })
 
+const { metas } = useMetas()
+
+const { ensureLinkedMetas } = useLinkedRecordMetas()
+
+// pseudo table holding just the display column, so the chain starts at the link
+const displayHostMeta = computed(() => {
+  const col = displayValueColumn.value
+  return col ? ({ id: col.fk_model_id, base_id: col.base_id, columns: [col] } as TableType) : undefined
+})
+
+// A display value that is a single-record link renders as its leaf column and value
+const displayLeaf = computed(() => {
+  const col = displayValueColumn.value
+  if (!col || !isSingleRecordLinkColumn(col)) return null
+
+  const leaf = resolveLinkedRecordDisplay(currentRow.value.row, displayHostMeta.value, { metas: metas.value })
+  return leaf.complete && leaf.leafColumn && !isSingleRecordLinkColumn(leaf.leafColumn) ? leaf : undefined
+})
+
+watch(
+  () => [currentRow.value?.row, displayValueColumn.value?.id],
+  () => {
+    if (displayValueColumn.value && isSingleRecordLinkColumn(displayValueColumn.value)) {
+      ensureLinkedMetas(currentRow.value?.row, displayHostMeta.value)
+    }
+  },
+  { immediate: true },
+)
+
+const displayColumn = computed(() => (displayLeaf.value === null ? displayValueColumn.value : displayLeaf.value?.leafColumn))
+
 const displayValue = computed(() => {
+  if (displayLeaf.value !== null) return displayLeaf.value?.leafValue
   return displayValueColumn.value?.title ? currentRow.value.row[displayValueColumn.value?.title] : null
 })
 
@@ -89,20 +130,22 @@ const columnsToRender = computed(() => {
 </script>
 
 <template>
-  <div class="nc-list-item-wrapper group px-[1px] hover:bg-gray-50 border-y-1 border-gray-200 border-t-transparent w-full">
+  <div
+    class="nc-list-item-wrapper group px-[1px] hover:bg-nc-bg-gray-extralight border-y-1 border-nc-border-gray-medium border-t-transparent w-full"
+  >
     <a-card
       tabindex="0"
-      class="nc-list-item !outline-none transition-all relative group-hover:bg-gray-50 cursor-auto"
+      class="nc-list-item !outline-none transition-all relative group-hover:bg-nc-bg-gray-extralight cursor-auto"
       :class="{
-        '!bg-white': isLoading,
-        '!hover:bg-white': readOnly,
+        '!bg-nc-bg-default': isLoading,
+        '!hover:bg-nc-bg-default': readOnly,
       }"
       :body-style="{ padding: '6px 10px !important', borderRadius: 0 }"
       :hoverable="false"
     >
       <div class="flex items-center gap-3">
         <template v-if="attachmentColumn">
-          <div v-if="attachments && attachments.length">
+          <div v-if="isMounted && attachments && attachments.length">
             <a-carousel autoplay class="!w-11 !h-11 !max-h-11 !max-w-11">
               <template #customPaging> </template>
               <template v-for="(attachmentObj, index) in attachments">
@@ -125,24 +168,16 @@ const columnsToRender = computed(() => {
 
         <div class="flex-1 flex flex-col gap-1 justify-center overflow-hidden">
           <div
-            v-if="displayValueColumn && displayValue"
-            class="flex justify-start font-semibold text-brand-500 nc-display-value"
+            v-if="displayColumn && displayValue"
+            class="flex justify-start font-semibold text-nc-content-brand nc-display-value"
             :class="displayValueClassName"
           >
             <NcTooltip class="truncate leading-[20px]" show-on-truncate-only>
               <template #title>
-                <LazySmartsheetPlainCell
-                  v-model="displayValue"
-                  :column="displayValueColumn"
-                  class="field-config-plain-cell-value"
-                />
+                <LazySmartsheetPlainCell v-model="displayValue" :column="displayColumn" class="field-config-plain-cell-value" />
               </template>
 
-              <LazySmartsheetPlainCell
-                v-model="displayValue"
-                :column="displayValueColumn"
-                class="field-config-plain-cell-value"
-              />
+              <LazySmartsheetPlainCell v-model="displayValue" :column="displayColumn" class="field-config-plain-cell-value" />
             </NcTooltip>
           </div>
 
@@ -210,7 +245,7 @@ const columnsToRender = computed(() => {
 .nc-link-record-cell {
   :deep(.nc-cell),
   :deep(.nc-virtual-cell) {
-    @apply !text-small !text-gray-600 ml-1;
+    @apply !text-small !text-nc-content-gray-subtle2 ml-1;
 
     .nc-cell-field,
     .nc-cell-field-link,
@@ -220,13 +255,13 @@ const columnsToRender = computed(() => {
     }
 
     &:not(.nc-display-value-cell) {
-      @apply text-gray-600;
+      @apply text-nc-content-gray-subtle2;
       font-weight: 500;
 
       .nc-cell-field,
       input,
       textarea {
-        @apply text-gray-600;
+        @apply text-nc-content-gray-subtle2;
         font-weight: 500;
       }
     }
@@ -292,8 +327,8 @@ const columnsToRender = computed(() => {
   @apply border-1 border-transparent;
 
   &:focus-visible {
-    @apply border-brand-500;
-    box-shadow: 0 0 0 1px #3366ff;
+    @apply border-nc-border-brand;
+    box-shadow: 0 0 0 1px var(--nc-brand-accent);
   }
   &:hover {
     .nc-text-area-expand-btn {

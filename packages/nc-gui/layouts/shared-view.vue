@@ -1,11 +1,26 @@
 <script lang="ts" setup>
-const { isLoading } = useGlobal()
+import { PlanTitles } from 'nocodb-sdk'
+
+const { isLoading, appInfo } = useGlobal()
+
+const { isDark } = useTheme()
 
 const { isMobileMode } = storeToRefs(useConfigStore())
 
-const { sharedView, allowCSVDownload } = useSharedView()
+const { sharedView, sharedPageTitle, allowCSVDownload } = useSharedView()
+
+const abuseReportTarget = useAbuseReportTarget()
+
+usePublicViewPresence(
+  computed(() => sharedView.value?.uuid),
+  useState<string | undefined>('password'),
+)
+
+const { productName, logoUrl, logoDarkUrl, isWhiteLabelled, config } = useBranding()
 
 const { isFullScreen } = storeToRefs(useSidebarStore())
+
+const { activePlanTitle } = useEeConfig()
 
 const router = useRouter()
 
@@ -14,6 +29,12 @@ const route = router.currentRoute
 const disableTopbar = computed(() => route.value.query?.disableTopbar === 'true' || isFullScreen.value)
 
 const ncNotFound = computed(() => route.value.query?.ncNotFound === 'true')
+
+const showSignUpButton = computed(() => {
+  if (appInfo.value.ee) return false
+
+  return !activePlanTitle.value || activePlanTitle.value === PlanTitles.FREE
+})
 
 onMounted(() => {
   // check if we are inside an iframe
@@ -32,7 +53,7 @@ onMounted(() => {
         '*',
       )
 
-    router.afterEach((to) => notifyLocationChange(location.origin + to.fullPath))
+    router.afterEach((to) => notifyLocationChange(ncAppUrl(to.fullPath)))
     useEventListener(window, 'beforeunload', () => {
       const { href } = document.activeElement as { href?: string }
       if (href) notifyLocationChange(href)
@@ -40,11 +61,7 @@ onMounted(() => {
   }
 
   // handle meta title
-  if (sharedView.value?.title) {
-    document.title = `${sharedView.value.title}`
-  } else {
-    document.title = 'NocoDB'
-  }
+  document.title = sharedView.value?.title || sharedPageTitle.value?.title || productName.value
 })
 </script>
 
@@ -56,24 +73,30 @@ export default {
 
 <template>
   <a-layout id="nc-app">
-    <a-layout class="!flex-col bg-white">
+    <a-layout class="!flex-col bg-nc-bg-default">
       <GeneralPageDoesNotExist v-if="ncNotFound" />
       <template v-else>
         <a-layout-header
           v-if="!disableTopbar"
-          class="nc-table-topbar flex items-center justify-between !bg-transparent !px-3 !py-2 border-b-1 border-gray-200 !h-[46px]"
+          class="nc-table-topbar flex items-center justify-between !bg-transparent !px-3 !py-2 border-b-1 border-nc-border-gray-medium !h-[46px]"
         >
-          <div class="flex items-center gap-6 h-7 max-w-[calc(100%_-_280px)] xs:max-w-[calc(100%_-_90px)]">
+          <div class="flex items-center gap-6 h-7 flex-1 min-w-0">
             <a
               class="transition-all duration-200 cursor-pointer transform hover:scale-105"
-              href="https://github.com/nocodb/nocodb"
-              target="_blank"
+              :href="isWhiteLabelled ? config?.email?.footerUrl || undefined : 'https://github.com/nocodb/nocodb'"
+              :target="isWhiteLabelled && !config?.email?.footerUrl ? undefined : '_blank'"
               rel="noopener noreferrer"
             >
-              <img width="96" alt="NocoDB" src="~/assets/img/brand/nocodb.png" class="flex-none min-w-[96px]" />
+              <template v-if="isWhiteLabelled && (isDark ? logoDarkUrl : logoUrl)">
+                <img :src="(isDark ? logoDarkUrl : logoUrl) ?? ''" :alt="productName" class="h-7 max-w-[120px] object-contain" />
+              </template>
+              <template v-else-if="!isWhiteLabelled">
+                <img v-if="isDark" width="96" alt="NocoDB" src="~/assets/img/brand/text.png" class="flex-none min-w-[96px]" />
+                <img v-else width="96" alt="NocoDB" src="~/assets/img/brand/nocodb.png" class="flex-none min-w-[96px]" />
+              </template>
             </a>
 
-            <div class="flex items-center gap-2 text-gray-900 text-sm truncate">
+            <div class="flex items-center gap-2 text-nc-content-gray-emphasis text-sm truncate">
               <template v-if="isLoading">
                 <span data-testid="nc-loading">{{ $t('general.loading') }}</span>
 
@@ -82,9 +105,18 @@ export default {
 
               <div v-else class="text-sm font-semibold truncate nc-shared-view-title flex gap-2 items-center">
                 <GeneralViewIcon v-if="sharedView" class="h-4 w-4 ml-0.5" :meta="sharedView" />
+                <GeneralIcon
+                  v-else-if="sharedPageTitle?.icon"
+                  :icon="sharedPageTitle.icon"
+                  class="h-4 w-4 ml-0.5 flex-none text-nc-content-gray-subtle2"
+                />
 
                 <span class="truncate">
-                  {{ sharedView?.title }}
+                  {{ sharedView?.title ?? sharedPageTitle?.title }}
+                </span>
+
+                <span v-if="sharedPageTitle?.badge" class="flex-none text-captionSm text-nc-content-gray-muted">
+                  {{ sharedPageTitle.badge }}
                 </span>
 
                 <NcTooltip v-if="sharedView?.description?.length" placement="bottom">
@@ -93,17 +125,34 @@ export default {
                   </template>
 
                   <NcButton type="text" class="!hover:bg-transparent" size="xsmall">
-                    <GeneralIcon icon="info" class="!w-3.5 !h-3.5 nc-info-icon text-gray-600" />
+                    <GeneralIcon icon="info" class="!w-3.5 !h-3.5 nc-info-icon text-nc-content-gray-subtle2" />
                   </NcButton>
                 </NcTooltip>
               </div>
             </div>
           </div>
 
-          <div class="flex items-center gap-3">
-            <LazySmartsheetToolbarExport v-if="allowCSVDownload" />
+          <div class="flex items-center gap-3 flex-none">
+            <div
+              v-if="sharedPageTitle?.notice || abuseReportTarget"
+              class="flex items-center gap-2 flex-none whitespace-nowrap text-bodySm text-nc-content-gray-muted"
+              data-testid="nc-shared-page-notice"
+            >
+              <span v-if="sharedPageTitle?.notice" class="hidden lg:inline">{{ sharedPageTitle.notice }}</span>
+              <GeneralReportAbuseLink icon-only-mobile class="!text-nc-content-gray-subtle hover:!text-nc-content-brand" />
+            </div>
 
-            <a href="https://app.nocodb.com/#/signin" target="_blank" class="!no-underline xs:hidden" rel="noopener">
+            <DashboardMiniSidebarTheme placement="bottom" render-as-btn />
+
+            <LazySmartsheetToolbarExportWithProvider v-if="allowCSVDownload" />
+
+            <a
+              v-if="showSignUpButton"
+              href="https://app.nocodb.com/signin"
+              target="_blank"
+              class="!no-underline xs:hidden"
+              rel="noopener"
+            >
               <NcButton size="xs"> {{ $t('labels.signUpForFree') }} </NcButton>
             </a>
           </div>
@@ -138,6 +187,8 @@ export default {
 
   .nc-shared-view-container {
     &:not(.disable-topbar) {
+      --topbar-height: 2.875rem; // 46px
+
       height: calc(100vh - (var(--topbar-height) - 3.6px));
 
       @supports (height: 100dvh) {

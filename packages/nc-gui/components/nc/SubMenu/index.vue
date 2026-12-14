@@ -2,22 +2,38 @@
 const props = withDefaults(
   defineProps<{
     popupOffset?: number[]
+    popupClassName?: string
     variant?: 'default' | 'small' | 'medium' | 'large'
     titleClass?: string
   }>(),
   {
     variant: 'default',
     titleClass: '',
+    popupClassName: '',
   },
 )
+
+const { isMobileMode } = useGlobal()
+
+const { isRtl } = useRtl()
+
+const responsiveVariant = computed(() => {
+  if (isMobileMode.value && ['small', 'medium'].includes(props.variant)) {
+    return 'large'
+  }
+
+  return props.variant
+})
+
+const chevronIcon = computed(() => (isRtl.value ? 'ncChevronLeft' : 'ncChevronRight'))
 </script>
 
 <template>
   <a-sub-menu
     :popup-offset="props.popupOffset"
     class="nc-sub-menu"
-    :class="`nc-variant-${variant}`"
-    :popup-class-name="`nc-variant-${variant} nc-submenu-popup`"
+    :class="`nc-variant-${responsiveVariant}`"
+    :popup-class-name="`nc-variant-${responsiveVariant} nc-submenu-popup ${popupClassName}`"
   >
     <template #title>
       <div class="nc-submenu-title flex flex-row items-center gap-x-1.5 py-1.75 justify-between group" :class="titleClass">
@@ -26,7 +42,7 @@ const props = withDefaults(
         </div>
 
         <slot v-if="$slots.expandIcon" name="expandIcon" />
-        <GeneralIcon v-else icon="ncChevronRight" class="nc-submenu-arrow !opacity-60" />
+        <GeneralIcon v-else :icon="chevronIcon" class="nc-submenu-arrow !opacity-60" />
       </div>
     </template>
 
@@ -39,7 +55,7 @@ const props = withDefaults(
 
 <style lang="scss">
 .ant-dropdown-menu-submenu.nc-sub-menu {
-  @apply flex mx-1.5 rounded-md overflow-hidden !hover:bg-nc-bg-gray-light;
+  @apply flex-none flex mx-1.5 rounded-md overflow-hidden !hover:bg-nc-bg-gray-light;
 
   &:not(.ant-dropdown-menu-submenu-disabled) {
     .nc-submenu-title {
@@ -113,10 +129,10 @@ const props = withDefaults(
 }
 
 .nc-submenu-popup {
-  @apply !rounded-lg border-1 border-nc-border-gray-extra-light min-w-[144px];
+  @apply !rounded-lg border-1 border-nc-border-gray-extralight min-w-[144px];
 
   .ant-dropdown-menu.ant-dropdown-menu-sub {
-    @apply !rounded-lg !shadow-lg shadow-gray-200;
+    @apply !rounded-lg !shadow-lg shadow-nc-border-gray-medium dark:!shadow-black/40;
   }
 
   &:not(.nc-variant-default) {

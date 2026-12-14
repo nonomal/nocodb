@@ -1,4 +1,4 @@
-import { type BoolType, SSLUsage } from 'nocodb-sdk'
+import { type BoolType, SSLUsage, getTestDatabaseName } from 'nocodb-sdk'
 import { ClientType } from '~/lib/enums'
 
 // todo: move to noco-sdk
@@ -28,10 +28,14 @@ interface ProjectCreateForm {
 interface DefaultConnection {
   host: string
   database: string
+  // May be a vault reference, resolved by the backend.
   user: string
   password: string
   port: number | string
   ssl?: Record<CertTypes, string> | 'no-verify' | 'true'
+  // MSSQL (tedious) driver options — encrypt / trustServerCertificate / instanceName.
+  // Only populated for SQL Server connections; ignored by other dialects.
+  options?: Record<string, any>
 }
 
 interface SQLiteConnection {
@@ -64,6 +68,34 @@ const defaultHost = 'localhost'
 
 export { getTestDatabaseName } from 'nocodb-sdk'
 
+/**
+ * Request body for testing an existing data source's connection (Edit data source).
+ * An integration-backed source is tested against the integration's stored target;
+ * the server accepts only the database and schema on top of it.
+ */
+export const buildSourceTestConnectionBody = ({
+  dataSource,
+  connection,
+  fkIntegrationId,
+}: {
+  dataSource: Record<string, any>
+  connection: Record<string, any>
+  fkIntegrationId?: string
+}) => {
+  const database = getTestDatabaseName(dataSource as Parameters<typeof getTestDatabaseName>[0])
+
+  if (!fkIntegrationId) {
+    return { ...dataSource, connection: { ...connection, database }, searchPath: dataSource.searchPath }
+  }
+
+  // an empty database/schema means the integration's default
+  return {
+    fk_integration_id: fkIntegrationId,
+    connection: { database: database === '' ? undefined : database },
+    searchPath: dataSource.searchPath?.[0] === '' ? undefined : dataSource.searchPath,
+  }
+}
+
 export const clientTypes = [
   {
     text: 'MySql',
@@ -76,6 +108,14 @@ export const clientTypes = [
   {
     text: 'SQLite',
     value: ClientType.SQLITE,
+  },
+  {
+    text: 'SQL Server',
+    value: ClientType.MSSQL,
+  },
+  {
+    text: 'Oracle',
+    value: ClientType.ORACLE,
   },
   {
     text: 'Snowflake',
@@ -100,7 +140,6 @@ type ConnectionClientType =
   | 'yugabyte'
   | 'citusdb'
   | 'cockroachdb'
-  | 'oracledb'
   | 'greenplum'
 
 const sampleConnectionData: { [key in ConnectionClientType]: DefaultConnection } & { [ClientType.SQLITE]: SQLiteConnection } & {
@@ -126,6 +165,26 @@ const sampleConnectionData: { [key in ConnectionClientType]: DefaultConnection }
     user: 'root',
     password: 'password',
     database: '_test',
+  },
+  [ClientType.MSSQL]: {
+    host: defaultHost,
+    port: '1433',
+    user: 'sa',
+    password: 'Password123!',
+    database: 'master',
+    // Permissive defaults for local/self-hosted SQL Server; Azure SQL needs
+    // encrypt: true. Full TLS/auth controls land in Phase 6.
+    options: {
+      encrypt: false,
+      trustServerCertificate: true,
+    },
+  },
+  [ClientType.ORACLE]: {
+    host: defaultHost,
+    port: '1521',
+    user: 'system',
+    password: 'Password123!',
+    database: 'FREEPDB1',
   },
   [ClientType.SQLITE]: {
     client: ClientType.SQLITE,
@@ -185,20 +244,13 @@ const sampleConnectionData: { [key in ConnectionClientType]: DefaultConnection }
     password: '',
     database: '_test',
   },
-  oracledb: {
-    host: defaultHost,
-    port: '1521',
-    user: 'system',
-    password: 'Oracle18',
-    database: '_test',
-  },
 }
 
 export const getDefaultConnectionConfig = (client: ClientType): ProjectCreateForm['dataSource'] => {
   return {
     client,
     connection: sampleConnectionData[client],
-    searchPath: [ClientType.PG].includes(client) ? (client === ClientType.PG ? ['public'] : ['dbo']) : undefined,
+    searchPath: client === ClientType.PG ? ['public'] : client === ClientType.MSSQL ? ['dbo'] : undefined,
   }
 }
 

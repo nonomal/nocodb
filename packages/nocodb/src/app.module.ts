@@ -1,5 +1,5 @@
 import { Module, RequestMethod } from '@nestjs/common';
-import { APP_FILTER, APP_GUARD } from '@nestjs/core';
+import { APP_FILTER, APP_GUARD, APP_INTERCEPTOR } from '@nestjs/core';
 // @ts-ignore
 import { ConfigModule } from '@nestjs/config';
 import { EventEmitterModule as NestJsEventEmitter } from '@nestjs/event-emitter';
@@ -16,14 +16,22 @@ import { JobsModule } from '~/modules/jobs/jobs.module';
 
 import appConfig from '~/app.config';
 import { ExtractIdsMiddleware } from '~/middlewares/extract-ids/extract-ids.middleware';
+import { RoutePlaneGuard } from '~/guards/route-plane.guard';
+import { SignedBodyMiddleware } from '~/middlewares/signed-body.middleware';
 import { RawBodyMiddleware } from '~/middlewares/raw-body.middleware';
 import { JsonBodyMiddleware } from '~/middlewares/json-body.middleware';
 
 import { UrlEncodeMiddleware } from '~/middlewares/url-encode.middleware';
+import { PerfScopeMiddleware } from '~/middlewares/perf-scope.middleware';
+import { perfMiddlewareEnabled } from '~/helpers/perf/perfTripwires';
+import { NcTraceInterceptor } from '~/interceptors/nc-trace/nc-trace.interceptor';
+import { OAuthModule } from '~/modules/oauth/oauth.module';
+import { backendRouteExcludePatterns } from '~/utils/backend-route-prefixes';
 
 export const ceModuleConfig = {
   imports: [
     AuthModule,
+    OAuthModule,
     NocoModule,
     EventEmitterModule,
     JobsModule,
@@ -41,8 +49,17 @@ export const ceModuleConfig = {
     },
     {
       provide: APP_GUARD,
+      useClass: RoutePlaneGuard,
+    },
+    {
+      provide: APP_GUARD,
       useClass: ExtractIdsMiddleware,
     },
+    {
+      provide: APP_INTERCEPTOR,
+      useClass: NcTraceInterceptor,
+    },
+    GuiMiddleware,
   ],
 };
 
@@ -50,19 +67,41 @@ export const ceModuleConfig = {
 export class AppModule {
   // Global Middleware
   configure(consumer: MiddlewareConsumer) {
-    const dashboardPath = process.env.NC_DASHBOARD_URL ?? '/dashboard';
+    // GUI — serve frontend static files + SPA fallback (GET only, non-backend paths)
     consumer
-      .apply(RawBodyMiddleware)
-      .forRoutes({
-        path: '/api/payment/webhook',
-        method: RequestMethod.POST,
-      })
-      .apply(JsonBodyMiddleware)
-      .forRoutes('*')
-      .apply(UrlEncodeMiddleware)
-      .forRoutes('*')
       .apply(GuiMiddleware)
-      .forRoutes({ path: `${dashboardPath}*`, method: RequestMethod.GET })
+      .exclude(
+        ...backendRouteExcludePatterns.map((path) => ({
+          path,
+          method: RequestMethod.ALL,
+        })),
+      )
+      .forRoutes({ path: '*', method: RequestMethod.GET });
+
+    consumer.apply(RawBodyMiddleware).forRoutes({
+      path: '/api/payment/webhook',
+      method: RequestMethod.POST,
+    });
+
+    consumer.apply(SignedBodyMiddleware).forRoutes({
+      path: '/api/v3/agents/*',
+      method: RequestMethod.POST,
+    });
+
+    // The App Factory's provider webhooks are signed over the bytes as sent.
+    consumer.apply(SignedBodyMiddleware).forRoutes({
+      path: '/api/v2/app-factory/webhook/*',
+      method: RequestMethod.POST,
+    });
+
+    consumer.apply(JsonBodyMiddleware).forRoutes('*');
+
+    consumer.apply(UrlEncodeMiddleware).forRoutes('*');
+
+    if (perfMiddlewareEnabled())
+      consumer.apply(PerfScopeMiddleware).forRoutes('*');
+
+    consumer
       .apply(GlobalMiddleware)
       .forRoutes({ path: '*', method: RequestMethod.ALL });
   }

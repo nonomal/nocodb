@@ -9,6 +9,7 @@ import View from '~/models/View';
 import Noco from '~/Noco';
 import NocoCache from '~/cache/NocoCache';
 import { extractProps } from '~/helpers/extractProps';
+import { replayedViewColumnId } from '~/helpers/viewColumnReplay';
 import { deserializeJSON, serializeJSON } from '~/utils/serialize';
 import { CacheGetType, CacheScope, MetaTable } from '~/utils/globals';
 import { prepareForDb, prepareForResponse } from '~/utils/modelUtils';
@@ -28,6 +29,7 @@ export default class FormViewColumn implements FormColumnType {
   uuid?: StringOrNullType;
   show?: BoolType;
   order?: number;
+  row_id?: string;
   meta?: MetaType;
 
   constructor(data: FormViewColumn) {
@@ -42,6 +44,7 @@ export default class FormViewColumn implements FormColumnType {
     let viewColumn =
       formViewColumnId &&
       (await NocoCache.get(
+        context,
         `${CacheScope.FORM_VIEW_COLUMN}:${formViewColumnId}`,
         CacheGetType.TYPE_OBJECT,
       ));
@@ -60,6 +63,7 @@ export default class FormViewColumn implements FormColumnType {
             : viewColumn.meta;
 
         await NocoCache.set(
+          context,
           `${CacheScope.FORM_VIEW_COLUMN}:${formViewColumnId}`,
           viewColumn,
         );
@@ -85,8 +89,14 @@ export default class FormViewColumn implements FormColumnType {
       'description',
       'required',
       'enable_scanner',
+      'row_id',
       'meta',
     ]);
+    const replayId = replayedViewColumnId(
+      insertObj.fk_view_id,
+      insertObj.fk_column_id,
+    );
+    if (replayId) insertObj.id = replayId;
 
     insertObj.order = await ncMeta.metaGetNextOrder(
       MetaTable.FORM_VIEW_COLUMNS,
@@ -100,7 +110,12 @@ export default class FormViewColumn implements FormColumnType {
     }
 
     if (!insertObj.source_id) {
-      const viewRef = await View.get(context, insertObj.fk_view_id, ncMeta);
+      const viewRef = await View.get(
+        context,
+        insertObj.fk_view_id,
+        false,
+        ncMeta,
+      );
       insertObj.source_id = viewRef.source_id;
     }
 
@@ -113,6 +128,7 @@ export default class FormViewColumn implements FormColumnType {
 
     return this.get(context, id, ncMeta).then(async (viewColumn) => {
       await NocoCache.appendToList(
+        context,
         CacheScope.FORM_VIEW_COLUMN,
         [column.fk_view_id],
         `${CacheScope.FORM_VIEW_COLUMN}:${id}`,
@@ -126,9 +142,11 @@ export default class FormViewColumn implements FormColumnType {
     viewId: string,
     ncMeta = Noco.ncMeta,
   ): Promise<FormViewColumn[]> {
-    const cachedList = await NocoCache.getList(CacheScope.FORM_VIEW_COLUMN, [
-      viewId,
-    ]);
+    const cachedList = await NocoCache.getList(
+      context,
+      CacheScope.FORM_VIEW_COLUMN,
+      [viewId],
+    );
     let { list: viewColumns } = cachedList;
     const { isNoneList } = cachedList;
     if (!isNoneList && !viewColumns.length) {
@@ -151,6 +169,7 @@ export default class FormViewColumn implements FormColumnType {
       }
 
       await NocoCache.setList(
+        context,
         CacheScope.FORM_VIEW_COLUMN,
         [viewId],
         viewColumns,
@@ -177,6 +196,7 @@ export default class FormViewColumn implements FormColumnType {
       'required',
       'show',
       'order',
+      'row_id',
       'meta',
       'enable_scanner',
     ]);
@@ -191,6 +211,7 @@ export default class FormViewColumn implements FormColumnType {
     );
 
     await NocoCache.update(
+      context,
       `${CacheScope.FORM_VIEW_COLUMN}:${columnId}`,
       prepareForResponse(updateObj),
     );

@@ -1,19 +1,34 @@
 import {
   type ColumnType,
   CommonAggregations,
+  type FilterType,
+  type GridType,
   type LinkToAnotherRecordType,
   type LookupType,
   type TableType,
-  UITypesName,
   type ViewType,
+  isColumnInError,
+  isSupportedDisplayValueColumn,
 } from 'nocodb-sdk'
-import { UITypes } from 'nocodb-sdk'
+import { GROUP_BY_MAX_LEVELS, UITypes, isLinksOrLTAR } from 'nocodb-sdk'
 import type { Ref } from 'vue'
-import rfdc from 'rfdc'
 import type { Group } from '../lib/types'
-import { findKeyColor, valueToTitle } from '../utils/groupbyUtils'
+import type { InterfacePageDataApi } from '../lib/interfaceData'
+import {
+  findKeyColor,
+  isTimelineGroupSplit,
+  splitGroupLabel,
+  splitGroupRows,
+  splitGroupValue,
+  valueToTitle,
+} from '../utils/groupbyUtils'
 
 const excludedGroupingUidt = [UITypes.Attachment, UITypes.QrCode, UITypes.Barcode, UITypes.Button]
+
+// Split groups are built from every combination, fetched page by page up to a cap.
+const SPLIT_GROUP_FETCH_LIMIT = 1000
+
+const SPLIT_GROUP_MAX_COMBINATIONS = 10000
 
 const [useProvideViewGroupBy, useViewGroupBy] = useInjectionState(
   (
@@ -21,15 +36,29 @@ const [useProvideViewGroupBy, useViewGroupBy] = useInjectionState(
     meta: Ref<TableType | undefined> | ComputedRef<TableType | undefined>,
     where?: ComputedRef<string | undefined>,
     isPublic = false,
+    /**
+     * Interface-page data adapter. Normally resolved via `InterfacePageDataInj`,
+     * but the interface wrapper both provides that token AND calls this
+     * provider from the same component instance — and `inject()` can't see a
+     * same-instance `provide()` — so it must pass the adapter explicitly.
+     */
+    interfaceDataApiParam?: InterfacePageDataApi,
+    /** Same-instance-provide workaround as the adapter — the interface hosts' own reload hook. */
+    reloadData?: () => void,
   ) => {
-    const groupByLimit = 3
+    const groupByLimit = GROUP_BY_MAX_LEVELS
 
-    const clone = rfdc()
+    const { t, te } = useI18n()
 
     const { api } = useApi()
-    const { $api } = useNuxtApp()
+
+    const { internalGet } = useInternalBatch()
 
     const { appInfo } = useGlobal()
+
+    // Disabled group-bys are only honored when the toggle feature is
+    // available (mirrors Filter.supportToggle: when blocked, apply everything).
+    const { blockToggleGroupBy } = useEeConfig()
 
     const { base } = storeToRefs(useBase())
 
@@ -37,12 +66,39 @@ const [useProvideViewGroupBy, useViewGroupBy] = useInjectionState(
 
     const { gridViewCols } = useViewColumnsOrThrow()
 
-    const { getMeta } = useMetas()
+    const { getEvaluatedRowMetaRowColorInfo } = useViewRowColorRender()
+
+    const { getMeta, getPartialMeta, metas } = useMetas()
 
     const sharedViewPassword = inject(SharedViewPasswordInj, ref(null))
 
-    const groupBy = computed<{ column: ColumnType; sort: string; order?: number }[]>(() => {
-      const tempGroupBy: { column: ColumnType; sort: string; order?: number }[] = []
+    /**
+     * Present when mounted inside an interface page — group/row loads are
+     * routed through the adapter (interface-scoped ops) instead of the view /
+     * shared-view endpoints, and view-scoped extras (aggregations, comment
+     * counts) are skipped.
+     */
+    const interfaceDataApi = interfaceDataApiParam ?? inject(InterfacePageDataInj, undefined)
+
+    const { syncSearchedRowCount, searchOperation, handleSearchError } = useSearchedRowCount(view, meta, where, {
+      get isPublic() {
+        return isPublic
+      },
+      get hasInterfaceDataApi() {
+        return !!interfaceDataApi
+      },
+      appendHideEmptyWhere,
+    })
+
+    const { hasPersonalViewPermission } = usePersonalViewPermissions(view)
+    const canSyncGroupBy = hasPersonalViewPermission('groupBySync')
+
+    const localGroupBy = ref<{ column: ColumnType; sort: string; order: number; enabled?: boolean }[] | null>(null)
+
+    // Full synced list — includes disabled group-bys (with their `enabled` flag).
+    // The query/render driver `groupBy` filters out disabled ones below.
+    const syncedGroupBy = computed<{ column: ColumnType; sort: string; order?: number; enabled?: boolean }[]>(() => {
+      const tempGroupBy: { column: ColumnType; sort: string; order?: number; enabled?: boolean }[] = []
       Object.values(gridViewCols.value).forEach((col) => {
         if (col.group_by) {
           const column = meta?.value?.columns?.find((f) => f.id === col.fk_column_id)
@@ -51,6 +107,8 @@ const [useProvideViewGroupBy, useViewGroupBy] = useInjectionState(
               column,
               sort: col.group_by_sort || 'asc',
               order: col.group_by_order || 1,
+              // normalize across DBs: both `false` and `0` mean disabled
+              enabled: col.group_by_enabled !== false && col.group_by_enabled !== 0,
             })
           }
         }
@@ -59,13 +117,41 @@ const [useProvideViewGroupBy, useViewGroupBy] = useInjectionState(
       return tempGroupBy
     })
 
+    const groupBy = computed<{ column: ColumnType; sort: string; order?: number; enabled?: boolean }[]>(() => {
+      // null = no override (use synced), [] = override with empty (no grouping)
+      const source =
+        localGroupBy.value !== null
+          ? localGroupBy.value.map((e, i) => ({
+              column: e.column,
+              sort: e.sort,
+              order: e.order || i + 1,
+              enabled: e.enabled,
+            }))
+          : syncedGroupBy.value
+
+      // Honor disabled group-bys only when the toggle feature is available
+      // (mirrors Filter.supportToggle: when blocked, apply everything).
+      return blockToggleGroupBy.value ? source : source.filter((g) => g.enabled !== false)
+    })
+
     const isGroupBy = computed(() => !!groupBy.value.length)
+
+    const hideEmptyGroups = ref(parseProp((view.value?.view as GridType)?.meta).hide_empty_groups || false)
+
+    watch(
+      () => (view.value?.view as GridType)?.meta,
+      (newMeta) => {
+        hideEmptyGroups.value = parseProp(newMeta).hide_empty_groups || false
+      },
+    )
 
     const { isUIAllowed } = useRoles()
 
-    const { sorts, nestedFilters } = useSmartsheetStoreOrThrow()
+    const { sorts, nestedFilters, eventBus, searchQueryParams } = useSmartsheetStoreOrThrow()
 
-    const reloadViewDataHook = inject(ReloadViewDataHookInj, createEventHook())
+    const injectedReloadHook = inject(ReloadViewDataHookInj, createEventHook())
+    // Groups are rebuilt, so not in place, but without the loader
+    const reloadViewData = reloadData ?? (() => injectedReloadHook?.trigger({ shouldShowLoading: false }))
 
     const groupByGroupLimit = computed(() => {
       return appInfo.value.defaultGroupByLimit?.limitGroup || 25
@@ -78,13 +164,16 @@ const [useProvideViewGroupBy, useViewGroupBy] = useInjectionState(
     const unsupportedLookups = ref<string[]>([])
 
     const fieldsToGroupBy = computed(() => {
-      return clone(meta?.value?.columns || []).map((field) => {
+      return deepClone(meta?.value?.columns || []).map((field) => {
         if (
+          isColumnInError(field) ||
           (field.uidt === UITypes.Lookup && field.id && unsupportedLookups.value.includes(field.id)) ||
           excludedGroupingUidt.includes(field.uidt as UITypes)
         ) {
           field.ncItemDisabled = true
-          field.ncItemTooltip = `This Field of type ${UITypesName[field.uidt]} not supported for grouping`
+          field.ncItemTooltip = isColumnInError(field)
+            ? t('tooltip.groupingNotSupportedForFieldsWithErrors')
+            : t('tooltip.groupingNotSupportedForField', { type: getColumnTypeI18nName(field, t, te) })
         } else {
           field.ncItemDisabled = false
           field.ncItemTooltip = ''
@@ -125,8 +214,41 @@ const [useProvideViewGroupBy, useViewGroupBy] = useInjectionState(
       list.map((row) => ({
         row: { ...row },
         oldRow: { ...row },
-        rowMeta: {},
+        rowMeta: {
+          ...getEvaluatedRowMetaRowColorInfo(row),
+        },
       }))
+
+    // Date-axis bars (Timeline / Gantt) read the colour stamped onto `rowMeta`
+    // at load time, so a colour-config change must re-stamp the loaded grouped
+    // rows — the flat stores do the same on these events. No-op when the tree
+    // is empty (e.g. the canvas grid).
+    function reStampGroupRowColors(group: Group) {
+      if (group.rows?.length) {
+        group.rows = group.rows.map((row) => {
+          Object.assign(row.rowMeta, getEvaluatedRowMetaRowColorInfo(row.row))
+          return row
+        })
+      }
+
+      for (const child of group.children ?? []) {
+        reStampGroupRowColors(child)
+      }
+    }
+
+    function onGroupRowColorEvent(event: SmartsheetStoreEvents) {
+      if (![SmartsheetStoreEvents.TRIGGER_RE_RENDER, SmartsheetStoreEvents.ON_ROW_COLOUR_INFO_UPDATE].includes(event)) {
+        return
+      }
+
+      reStampGroupRowColors(rootGroup.value)
+    }
+
+    eventBus.on(onGroupRowColorEvent)
+
+    onBeforeUnmount(() => {
+      eventBus.off(onGroupRowColorEvent)
+    })
 
     const colors = ref(enumColor.light)
 
@@ -143,10 +265,51 @@ const [useProvideViewGroupBy, useViewGroupBy] = useInjectionState(
       return tempColor
     }
 
+    // The legacy where parser can't read these in a value; such levels go as filter objects.
+    const isUnsafeWhereValue = (curr: GroupNestedIn) =>
+      curr.key !== GROUP_BY_VARS.NULL &&
+      curr.column_uidt !== UITypes.Checkbox &&
+      ![UITypes.User, UITypes.CreatedBy, UITypes.LastModifiedBy].includes(curr.column_uidt as UITypes) &&
+      ![UITypes.Date, UITypes.DateTime, UITypes.CreatedTime, UITypes.LastModifiedTime].includes(curr.column_uidt as UITypes) &&
+      !(curr.split && curr.splitId !== undefined) &&
+      /[\n\r()~]/.test(curr.split ? `${splitGroupValue(curr.key) ?? ''}` : curr.key ?? '')
+
+    const calculateNestedFilterArr = (nestedIn: GroupNestedIn[]): FilterType[] =>
+      nestedIn.filter(isUnsafeWhereValue).map((curr) => ({
+        fk_column_id: curr.column_id,
+        comparison_op: curr.split ? 'eq' : 'gb_eq',
+        value: curr.split ? splitGroupValue(curr.key) : curr.key,
+      }))
+
+    /** View filters (unless synced) plus the group levels the where string can't carry. */
+    const filtersFor = (nestedIn: GroupNestedIn[], includeViewFilters = true) => [
+      ...(includeViewFilters ? nestedFilters.value ?? [] : []),
+      ...calculateNestedFilterArr(nestedIn),
+    ]
+
+    const filterArrJsonFor = (nestedIn: GroupNestedIn[]) => {
+      const filters = filtersFor(nestedIn, !isUIAllowed('filterSync'))
+      return isUIAllowed('filterSync') && !filters.length ? {} : { filterArrJson: JSON.stringify(filters) }
+    }
+
     const calculateNestedWhere = (nestedIn: GroupNestedIn[], existing = '') => {
       return nestedIn.reduce((acc, curr) => {
-        if (curr.key === GROUP_BY_VARS.NULL) {
+        if (isUnsafeWhereValue(curr)) return acc
+        if (curr.key === GROUP_BY_VARS.NULL && curr.split && curr.column_uidt === UITypes.Links) {
+          // A Links field holds a count: nobody linked is 0, not null.
+          acc += `${acc.length ? '~and' : ''}(${curr.title},eq,0)`
+        } else if (curr.key === GROUP_BY_VARS.NULL) {
           acc += `${acc.length ? '~and' : ''}(${curr.title},gb_null)`
+        } else if (curr.split && curr.splitId !== undefined) {
+          // One linked record among several sharing a display value.
+          acc += `${acc.length ? '~and' : ''}(${curr.title}.Id,eq,${curr.splitId})`
+        } else if (curr.split) {
+          // Rows that contain this value, alongside any others.
+          const value = splitGroupValue(curr.key)
+          acc +=
+            curr.column_uidt === UITypes.User
+              ? `${acc.length ? '~and' : ''}(${curr.title},anyof,${value?.id})`
+              : `${acc.length ? '~and' : ''}(${curr.title},eq,${value})`
         } else if (curr.column_uidt === UITypes.Checkbox) {
           acc += `${acc.length ? '~and' : ''}(${curr.title},${curr.key === GROUP_BY_VARS.TRUE ? 'checked' : 'notchecked'})`
         } else if (
@@ -188,49 +351,55 @@ const [useProvideViewGroupBy, useViewGroupBy] = useInjectionState(
 
       if (!groupby) return group
 
-      const tempList: Group[] = response.list.reduce((acc: Group[], curr: Record<string, any>) => {
-        const keyExists = acc.find(
-          (a) => a.key === valueToTitle(curr[groupby.column.column_name!] ?? curr[groupby.column.title!], groupby.column),
-        )
-        if (keyExists) {
-          keyExists.count += +curr.count
-          keyExists.paginationData = {
-            page: 1,
-            pageSize: group.paginationData.pageSize || groupByGroupLimit.value,
-            totalRows: keyExists.count,
+      const tempList: Group[] = response.list
+        .reduce((acc: Group[], curr: Record<string, any>) => {
+          const keyExists = acc.find(
+            (a) => a.key === valueToTitle(curr[groupby.column.column_name!] ?? curr[groupby.column.title!], groupby.column),
+          )
+          if (keyExists) {
+            keyExists.count += +curr.count
+            keyExists.paginationData = {
+              page: 1,
+              pageSize: group.paginationData.pageSize || groupByGroupLimit.value,
+              totalRows: keyExists.count,
+            }
+            return acc
+          }
+          if (groupby.column.title && groupby.column.uidt) {
+            acc.push({
+              key: valueToTitle(curr[groupby.column.title!], groupby.column),
+              column: groupby.column,
+              count: +curr.count,
+              color: findKeyColor(curr[groupby.column.title!], groupby.column, getNextColor),
+              nestedIn: [
+                ...group!.nestedIn,
+                {
+                  title: groupby.column.title,
+                  column_name: groupby.column.title!,
+                  key: valueToTitle(curr[groupby.column.title!], groupby.column),
+                  column_uidt: groupby.column.uidt,
+                  column_id: groupby.column.id,
+                  ...(isTimelineGroupSplit(view.value, groupby.column) ? { split: true } : {}),
+                  ...(curr.__nc_split_id !== null && curr.__nc_split_id !== undefined
+                    ? { splitId: String(curr.__nc_split_id), splitLabel: String(curr.__nc_split_label ?? '') }
+                    : {}),
+                },
+              ],
+              aggregations: curr.aggregations ?? {},
+              paginationData: {
+                page: 1,
+                pageSize:
+                  group!.nestedIn.length < groupBy.value.length - 1
+                    ? group.paginationData.pageSize || groupByGroupLimit.value
+                    : groupByRecordLimit.value,
+                totalRows: +curr.count,
+              },
+              nested: group!.nestedIn.length < groupBy.value.length - 1,
+            })
           }
           return acc
-        }
-        if (groupby.column.title && groupby.column.uidt) {
-          acc.push({
-            key: valueToTitle(curr[groupby.column.title!], groupby.column),
-            column: groupby.column,
-            count: +curr.count,
-            color: findKeyColor(curr[groupby.column.title!], groupby.column, getNextColor),
-            nestedIn: [
-              ...group!.nestedIn,
-              {
-                title: groupby.column.title,
-                column_name: groupby.column.title!,
-                key: valueToTitle(curr[groupby.column.title!], groupby.column),
-                column_uidt: groupby.column.uidt,
-                column_id: groupby.column.id,
-              },
-            ],
-            aggregations: curr.aggregations ?? {},
-            paginationData: {
-              page: 1,
-              pageSize:
-                group!.nestedIn.length < groupBy.value.length - 1
-                  ? group.paginationData.pageSize || groupByGroupLimit.value
-                  : groupByRecordLimit.value,
-              totalRows: +curr.count,
-            },
-            nested: group!.nestedIn.length < groupBy.value.length - 1,
-          })
-        }
-        return acc
-      }, [])
+        }, [])
+        .filter((g: Group) => !hideEmptyGroups.value || g.key !== GROUP_BY_VARS.NULL)
 
       if (!group.children) group.children = []
 
@@ -271,7 +440,44 @@ const [useProvideViewGroupBy, useViewGroupBy] = useInjectionState(
       return group
     }
 
+    // A view and its group list both load the root groups on mount: share one request.
+    const groupLoadsInFlight = new WeakMap<Group, Promise<void>>()
+
     async function loadGroups(
+      params: any = {},
+      group?: Group,
+      options?: {
+        triggerChildOnly: boolean
+      },
+    ) {
+      const target = toRaw(group || rootGroup.value)
+      const isShareable = !!target && !Object.keys(params ?? {}).length
+      const inFlight = isShareable ? groupLoadsInFlight.get(target) : undefined
+      if (inFlight) return inFlight
+      const load = loadGroupsNow(params, group, options)
+      if (isShareable) {
+        groupLoadsInFlight.set(target, load)
+        load
+          .finally(() => {
+            if (groupLoadsInFlight.get(target) === load) groupLoadsInFlight.delete(target)
+          })
+          .catch(() => {})
+      }
+      return load
+    }
+
+    // Same predicate as useInfiniteGroups: every level non-blank, Checkbox skipped.
+    function appendHideEmptyWhere(existingWhere?: string) {
+      if (!hideEmptyGroups.value) return existingWhere
+      const hideFilter = groupBy.value
+        .filter((g) => g?.column?.title && g.column.uidt !== UITypes.Checkbox)
+        .map((g) => `(${g.column.title},notblank)`)
+        .join('~and')
+      if (!hideFilter) return existingWhere
+      return existingWhere ? `${existingWhere}~and${hideFilter}` : hideFilter
+    }
+
+    async function loadGroupsNow(
       params: any = {},
       group?: Group,
       _options?: {
@@ -280,7 +486,8 @@ const [useProvideViewGroupBy, useViewGroupBy] = useInjectionState(
     ) {
       try {
         group = group || rootGroup.value
-        if (!base?.value?.id || !view.value?.id || !view.value?.fk_model_id || !group) return
+        // A public interface page has no base loaded; it fetches through the page instead.
+        if ((!base?.value?.id && !interfaceDataApi) || !view.value?.id || !view.value?.fk_model_id || !group) return
 
         if (groupBy.value.length === 0) {
           group.children = []
@@ -291,56 +498,172 @@ const [useProvideViewGroupBy, useViewGroupBy] = useInjectionState(
 
         const groupby = groupBy.value[group.nestedIn.length]
 
-        const nestedWhere = calculateNestedWhere(group.nestedIn, where?.value)
+        const effectiveWhere = appendHideEmptyWhere(calculateNestedWhere(group.nestedIn, where?.value)) ?? ''
         if (!groupby || !groupby.column.title) return
 
-        if (isPublic && !sharedView.value?.uuid) {
+        if (!interfaceDataApi && isPublic && !sharedView.value?.uuid) {
           return
         }
 
-        if (groupby.column.uidt === UITypes.LinkToAnotherRecord) {
-          const relatedTableMeta = await getMeta(
-            (groupby.column.colOptions as LinkToAnotherRecordType).fk_related_model_id as string,
-          )
+        if (isLinksOrLTAR(groupby.column)) {
+          const colOptions = groupby.column.colOptions as LinkToAnotherRecordType
+          const relatedBaseId = (colOptions.fk_related_base_id || meta.value?.base_id || base.value?.id) as string
+          const relatedTableId = colOptions.fk_related_model_id as string
+          let relatedTableMeta = await getMeta({ baseId: relatedBaseId, tableIdOrTitle: relatedTableId, disableError: true })
+          if (!relatedTableMeta && !isPublic && groupby.column.id) {
+            relatedTableMeta = await getPartialMeta(relatedBaseId, groupby.column.id, relatedTableId, {
+              workspaceId: base.value?.fk_workspace_id,
+              baseId: meta.value?.base_id ?? base.value?.id,
+            })
+          }
           if (!relatedTableMeta) return
-          group.displayValueProp = (relatedTableMeta.columns?.find((c) => c.pv) || relatedTableMeta.columns?.[0])?.title || ''
+          // Honor the link's custom display value override — server-built group
+          // keys use it, and findGroupForRow derives row keys via this prop.
+          // Same supported-type guard as the backend's getDisplayValueOfRefTable
+          // so client and server fall back to PV in lockstep.
+          const displayValueCol = colOptions.fk_display_value_column_id
+            ? relatedTableMeta.columns?.find(
+                (c) => c.id === colOptions.fk_display_value_column_id && isSupportedDisplayValueColumn(c),
+              )
+            : undefined
+          group.displayValueProp =
+            (displayValueCol || relatedTableMeta.columns?.find((c) => c.pv) || relatedTableMeta.columns?.[0])?.title || ''
+          group.relatedPkProp = relatedTableMeta.columns?.find((c) => c.pk)?.title
+          group.relatedTableMeta = relatedTableMeta
+          // load hop metas when the display value is a single-record link
+          await resolveDisplayLeafColumn(relatedTableMeta, async (baseId, tableId) =>
+            getMeta({ baseId, tableIdOrTitle: tableId, disableError: true }),
+          )
         }
 
-        // if (!options?.triggerChildOnly) {
-        const response = !isPublic
-          ? await api.dbViewRow.groupBy('noco', base.value.id, view.value.fk_model_id, view.value.id, {
-              offset: ((group.paginationData.page ?? 0) - 1) * groupByGroupLimit.value,
-              limit: groupByGroupLimit.value,
-              ...params,
-              ...(isUIAllowed('sortSync') ? {} : { sortArrJson: JSON.stringify(sorts.value) }),
-              ...(isUIAllowed('filterSync') ? {} : { filterArrJson: JSON.stringify(nestedFilters.value) }),
-              where: `${nestedWhere}`,
-              sort: `${getSortParams(groupby.sort)}${groupby.column.title}`,
-              column_name: groupby.column.title,
-            } as any)
-          : await api.public.dataGroupBy(
-              sharedView.value!.uuid!,
-              {
-                offset: ((group.paginationData.page ?? 0) - 1) * groupByGroupLimit.value,
-                limit: groupByGroupLimit.value,
-                ...params,
-                where: nestedWhere,
+        const isSplit = isTimelineGroupSplit(view.value, groupby.column)
+        // A link splits on the server, one group per linked record; a User field splits here.
+        const isServerSplit = isSplit && isLinksOrLTAR(groupby.column)
+        const groupOffset = isSplit ? 0 : ((group.paginationData.page ?? 0) - 1) * groupByGroupLimit.value
+        const groupLimit = isSplit ? SPLIT_GROUP_FETCH_LIMIT : groupByGroupLimit.value
+
+        const fetchGroupPage = async (offset: number) =>
+          interfaceDataApi
+            ? await interfaceDataApi.fetchGroupBy({
+                // A split read pages on its own offset.
+                offset: isSplit ? offset : params.offset ?? offset,
+                limit: groupLimit,
+                where: `${effectiveWhere}`,
                 sort: `${getSortParams(groupby.sort)}${groupby.column.title}`,
                 column_name: groupby.column.title,
                 sortsArr: sorts.value,
-                filtersArr: nestedFilters.value,
-              },
-              {
-                headers: {
-                  'xc-password': sharedViewPassword.value,
+                filtersArr: filtersFor(group.nestedIn),
+                ...(isServerSplit ? { split_values: true } : {}),
+              })
+            : !isPublic
+            ? await (() => {
+                const groupQuery = {
+                  offset,
+                  limit: groupLimit,
+                  ...params,
+                  ...(isSplit ? { offset } : {}),
+                  ...(isServerSplit ? { split_values: true } : {}),
+                  ...(isUIAllowed('sortSync') ? {} : { sortArrJson: JSON.stringify(sorts.value) }),
+                  ...filterArrJsonFor(group.nestedIn),
+                  ...searchQueryParams.value,
+                  where: `${effectiveWhere}`,
+                  sort: `${getSortParams(groupby.sort)}${groupby.column.title}`,
+                  column_name: groupby.column.title,
+                }
+                return groupQuery.search
+                  ? searchOperation('dataGroupBy', groupQuery)
+                  : api.dbViewRow.groupBy('noco', base.value.id, view.value.fk_model_id, view.value.id, groupQuery as any)
+              })()
+            : await api.public.dataGroupBy(
+                sharedView.value!.uuid!,
+                {
+                  offset,
+                  limit: groupLimit,
+                  ...params,
+                  ...(isSplit ? { offset } : {}),
+                  ...(isServerSplit ? { split_values: true } : {}),
+                  where: effectiveWhere,
+                  sort: `${getSortParams(groupby.sort)}${groupby.column.title}`,
+                  column_name: groupby.column.title,
+                  sortsArr: sorts.value,
+                  filtersArr: filtersFor(group.nestedIn),
                 },
-              },
-            )
+                {
+                  headers: {
+                    'xc-password': sharedViewPassword.value,
+                  },
+                },
+              )
+
+        // if (!options?.triggerChildOnly) {
+        let response = await fetchGroupPage(groupOffset)
+
+        if (isServerSplit) {
+          // Keyed by the linked record, so two people sharing a name stay apart.
+          let rows: Record<string, any>[] = response.list ?? []
+          // The server sends one group past its cap when it cut the list.
+          const people = rows.filter((item) => item.__nc_split_id !== null && item.__nc_split_id !== undefined)
+          if (people.length > SPLIT_GROUP_MAX_COMBINATIONS) {
+            message.warning(t('msg.warning.splitGroupsLinkTruncated', { limit: SPLIT_GROUP_MAX_COMBINATIONS }))
+            rows = rows.filter((item) => !people.slice(SPLIT_GROUP_MAX_COMBINATIONS).includes(item))
+          }
+          const list = rows.map((item: Record<string, any>) =>
+            item.__nc_split_id === null || item.__nc_split_id === undefined
+              ? item
+              : {
+                  ...item,
+                  __nc_split_label: splitGroupValue(item[groupby.column.title!]),
+                  [groupby.column.title!]: `${item[groupby.column.title!]}#${item.__nc_split_id}`,
+                },
+          )
+          response = { ...response, list, pageInfo: { page: 1, pageSize: list.length || 1, totalRows: list.length } }
+        } else if (isSplit) {
+          // A person's group sums every combination they're in, so read them all.
+          let combinations = [...(response.list ?? [])]
+          let pageInfo = response.pageInfo
+          while (
+            pageInfo &&
+            !pageInfo.isLastPage &&
+            response.list?.length &&
+            combinations.length < SPLIT_GROUP_MAX_COMBINATIONS
+          ) {
+            response = await fetchGroupPage(combinations.length)
+            combinations = combinations.concat(response.list ?? [])
+            pageInfo = response.pageInfo
+          }
+          if (pageInfo && !pageInfo.isLastPage) {
+            message.warning(t('msg.warning.splitGroupsTruncated', { limit: combinations.length }))
+          }
+          const list = splitGroupRows(combinations, groupby.column)
+          const keys = new Set(list.map((item) => valueToTitle(item[groupby.column.title!], groupby.column)))
+          response = { ...response, list, pageInfo: { page: 1, pageSize: keys.size || 1, totalRows: keys.size } }
+        }
 
         group = await processGroupData(response, group)
+
+        if (isSplit && group?.children) {
+          // Every value's group, in the group-by's order; empty first, as the server sorts it.
+          const direction = groupby.sort === 'desc' ? -1 : 1
+          group.children.sort((a, b) => {
+            if (a.key === GROUP_BY_VARS.NULL || b.key === GROUP_BY_VARS.NULL) {
+              return (a.key === GROUP_BY_VARS.NULL ? -1 : 1) * direction
+            }
+            const label = (g: Group) => g.nestedIn[g.nestedIn.length - 1]?.splitLabel ?? splitGroupLabel(g.key)
+            // Same name: by id, so the order holds across reloads.
+            const byId = String(a.nestedIn[a.nestedIn.length - 1]?.splitId ?? '').localeCompare(
+              String(b.nestedIn[b.nestedIn.length - 1]?.splitId ?? ''),
+              undefined,
+              { numeric: true },
+            )
+            return (label(a).localeCompare(label(b)) || byId) * direction
+          })
+        }
         // }
 
-        if (appInfo.value.ee && group?.children?.length) {
+        // Interface pages have no view-scoped aggregation endpoint — group
+        // aggregations are intentionally skipped there (groups render without
+        // aggregate footers instead of erroring).
+        if (group?.children?.length && !appInfo.value.disableGroupByAggregation && !interfaceDataApi) {
           const aggregationAliasMapper = new AliasMapper()
 
           const aggregation = Object.values(gridViewCols.value)
@@ -354,7 +677,7 @@ const [useProvideViewGroupBy, useViewGroupBy] = useInjectionState(
             return {
               where: calculateNestedWhere(child.nestedIn, where?.value),
               alias: aggregationAliasMapper.generateAlias(child.key),
-              ...(isUIAllowed('filterSync') ? {} : { filterArrJson: JSON.stringify(nestedFilters.value) }),
+              ...filterArrJsonFor(child.nestedIn),
             }
           })
 
@@ -362,10 +685,14 @@ const [useProvideViewGroupBy, useViewGroupBy] = useInjectionState(
 
           if (aggregation.length) {
             aggResponse = !isPublic
-              ? await api.dbDataTableBulkAggregate.dbDataTableBulkAggregate(
-                  meta.value!.id,
+              ? await api.internal.postOperation(
+                  meta.value!.fk_workspace_id!,
+                  meta.value!.base_id!,
                   {
+                    operation: 'bulkAggregate',
+                    tableId: meta.value!.id,
                     viewId: view.value!.id,
+                    baseId: meta.value!.base_id!,
                     aggregation,
                   },
                   aggregationParams,
@@ -385,15 +712,64 @@ const [useProvideViewGroupBy, useViewGroupBy] = useInjectionState(
             })
           }
         }
+        return true
       } catch (e) {
+        if (handleSearchError(e)) return false
         console.log(e)
         message.error(await extractSdkResponseErrorMsg(e))
+        return false
       }
     }
 
-    async function loadGroupData(group: Group, force = false, params: any = {}) {
+    /** `lean`: only the view's shown fields, no comment counts (cards that never show them). */
+    interface GroupRowsOptions {
+      lean?: boolean
+    }
+
+    async function fetchGroupRows(group: Group, offset: number, limit: number, params: any = {}, opts: GroupRowsOptions = {}) {
+      const nestedWhere = calculateNestedWhere(group.nestedIn, where?.value)
+
+      const query = {
+        offset,
+        limit,
+        where: `${nestedWhere}`,
+      }
+
+      return interfaceDataApi
+        ? await interfaceDataApi.fetchList({
+            offset: query.offset,
+            limit: query.limit,
+            // search rides `where` (Search-action gated server-side); the
+            // group-nesting predicate rides `nestedWhere` (always applied).
+            where: where?.value,
+            nestedWhere: calculateNestedWhere(group.nestedIn),
+            sortsArr: sorts.value,
+            filtersArr: filtersFor(group.nestedIn),
+          })
+        : !isPublic
+        ? await (() => {
+            const listQuery = {
+              ...query,
+              ...params,
+              ...searchQueryParams.value,
+              include_row_color: true,
+              ...(opts.lean ? {} : { getHiddenColumns: true }),
+              ...(isUIAllowed('sortSync') ? {} : { sortArrJson: JSON.stringify(sorts.value) }),
+              ...filterArrJsonFor(group.nestedIn),
+            }
+            return listQuery.search
+              ? searchOperation('dataList', listQuery)
+              : api.dbViewRow.list('noco', base.value!.id!, view.value!.fk_model_id!, view.value!.id!, listQuery as any)
+          })()
+        : await fetchSharedViewData(
+            { sortsArr: sorts.value, filtersArr: filtersFor(group.nestedIn), ...query },
+            { isGroupBy: true },
+          )
+    }
+
+    async function loadGroupData(group: Group, force = false, params: any = {}, opts: GroupRowsOptions = {}) {
       try {
-        if (!base?.value?.id || !view.value?.id || !view.value?.fk_model_id) return
+        if ((!base?.value?.id && !interfaceDataApi) || !view.value?.id || !view.value?.fk_model_id) return
 
         if (group.children && !force) return
 
@@ -401,29 +777,51 @@ const [useProvideViewGroupBy, useViewGroupBy] = useInjectionState(
           group.paginationData = { page: 1, pageSize: groupByRecordLimit.value }
         }
 
-        const nestedWhere = calculateNestedWhere(group.nestedIn, where?.value)
+        const pageSize = group.paginationData.pageSize ?? groupByRecordLimit.value
 
-        const query = {
-          offset: ((group.paginationData.page ?? 0) - 1) * (group.paginationData.pageSize ?? groupByRecordLimit.value),
-          limit: group.paginationData.pageSize ?? groupByRecordLimit.value,
-          where: `${nestedWhere}`,
-        }
-
-        const response = !isPublic
-          ? await api.dbViewRow.list('noco', base.value.id, view.value.fk_model_id, view.value.id, {
-              ...query,
-              ...params,
-              ...(isUIAllowed('sortSync') ? {} : { sortArrJson: JSON.stringify(sorts.value) }),
-              ...(isUIAllowed('filterSync') ? {} : { filterArrJson: JSON.stringify(nestedFilters.value) }),
-            } as any)
-          : await fetchSharedViewData({ sortsArr: sorts.value, filtersArr: nestedFilters.value, ...query }, { isGroupBy: true })
+        const response = await fetchGroupRows(group, ((group.paginationData.page ?? 0) - 1) * pageSize, pageSize, params, opts)
 
         group.count = response.pageInfo.totalRows ?? 0
-        group.rows = formatData(response.list)
-        await loadAggCommentsCount(group.rows)
+        group.rows = group.nestedIn[group.nestedIn.length - 1]?.split
+          ? shareSplitRows(formatData(response.list), group)
+          : formatData(response.list)
+        if (!opts.lean) await loadAggCommentsCount(group.rows)
         group.paginationData = response.pageInfo
       } catch (e) {
+        if (handleSearchError(e)) return
         message.error(await extractSdkResponseErrorMsg(e))
+      }
+    }
+
+    /** Appends the group's next `limit` rows instead of replacing the page. */
+    async function loadMoreGroupRows(group: Group, limit: number, opts: GroupRowsOptions = {}) {
+      try {
+        if ((!base?.value?.id && !interfaceDataApi) || !view.value?.id || !view.value?.fk_model_id) return true
+
+        const before = group.rows
+        const loaded = before ?? []
+
+        const response = await fetchGroupRows(group, loaded.length, limit, {}, opts)
+
+        // A refresh replaced the rows meanwhile: drop this page, the trigger asks again.
+        if (group.rows !== before) return true
+
+        const seen = new Set(loaded.map((r) => extractPkFromRow(r.row, meta?.value?.columns ?? [])))
+        const next = formatData(response.list).filter((r) => {
+          const pk = extractPkFromRow(r.row, meta?.value?.columns ?? [])
+          return !pk || !seen.has(pk)
+        })
+
+        if (!opts.lean) await loadAggCommentsCount(next)
+
+        group.rows = [...loaded, ...next]
+        group.count = response.pageInfo.totalRows ?? group.count
+        group.paginationData = { ...response.pageInfo, page: 1, pageSize: group.rows.length }
+        return true
+      } catch (e) {
+        if (handleSearchError(e)) return false
+        message.error(await extractSdkResponseErrorMsg(e))
+        return false
       }
     }
 
@@ -435,7 +833,10 @@ const [useProvideViewGroupBy, useViewGroupBy] = useInjectionState(
       }>,
     ) {
       try {
-        if (!meta?.value?.id || !view.value?.id || !view.value?.fk_model_id || !appInfo.value.ee) return
+        // Skipped inside interface pages — no view-scoped aggregation endpoint.
+        if (interfaceDataApi) return
+
+        if (!meta?.value?.id || !view.value?.id || !view.value?.fk_model_id || appInfo.value.disableGroupByAggregation) return
 
         let filteredFields = fields
         if (!fields) {
@@ -455,15 +856,19 @@ const [useProvideViewGroupBy, useViewGroupBy] = useInjectionState(
           return {
             where: calculateNestedWhere(child.nestedIn, where?.value),
             alias: aliasMapper.generateAlias(child.key),
-            ...(isUIAllowed('filterSync') ? {} : { filterArrJson: JSON.stringify(nestedFilters.value) }),
+            ...filterArrJsonFor(child.nestedIn),
           }
         })
 
         const response = !isPublic
-          ? await api.dbDataTableBulkAggregate.dbDataTableBulkAggregate(
-              meta.value!.id,
+          ? await api.internal.postOperation(
+              (meta.value as any)!.fk_workspace_id!,
+              meta.value!.base_id!,
               {
+                operation: 'bulkAggregate',
+                tableId: meta.value!.id,
                 viewId: view.value!.id,
+                baseId: meta.value!.base_id!,
                 ...(filteredFields ? { aggregation: filteredFields } : {}),
               },
               aggregationParams,
@@ -524,12 +929,33 @@ const [useProvideViewGroupBy, useViewGroupBy] = useInjectionState(
     watch(
       () => groupBy.value.length,
       async () => {
-        if (!groupBy.value.length) return
+        if (!groupBy.value.length) {
+          nextTick(() => reloadViewData())
+          return
+        }
 
+        // Hard-reset the tree so it rebuilds from scratch for the new grouping.
+        // `processGroupData` reuses existing group objects by key via
+        // `Object.assign`, which does NOT overwrite their `children`/`nestedIn`
+        // sub-tree — so without this, removing or disabling a nesting level
+        // leaves stale child groups whose row queries still carry the old
+        // level's constraint (e.g. `(Title,..)~and(Label,..)`), and the groups
+        // render empty after the change. Clearing children forces a clean
+        // rebuild at the new depth.
+        rootGroup.value.children = []
+        rootGroup.value.rows = []
         rootGroup.value.paginationData = { page: 1, pageSize: groupByGroupLimit.value }
         rootGroup.value.column = {} as any
         refreshNested()
-        nextTick(() => reloadViewDataHook?.trigger())
+        nextTick(() => reloadViewData())
+      },
+    )
+
+    // Clear local group-bys on view change
+    watch(
+      () => view.value?.id,
+      () => {
+        localGroupBy.value = null
       },
     )
 
@@ -565,6 +991,29 @@ const [useProvideViewGroupBy, useViewGroupBy] = useInjectionState(
       modifyCount(parentGroup(group), countEffect)
     }
 
+    /**
+     * A record shows in the group of each of its values. Those groups hold the
+     * same row object, so an edit in one shows in all of them at once.
+     */
+    function shareSplitRows(rows: Row[], group: Group) {
+      const loaded = new Map<string, Row>()
+      for (const other of rootGroup.value.children ?? []) {
+        if (other === group) continue
+        for (const r of other.rows ?? []) {
+          const pk = extractPkFromRow(r.row, meta?.value?.columns ?? [])
+          if (pk) loaded.set(pk, r)
+        }
+      }
+      return rows.map((r) => {
+        const pk = extractPkFromRow(r.row, meta?.value?.columns ?? [])
+        const existing = pk ? loaded.get(pk) : undefined
+        if (!existing) return r
+        Object.assign(existing.row, r.row)
+        existing.oldRow = { ...r.oldRow }
+        return existing
+      })
+    }
+
     const findGroupForRow = (row: Row, group?: Group, nestLevel = 0): { found: boolean; group: Group } => {
       group = group || rootGroup.value
       if (group.nested) {
@@ -573,7 +1022,15 @@ const [useProvideViewGroupBy, useViewGroupBy] = useInjectionState(
 
           return (
             g.key ===
-            valueToTitle(row.row[groupBy.value[nestLevel].column.title!], groupBy.value[nestLevel].column, group.displayValueProp)
+            valueToTitle(
+              row.row[groupBy.value[nestLevel].column.title!],
+              groupBy.value[nestLevel].column,
+              group.displayValueProp,
+              {
+                meta: group.relatedTableMeta,
+                metas: metas.value,
+              },
+            )
           )
         })
 
@@ -624,21 +1081,35 @@ const [useProvideViewGroupBy, useViewGroupBy] = useInjectionState(
           if (col.uidt !== UITypes.Lookup) continue
 
           let nextCol: ColumnType = col
+          let currentBaseId = meta.value?.base_id as string
           // Check if the lookup column is an unsupported type
           while (nextCol && nextCol.uidt === UITypes.Lookup) {
-            const lookupRelation = (await getMeta(nextCol.fk_model_id as string))?.columns?.find(
-              (c) => c.id === (nextCol?.colOptions as LookupType).fk_relation_column_id,
-            )
+            // Use the tracked base_id for the current table where nextCol resides
+            const lookupRelation = (
+              await getMeta({ baseId: currentBaseId, tableIdOrTitle: nextCol.fk_model_id as string })
+            )?.columns?.find((c) => c.id === (nextCol?.colOptions as LookupType).fk_relation_column_id)
 
             if (!lookupRelation?.colOptions) break
 
-            const relatedTableMeta = await getMeta(
-              (lookupRelation?.colOptions as LinkToAnotherRecordType).fk_related_model_id as string,
-            )
+            let relatedTableMeta: TableType | null = null
+            const lookupRelColOpts = lookupRelation.colOptions as LinkToAnotherRecordType
+            const relatedTableId = lookupRelColOpts.fk_related_model_id as string
+            const relatedBaseId = lookupRelColOpts.fk_related_base_id || currentBaseId
+            // getMeta never throws; a user without access to the related base gets null
+            relatedTableMeta = await getMeta({ baseId: relatedBaseId, tableIdOrTitle: relatedTableId, disableError: true })
+            if (!relatedTableMeta) {
+              relatedTableMeta = await getPartialMeta(relatedBaseId, lookupRelation.id!, relatedTableId, {
+                workspaceId: (lookupRelation as any)?.fk_workspace_id,
+                baseId: lookupRelation.base_id ?? currentBaseId,
+              })
+            }
 
             nextCol = relatedTableMeta?.columns?.find(
               (c) => c.id === ((nextCol?.colOptions as LookupType).fk_lookup_column_id as string),
             ) as ColumnType
+
+            // Update currentBaseId for next iteration
+            currentBaseId = relatedBaseId
 
             // if next column is same as root lookup column then break the loop
             // since it's going to be a circular loop, and ignore the column
@@ -660,7 +1131,7 @@ const [useProvideViewGroupBy, useViewGroupBy] = useInjectionState(
     }
 
     async function loadAggCommentsCount(formattedData: Array<Row>) {
-      if (!isUIAllowed('commentCount') || isPublic.value) return
+      if (!isUIAllowed('commentCount') || isPublic || interfaceDataApi) return
 
       const ids = formattedData
         .filter(({ rowMeta: { new: isNew } }) => !isNew)
@@ -670,9 +1141,10 @@ const [useProvideViewGroupBy, useViewGroupBy] = useInjectionState(
       if (!ids.length) return
 
       try {
-        const aggCommentCount = await $api.utils.commentCount({
-          ids,
+        const aggCommentCount = await internalGet((meta.value as any).fk_workspace_id!, meta.value!.base_id!, {
+          operation: 'commentCount',
           fk_model_id: meta.value!.id as string,
+          ids,
         })
 
         formattedData.forEach((row) => {
@@ -688,12 +1160,18 @@ const [useProvideViewGroupBy, useViewGroupBy] = useInjectionState(
     return {
       rootGroup,
       groupBy,
+      syncedGroupBy,
+      localGroupBy,
+      canSyncGroupBy,
       isGroupBy,
+      hideEmptyGroups,
       fieldsToGroupBy,
       groupByLimit,
       loadGroups,
+      syncSearchedRowCount,
       loadGroupData,
       loadGroupPage,
+      loadMoreGroupRows,
       loadGroupAggregation,
       groupWrapperChangePage,
       redistributeRows,
@@ -703,7 +1181,7 @@ const [useProvideViewGroupBy, useViewGroupBy] = useInjectionState(
   'useViewGroupBy',
 )
 
-export { useProvideViewGroupBy }
+export { useProvideViewGroupBy, useViewGroupBy }
 
 export function useViewGroupByOrThrow() {
   const viewColumns = useViewGroupBy()

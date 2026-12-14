@@ -10,7 +10,12 @@ import {
   Req,
   UseGuards,
 } from '@nestjs/common';
-import { FieldUpdateV3Type, FieldV3Type } from 'nocodb-sdk';
+import {
+  FieldOptionsAddReqV3Type,
+  FieldOptionsDeleteReqV3Type,
+  FieldUpdateV3Type,
+  FieldV3Type,
+} from 'nocodb-sdk';
 import { GlobalGuard } from '~/guards/global/global.guard';
 import { Acl } from '~/middlewares/extract-ids/extract-ids.middleware';
 import { MetaApiLimiterGuard } from '~/guards/meta-api-limiter.guard';
@@ -24,7 +29,7 @@ import { PREFIX_APIV3_METABASE } from '~/constants/controllers';
 export class ColumnsV3Controller {
   constructor(private readonly columnsV3Service: ColumnsV3Service) {}
 
-  @Post([`${PREFIX_APIV3_METABASE}/tables/:tableId/fields/`])
+  @Post([`${PREFIX_APIV3_METABASE}/tables/:tableId/fields`])
   @HttpCode(200)
   @Acl('columnAdd')
   async columnAdd(
@@ -38,10 +43,14 @@ export class ColumnsV3Controller {
       column: body,
       req,
       user: req.user,
+      applyUserCurrencyDefault: true,
     });
   }
 
-  @Patch([`${PREFIX_APIV3_METABASE}/fields/:columnId`])
+  @Patch([
+    `${PREFIX_APIV3_METABASE}/tables/:tableId/fields/:columnId`,
+    `${PREFIX_APIV3_METABASE}/fields/:columnId`,
+  ])
   @Acl('columnUpdate')
   async columnUpdate(
     @TenantContext() context: NcContext,
@@ -49,7 +58,7 @@ export class ColumnsV3Controller {
     @Body() body: FieldUpdateV3Type,
     @Req() req: NcRequest,
   ) {
-    return await this.columnsV3Service.columnUpdate(context, {
+    return await this.columnsV3Service.columnUpdateWithReport(context, {
       columnId: columnId,
       column: body,
       req,
@@ -57,7 +66,10 @@ export class ColumnsV3Controller {
     });
   }
 
-  @Delete([`${PREFIX_APIV3_METABASE}/fields/:columnId`])
+  @Delete([
+    `${PREFIX_APIV3_METABASE}/tables/:tableId/fields/:columnId`,
+    `${PREFIX_APIV3_METABASE}/fields/:columnId`,
+  ])
   @Acl('columnDelete')
   async columnDelete(
     @TenantContext() context: NcContext,
@@ -67,16 +79,57 @@ export class ColumnsV3Controller {
     return await this.columnsV3Service.columnDelete(context, {
       columnId,
       req,
-      user: req.user,
     });
   }
 
-  @Get([`${PREFIX_APIV3_METABASE}/fields/:columnId`])
+  @Get([
+    `${PREFIX_APIV3_METABASE}/tables/:tableId/fields/:columnId`,
+    `${PREFIX_APIV3_METABASE}/fields/:columnId`,
+  ])
   @Acl('columnGet')
   async columnGet(
     @TenantContext() context: NcContext,
     @Param('columnId') columnId: string,
+    @Req() req: NcRequest,
   ) {
-    return await this.columnsV3Service.columnGet(context, { columnId });
+    return await this.columnsV3Service.columnGet(context, {
+      columnId,
+      // `linkFilterList` refuses API tokens, so this read does too.
+      linkFilterFor: { user: req.user, viaApiToken: !!req.user?.is_api_token },
+    });
+  }
+
+  @Post([`${PREFIX_APIV3_METABASE}/fields/:columnId/options`])
+  @HttpCode(200)
+  @Acl('columnUpdate')
+  async columnOptionsAdd(
+    @TenantContext() context: NcContext,
+    @Param('columnId') columnId: string,
+    @Body() body: FieldOptionsAddReqV3Type,
+    @Req() req: NcRequest,
+  ) {
+    return await this.columnsV3Service.columnOptionsAdd(context, {
+      columnId,
+      choices: body.choices,
+      req,
+      user: req.user,
+    });
+  }
+
+  @Delete([`${PREFIX_APIV3_METABASE}/fields/:columnId/options`])
+  @HttpCode(200)
+  @Acl('columnUpdate')
+  async columnOptionsDelete(
+    @TenantContext() context: NcContext,
+    @Param('columnId') columnId: string,
+    @Body() body: FieldOptionsDeleteReqV3Type,
+    @Req() req: NcRequest,
+  ) {
+    return await this.columnsV3Service.columnOptionsDelete(context, {
+      columnId,
+      choices: body.choices,
+      req,
+      user: req.user,
+    });
   }
 }

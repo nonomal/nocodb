@@ -16,9 +16,11 @@ watch(
   (viewId) => {
     /** wait until table list loads since meta load requires table list **/
     until(tables)
-      .toMatch((tables) => tables.length > 0)
+      .toMatch((tables) => {
+        return tables.length > 0
+      })
       .then(() => {
-        getMeta(viewId as string, undefined, undefined, undefined, undefined, true)
+        getMeta({ baseId: baseStore.baseId as string, tableIdOrTitle: viewId as string, navigateOnNotFound: true })
       })
   },
   { immediate: true },

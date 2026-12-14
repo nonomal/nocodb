@@ -13,8 +13,10 @@ export const renderIcon = (column: ColumnType, relationColumn?: ColumnType) => {
         case RelationTypes.MANY_TO_MANY:
           return { icon: iconMap.mm_solid }
         case RelationTypes.HAS_MANY:
+        case RelationTypes.ONE_TO_MANY:
           return { icon: iconMap.hm_solid }
         case RelationTypes.BELONGS_TO:
+        case RelationTypes.MANY_TO_ONE:
           return { icon: iconMap.bt_solid }
         case RelationTypes.ONE_TO_ONE:
           return { icon: iconMap.oneToOneSolid, color: 'text-purple-500' }
@@ -94,7 +96,7 @@ export default defineComponent({
 
     const column = computed(() => columnMeta.value ?? injectedColumn.value)
 
-    const { metas } = useMetas()
+    const { metasWithIdAsKey } = useMetas()
 
     let relationColumn: ColumnType
 
@@ -103,7 +105,8 @@ export default defineComponent({
 
       if (column && column.value) {
         if (isLookup(column.value) || isRollup(column.value)) {
-          relationColumn = metas.value?.[column.value.fk_model_id]?.columns?.find(
+          // metas are keyed `baseId:tableId`; table ids are unique, so match by id
+          relationColumn = metasWithIdAsKey.value[column.value.fk_model_id!]?.columns?.find(
             (c) => c.id === column.value?.colOptions?.fk_relation_column_id,
           ) as ColumnType
         }

@@ -5,28 +5,80 @@ const props = withDefaults(
   defineProps<{
     hoverable?: boolean
     color?: string
+    // Custom base glyph (`base.meta.icon`) — an iconMap key. When set (and not a
+    // managed app), render it instead of the default sphere so a base's chosen
+    // icon shows everywhere, not just on the workspace landing cards.
+    icon?: string
+    managedApp?: {
+      managed_app_master?: boolean
+      managed_app_id?: string
+    }
   }>(),
   {
     color: baseIconColors[0],
+    icon: undefined,
+    managedApp: () => ({}),
   },
 )
-const { color } = toRefs(props)
+const { color, icon, managedApp } = toRefs(props)
+
+const managedAppInfo = computed(() => {
+  return {
+    isManagedApp: isEeUI && !!managedApp.value?.managed_app_id,
+    isMaster: !!managedApp.value?.managed_app_master && !!managedApp.value?.managed_app_id,
+  }
+})
+
+// A valid custom base icon takes precedence over the default sphere (managed
+// apps keep their own iconography).
+const customBaseIcon = computed(() => (managedAppInfo.value.isManagedApp ? undefined : resolveIconMapKey(icon.value)))
+
+const { isDark } = useTheme()
+
+// Tinted identity tile for the custom icon — same treatment as the
+// workspace-landing card (`WorkspaceBaseListModalBaseNode`) so the base's icon
+// looks the same everywhere, not a bare glyph.
+const iconTileTint = computed(() =>
+  getIconTileTint(color.value && tinycolor(color.value).isValid() ? color.value : baseIconColors[0], isDark.value),
+)
 
 const iconColor = computed(() => {
   return color.value && tinycolor(color.value).isValid()
     ? {
         tint: baseIconColors.includes(color.value) ? color.value : tinycolor(color.value).lighten(10).toHexString(),
-        shade: tinycolor(color.value).darken(40).toHexString(),
+        shade: tinycolor(color.value)
+          .darken(managedAppInfo.value.isManagedApp ? 30 : 40)
+          .toHexString(),
       }
     : {
         tint: baseIconColors[0],
-        shade: tinycolor(baseIconColors[0]).darken(40).toHexString(),
+        shade: tinycolor(baseIconColors[0])
+          .darken(managedAppInfo.value.isManagedApp ? 30 : 40)
+          .toHexString(),
       }
+})
+
+// Unique gradient ID based on app ID and color to avoid SVG gradient conflicts
+const gradientId = computed(() => {
+  const colorHash = color.value?.replace('#', '') || 'default'
+  return `sphere-${managedApp.value?.managed_app_id || 'default'}-${colorHash}`
 })
 </script>
 
 <template>
+  <!-- Custom base icon (base.meta.icon) on a tinted tile -->
+  <div
+    v-if="customBaseIcon"
+    class="w-5 h-5 nc-base-icon nc-base-custom-icon flex-none flex items-center justify-center rounded-md"
+    :class="{
+      'nc-base-icon-hoverable': hoverable,
+    }"
+    :style="{ backgroundColor: iconTileTint.bg }"
+  >
+    <GeneralIcon :icon="customBaseIcon" class="w-3/4 h-3/4" :style="{ color: iconTileTint.glyph }" />
+  </div>
   <svg
+    v-else-if="!managedAppInfo.isManagedApp"
     xmlns="http://www.w3.org/2000/svg"
     width="20"
     height="20"
@@ -46,13 +98,45 @@ const iconColor = computed(() => {
       :fill="iconColor.tint"
     />
   </svg>
+  <!-- Master managed app - keep original icon -->
+  <GeneralIcon
+    v-else-if="managedAppInfo.isMaster"
+    icon="ncBox"
+    class="h-4.5 w-4.5 nc-base-icon text-nc-content-gray-subtle2"
+    :class="{
+      'nc-base-icon-hoverable': hoverable,
+    }"
+  />
+  <!-- 3D Sphere icon for installed managed apps -->
+  <svg
+    v-else
+    xmlns="http://www.w3.org/2000/svg"
+    width="20"
+    height="20"
+    viewBox="0 0 20 20"
+    fill="none"
+    class="nc-base-icon"
+    :class="{
+      'nc-base-icon-hoverable': hoverable,
+    }"
+  >
+    <defs>
+      <!-- Radial gradient for 3D sphere effect - light from top-left -->
+      <radialGradient :id="gradientId" cx="30%" cy="30%" r="70%" fx="25%" fy="25%">
+        <stop offset="0%" :stop-color="iconColor.tint" />
+        <stop offset="100%" :stop-color="iconColor.shade" />
+      </radialGradient>
+    </defs>
+    <!-- Main sphere -->
+    <circle cx="10" cy="10" r="8" :fill="`url(#${gradientId})`" />
+  </svg>
 </template>
 
 <style scoped>
 .nc-base-icon {
-  @apply text-xl;
+  @apply flex-none text-xl;
 }
 .nc-base-icon-hoverable {
-  @apply cursor-pointer !hover:bg-gray-200 !hover:bg-opacity-50;
+  @apply cursor-pointer !hover:bg-nc-bg-gray-medium !hover:bg-opacity-50;
 }
 </style>

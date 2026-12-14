@@ -35,7 +35,7 @@ onUnmounted(() => {
 
 <template>
   <div
-    class="nc-sidebar flex flex-col bg-nc-bg-gray-extralight outline-r-1 outline-nc-border-gray-light select-none w-full h-full font-medium z-2"
+    class="nc-sidebar flex flex-col bg-nc-bg-gray-sidebar outline-r-1 outline-nc-border-gray-light select-none w-full h-full font-medium z-2"
     :style="{
       outlineWidth: '1px',
     }"
@@ -43,7 +43,8 @@ onUnmounted(() => {
     <DashboardTreeViewProjectList>
       <template #footer>
         <div v-if="!isSharedBase" class="nc-sidebar-bottom-section">
-          <PaymentUpgradeSidebarBanner v-if="isEeUI" />
+          <PaymentUpgradeSidebarBanner v-if="appInfo.ee" />
+
           <LazyGeneralMaintenanceAlert />
 
           <GeneralGift v-if="!isEeUI" />
@@ -102,7 +103,7 @@ onUnmounted(() => {
 }
 
 .nc-project-home-section-header {
-  @apply w-full pl-3 pr-3 md:pr-1.5 py-1.5 flex items-center gap-2 h-8 text-nc-content-gray-muted text-captionBold sticky top-0 bg-nc-bg-gray-extralight z-2;
+  @apply w-full pl-3 pr-3 md:pr-1.5 py-1.5 flex items-center gap-2 h-8 text-nc-content-gray-muted text-captionBold sticky top-0 bg-nc-bg-gray-sidebar z-2;
 }
 
 .nc-treeview-base-list,

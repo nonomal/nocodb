@@ -1,6 +1,7 @@
 import { Injectable, Logger } from '@nestjs/common';
 import {
   AppEvents,
+  EventType,
   extractRolesObj,
   OrderedProjectRoles,
   OrgUserRoles,
@@ -19,16 +20,25 @@ import type {
 import type { NcContext, NcRequest } from '~/interface/config';
 import { validatePayload } from '~/helpers';
 import Noco from '~/Noco';
+import {
+  isSignupClaimTimeout,
+  withSignupClaimsHeld,
+} from '~/helpers/signupClaim';
 import { AppHooksService } from '~/services/app-hooks/app-hooks.service';
 import { NcError } from '~/helpers/catchError';
+import { aliasesWithoutAccount } from '~/helpers/emailAliasHelpers';
 import { PagedResponseImpl } from '~/helpers/PagedResponse';
 import { randomTokenString } from '~/helpers/stringHelpers';
 import { Base, BaseUser, PresignedUrl, User } from '~/models';
-import { MetaTable } from '~/utils/globals';
+import { MetaTable, RootScopes } from '~/utils/globals';
 import { extractProps } from '~/helpers/extractProps';
 import { getProjectRole, getProjectRolePower } from '~/utils/roleHelper';
 import { MailService } from '~/services/mail/mail.service';
+import { ensureUserInDefaultWorkspace } from '~/helpers/verifyDefaultWorkspace';
 import { MailEvent } from '~/interface/Mail';
+import { emailAliasNotAllowedMessage, sanitizeEmail } from '~/utils/emailUtils';
+import { sanitizeBase } from '~/helpers/sanitizeBase';
+import NocoSocket from '~/socket/NocoSocket';
 
 @Injectable()
 export class BaseUsersService {
@@ -48,6 +58,10 @@ export class BaseUsersService {
       mode: param.mode,
     });
 
+    // Signup with a matching token resets the password, and SSO accounts keep
+    // a stale token with no password, so no token may reach the roster.
+    for (const baseUser of baseUsers) delete baseUser.invite_token;
+
     await PresignedUrl.signMetaIconImage(baseUsers);
 
     return new PagedResponseImpl(baseUsers, {
@@ -55,7 +69,8 @@ export class BaseUsersService {
     });
   }
 
-  async userInvite(
+  // Validates and authorizes an invite without writing anything.
+  async preUserInvite(
     context: NcContext,
     param: {
       baseId: string;
@@ -64,7 +79,7 @@ export class BaseUsersService {
       workspaceInvited?: boolean;
     },
     ncMeta = Noco.ncMeta,
-  ): Promise<any> {
+  ): Promise<{ emails: string[] }> {
     validatePayload(
       'swagger.json#/components/schemas/ProjectUserReq',
       param.baseUser,
@@ -85,6 +100,7 @@ export class BaseUsersService {
         ProjectRoles.EDITOR,
         ProjectRoles.COMMENTER,
         ProjectRoles.VIEWER,
+        ProjectRoles.INHERIT,
         ProjectRoles.NO_ACCESS,
       ].includes(param.baseUser.roles as ProjectRoles)
     ) {
@@ -94,7 +110,8 @@ export class BaseUsersService {
     const emails = (param.baseUser.email || '')
       .toLowerCase()
       .split(/\s*,\s*/)
-      .map((v) => v.trim());
+      .map((v) => sanitizeEmail(v))
+      .filter(Boolean);
 
     // check for invalid emails
     const invalidEmails = emails.filter((v) => !validator.isEmail(v));
@@ -107,8 +124,10 @@ export class BaseUsersService {
       );
     }
 
-    const invite_token = uuidv4();
-    const error = [];
+    const aliasEmails = await aliasesWithoutAccount(emails, ncMeta);
+    if (aliasEmails.length) {
+      NcError.baseUserError(emailAliasNotAllowedMessage(aliasEmails));
+    }
 
     const reverseOrderedProjectRoles = [...OrderedProjectRoles].reverse();
     const newRolePower = reverseOrderedProjectRoles.indexOf(
@@ -120,14 +139,161 @@ export class BaseUsersService {
       NcError.forbidden(`Insufficient privilege to assign this role`);
     }
 
+    await this.assertNoExistingMembers(context, param.baseId, emails, ncMeta);
+
+    return { emails };
+  }
+
+  async userInvite(
+    context: NcContext,
+    param: {
+      baseId: string;
+      baseUser: ProjectUserReqType;
+      req: NcRequest;
+      workspaceInvited?: boolean;
+      registeredEmails?: string[];
+      invite_token?: string;
+    },
+    ncMeta = Noco.ncMeta,
+  ): Promise<any> {
+    const { emails } = await this.preUserInvite(context, param, ncMeta);
+
+    const error = [];
+
     for (const email of emails) {
-      // add user to base if user already exist
-      const user = await User.getByEmail(email, ncMeta);
+      // Reuse the caller's token when there is one — the workspace invite that
+      // precedes this call already stored it on the row.
+      const invite_token = param.invite_token || uuidv4();
+      // add user to base if user already exist (canonical lookup handles alias variants)
+      let user = await User.getByCanonicalEmail(email, ncMeta);
 
       const base = await Base.get(context, param.baseId, ncMeta);
 
       if (!base) {
         return NcError.baseNotFound(param.baseId);
+      }
+
+      if (!user) {
+        // Claimed until the commit, for this address only, so a signup cannot
+        // add a second account meanwhile.
+        let claimError: unknown;
+        const outcome = await withSignupClaimsHeld([email], async () => {
+          // A signup may have created the account while this waited.
+          if (await User.getByCanonicalEmail(email, ncMeta)) return 'raced';
+          // One unit, so a failed invite leaves no account or membership behind.
+          const transaction = await ncMeta.startTransaction();
+          try {
+            // create new user with invite token
+            const created = await User.insert(
+              {
+                invite_token,
+                invite_token_expires: new Date(
+                  Date.now() + 24 * 60 * 60 * 1000,
+                ),
+                email,
+                roles: OrgUserRoles.VIEWER,
+                token_version: randomTokenString(),
+              },
+              transaction,
+            );
+
+            // Ensure user exists in default workspace with NO_ACCESS —
+            // role management happens at workspace or base level
+            await ensureUserInDefaultWorkspace(
+              created.id,
+              WorkspaceUserRoles.NO_ACCESS,
+              transaction,
+            );
+
+            // add user to base
+            await BaseUser.insert(
+              context,
+              {
+                base_id: param.baseId,
+                fk_user_id: created.id,
+                roles: param.baseUser.roles,
+                invited_by: param.req?.user?.id,
+              },
+              transaction,
+            );
+
+            await transaction.commit();
+            return created;
+          } catch (e) {
+            await transaction.rollback();
+            this.logger.error(e.message, e.stack);
+            return 'failed';
+          }
+        }).catch((e) => {
+          claimError = e;
+          // Another request held the address too long: fail this one only.
+          if (isSignupClaimTimeout(e)) return 'unclaimed' as const;
+          this.logger.error(e.message, e.stack);
+          return 'failed' as const;
+        });
+
+        if (outcome === 'raced') {
+          // A signup created the account meanwhile: invite it as an existing user.
+          user = await User.getByCanonicalEmail(email, ncMeta);
+        }
+        if (!user && typeof outcome === 'string') {
+          if (emails.length === 1) {
+            if (claimError) throw claimError;
+            NcError.get(context).baseUserError('Bad Request');
+          }
+          error.push({
+            email,
+            error:
+              outcome === 'unclaimed'
+                ? 'Unable to invite user right now, please retry'
+                : 'Failed to invite user',
+          });
+          continue;
+        } else if (typeof outcome !== 'string') {
+          const invited: User = outcome;
+
+          this.appHooksService.emit(AppEvents.PROJECT_INVITE, {
+            base,
+            user: invited,
+            role: param.baseUser.roles,
+            req: param.req,
+            invitedBy: param.req?.user,
+            context,
+          });
+
+          await this.broadcastBaseUserEvent(
+            context,
+            {
+              action: 'base_user_add',
+              baseId: param.baseId,
+              userId: invited.id,
+              base,
+            },
+            ncMeta,
+          );
+
+          try {
+            await this.mailService.sendMail(
+              {
+                mailEvent: MailEvent.BASE_INVITE,
+                payload: {
+                  req: param.req,
+                  user: invited,
+                  base: base,
+                  role: (param.baseUser.roles || 'editor') as ProjectRoles,
+                  token: invite_token,
+                },
+              },
+              ncMeta,
+            );
+          } catch (e) {
+            this.logger.error(e.message, e.stack);
+            // A new row's link can be shared by hand when the mail fails.
+            if (emails.length === 1) return { invite_token, email };
+            error.push({ email, error: 'Failed to send invite email' });
+          }
+          continue;
+        }
       }
 
       if (user) {
@@ -153,7 +319,7 @@ export class BaseUsersService {
           ));
 
         // if old role is owner and there is only one owner then restrict update
-        if (targetUser && this.isOldRoleIsOwner(targetUser)) {
+        if (targetUser && this.isOldRoleIsOwner(targetUser, base)) {
           const baseUsers = await BaseUser.getUsersList(
             context,
             {
@@ -219,6 +385,27 @@ export class BaseUsersService {
           );
 
           if (param?.workspaceInvited) {
+            // buildUrl turns any token into a /signup/<token> link, which only
+            // resolves if that token is on the row. Send one only to accounts
+            // the workspace invite just created or that never finished signup;
+            // everyone else (incl. passwordless SSO/OAuth accounts) gets the
+            // base deep link.
+            const needsSignupLink =
+              !!param.registeredEmails?.includes(email) || !!user.invite_token;
+
+            if (needsSignupLink) {
+              await User.update(
+                user.id,
+                {
+                  invite_token,
+                  invite_token_expires: new Date(
+                    Date.now() + 24 * 60 * 60 * 1000,
+                  ),
+                },
+                ncMeta,
+              );
+            }
+
             await this.mailService.sendMail(
               {
                 mailEvent: MailEvent.BASE_INVITE,
@@ -227,7 +414,7 @@ export class BaseUsersService {
                   user: user,
                   base: base,
                   role: (param.baseUser.roles || 'editor') as ProjectRoles,
-                  token: invite_token,
+                  token: needsSignupLink ? invite_token : null,
                 },
               },
               ncMeta,
@@ -261,83 +448,17 @@ export class BaseUsersService {
           req: param.req,
           context,
         });
-      } else {
-        try {
-          // create new user with invite token
-          const user = await User.insert(
-            {
-              invite_token,
-              invite_token_expires: new Date(Date.now() + 24 * 60 * 60 * 1000),
-              email,
-              roles: OrgUserRoles.VIEWER,
-              token_version: randomTokenString(),
-            },
-            ncMeta,
-          );
 
-          // add user to base
-          await BaseUser.insert(
-            context,
-            {
-              base_id: param.baseId,
-              fk_user_id: user.id,
-              roles: param.baseUser.roles,
-              invited_by: param.req?.user?.id,
-            },
-            ncMeta,
-          );
-
-          this.appHooksService.emit(AppEvents.PROJECT_INVITE, {
+        await this.broadcastBaseUserEvent(
+          context,
+          {
+            action: baseUser?.is_mapped ? 'base_user_update' : 'base_user_add',
+            baseId: param.baseId,
+            userId: user.id,
             base,
-            user,
-            role: param.baseUser.roles,
-            req: param.req,
-            invitedBy: param.req?.user,
-            context,
-          });
-
-          if (emails.length === 1) {
-            try {
-              await this.mailService.sendMail(
-                {
-                  mailEvent: MailEvent.BASE_INVITE,
-                  payload: {
-                    req: param.req,
-                    user: user,
-                    base: base,
-                    role: (param.baseUser.roles || 'editor') as ProjectRoles,
-                    token: invite_token,
-                  },
-                },
-                ncMeta,
-              );
-            } catch (e) {
-              this.logger.error(e.message, e.stack);
-              return { invite_token, email };
-            }
-          } else {
-            await this.mailService.sendMail(
-              {
-                mailEvent: MailEvent.BASE_INVITE,
-                payload: {
-                  req: param.req,
-                  user: user,
-                  base: base,
-                  token: invite_token,
-                  role: (param.baseUser.roles || 'editor') as ProjectRoles,
-                },
-              },
-              ncMeta,
-            );
-          }
-        } catch (e) {
-          this.logger.error(e.message, e.stack);
-          if (emails.length === 1) {
-            throw e;
-          } else {
-            error.push({ email, error: e.message });
-          }
-        }
+          },
+          ncMeta,
+        );
       }
     }
     if (emails.length === 1) {
@@ -345,8 +466,49 @@ export class BaseUsersService {
         msg: 'The user has been invited successfully',
       };
     } else {
-      return { invite_token, emails, error };
+      return { msg: 'success', emails, error };
     }
+  }
+
+  /**
+   * Refuse addresses that already hold a role, as one message, before anything
+   * is written.
+   *
+   * Checking inside the invite loop instead means the first duplicate aborts a
+   * run that has already invited the addresses ahead of it, and on the EE path
+   * that throw unwinds a transaction mid-flight. A lone address keeps the
+   * in-loop wording, which already names the role; with several, all the caller
+   * needs is which ones to take out.
+   */
+  protected async assertNoExistingMembers(
+    context: NcContext,
+    baseId: string,
+    emails: string[],
+    ncMeta = Noco.ncMeta,
+  ) {
+    if (emails.length < 2) return;
+
+    const alreadyMembers: string[] = [];
+
+    for (const email of emails) {
+      const user = await User.getByCanonicalEmail(email, ncMeta);
+
+      if (!user) continue;
+
+      const baseUser = await BaseUser.get(context, baseId, user.id, ncMeta);
+
+      if (baseUser?.is_mapped && baseUser?.roles) {
+        alreadyMembers.push(user.email);
+      }
+    }
+
+    if (!alreadyMembers.length) return;
+
+    NcError.get(context).baseUserError(
+      `${alreadyMembers.join(', ')} ${
+        alreadyMembers.length === 1 ? 'is' : 'are'
+      } already part of this base`,
+    );
   }
 
   protected getInheritedBaseRole({
@@ -380,6 +542,8 @@ export class BaseUsersService {
       baseUser: ProjectUserUpdateReqType;
       req: NcRequest;
       baseId: string;
+      // Set when `ncMeta` is the caller's transaction: post-commit work goes here.
+      afterCommit?: (fn: () => Promise<void>) => void;
     },
     ncMeta = Noco.ncMeta,
   ): Promise<any> {
@@ -405,6 +569,7 @@ export class BaseUsersService {
         ProjectRoles.EDITOR,
         ProjectRoles.COMMENTER,
         ProjectRoles.VIEWER,
+        ProjectRoles.INHERIT,
         ProjectRoles.NO_ACCESS,
       ].includes(param.baseUser.roles as ProjectRoles)
     ) {
@@ -423,7 +588,6 @@ export class BaseUsersService {
       {
         user,
         baseId: param.baseId,
-        workspaceId: base.fk_workspace_id,
       },
       ncMeta,
     );
@@ -435,7 +599,7 @@ export class BaseUsersService {
     }
 
     // if old role is owner and there is only one owner then restrict update
-    if (this.isOldRoleIsOwner(targetUser)) {
+    if (this.isOldRoleIsOwner(targetUser, base)) {
       const baseUsers = await BaseUser.getUsersList(
         context,
         {
@@ -476,40 +640,69 @@ export class BaseUsersService {
       ncMeta,
     );
 
-    await BaseUser.updateRoles(
-      context,
-      param.baseId,
-      param.userId,
-      param.baseUser.roles,
-      ncMeta,
-    );
-
-    await this.mailService.sendMail(
-      {
-        mailEvent: MailEvent.BASE_ROLE_UPDATE,
-        payload: {
-          req: param.req,
-          user: user,
-          base,
-          oldRole: (getProjectRole(targetUser) ??
-            this.getInheritedBaseRole({
-              base,
-              workspaceRole: (targetUser as any)?.workspace_roles,
-            })) as ProjectRoles,
-          newRole: (param.baseUser.roles || 'editor') as ProjectRoles,
+    if (oldBaseUser) {
+      await BaseUser.updateRoles(
+        context,
+        param.baseId,
+        param.userId,
+        param.baseUser.roles,
+        ncMeta,
+      );
+    } else {
+      await BaseUser.insert(
+        context,
+        {
+          base_id: param.baseId,
+          fk_user_id: param.userId,
+          roles: param.baseUser.roles,
+          invited_by: param.req?.user?.id,
         },
-      },
-      ncMeta,
-    );
+        ncMeta,
+      );
+    }
 
-    this.appHooksService.emit(AppEvents.PROJECT_USER_UPDATE, {
-      base,
-      user,
-      baseUser: param.baseUser,
-      oldBaseUser: oldBaseUser as Partial<ProjectUserReqType>,
-      req: param.req,
-      context,
-    });
+    const postCommit = async () => {
+      await this.mailService.sendMail(
+        {
+          mailEvent: MailEvent.BASE_ROLE_UPDATE,
+          payload: {
+            req: param.req,
+            user: user,
+            base,
+            oldRole: (getProjectRole(targetUser) ??
+              this.getInheritedBaseRole({
+                base,
+                workspaceRole: (targetUser as any)?.workspace_roles,
+              })) as ProjectRoles,
+            newRole: (param.baseUser.roles || 'editor') as ProjectRoles,
+          },
+        },
+        // Deferred work runs once the caller's transaction is gone.
+        param.afterCommit ? Noco.ncMeta : ncMeta,
+      );
+
+      this.appHooksService.emit(AppEvents.PROJECT_USER_UPDATE, {
+        base,
+        user,
+        baseUser: param.baseUser,
+        oldBaseUser: oldBaseUser as Partial<ProjectUserReqType>,
+        req: param.req,
+        context,
+      });
+
+      await this.broadcastBaseUserEvent(
+        context,
+        {
+          action: 'base_user_update',
+          baseId: param.baseId,
+          userId: param.userId,
+          base,
+        },
+        param.afterCommit ? Noco.ncMeta : ncMeta,
+      );
+    };
+    if (param.afterCommit) param.afterCommit(postCommit);
+    else await postCommit();
 
     return {
       msg: 'User has been updated successfully',
@@ -520,7 +713,13 @@ export class BaseUsersService {
    * Checks if the user's current role is OWNER.
    * This considers both base roles and workspace roles.
    */
-  protected isOldRoleIsOwner(targetUser) {
+  protected isOldRoleIsOwner(targetUser, base: Base) {
+    // Super admins get OWNER via override, not from an actual base role —
+    // don't treat them as a real base owner for the single-owner guard
+    if (extractRolesObj(targetUser.roles)?.[OrgUserRoles.SUPER_ADMIN]) {
+      return false;
+    }
+
     // Check if a base role is defined and if it includes the OWNER role.
     if (targetUser.base_roles) {
       const baseRole = getProjectRole(targetUser);
@@ -530,7 +729,10 @@ export class BaseUsersService {
     }
 
     // Check if workspace_roles are present and if OWNER role is derived from them.
-    if ((targetUser as { workspace_roles?: string }).workspace_roles) {
+    if (
+      !base?.default_role &&
+      (targetUser as { workspace_roles?: string }).workspace_roles
+    ) {
       return extractRolesObj(
         (targetUser as { workspace_roles?: string }).workspace_roles,
       )?.[WorkspaceUserRoles.OWNER];
@@ -704,15 +906,12 @@ export class BaseUsersService {
     );
 
     // check if user have access to delete user based on role power
-    if (
-      getProjectRolePower(baseUser.base_roles) >
-      getProjectRolePower(param.req.user)
-    ) {
+    if (getProjectRolePower(baseUser) > getProjectRolePower(param.req.user)) {
       NcError.forbidden('Insufficient privilege to delete user');
     }
 
     // if old role is owner and there is only one owner then restrict to delete
-    if (this.isOldRoleIsOwner(baseUser)) {
+    if (this.isOldRoleIsOwner(baseUser, base)) {
       const baseUsers = await BaseUser.getUsersList(
         context,
         {
@@ -749,6 +948,13 @@ export class BaseUsersService {
       req: param.req,
       context,
     });
+
+    await this.broadcastBaseUserEvent(
+      context,
+      { action: 'base_user_remove', baseId: base_id, userId: param.userId },
+      ncMeta,
+    );
+
     return true;
   }
 
@@ -774,18 +980,20 @@ export class BaseUsersService {
       return NcError.baseNotFound(param.baseId);
     }
 
-    const invite_token = uuidv4();
-
-    await User.update(user.id, {
-      invite_token,
-      invite_token_expires: new Date(Date.now() + 24 * 60 * 60 * 1000),
-    });
-
+    // `userId` is looked up instance-wide, so check membership before minting
+    // anything. `BaseUser.get` returns a row for any user (workspace member in
+    // EE), so only `is_mapped` proves an explicit base membership.
     const baseUser = await BaseUser.get(context, param.baseId, user.id);
 
+    if (!baseUser?.is_mapped) {
+      NcError.baseUserError(
+        `User with id '${param.userId}' is not invited to this base`,
+      );
+    }
+
     const pluginData = await Noco.ncMeta.metaGet2(
-      context.workspace_id,
-      context.base_id,
+      RootScopes.ROOT,
+      RootScopes.ROOT,
       MetaTable.PLUGIN,
       {
         category: PluginCategory.EMAIL,
@@ -795,8 +1003,21 @@ export class BaseUsersService {
 
     if (!pluginData) {
       NcError.baseUserError(
-        `No Email Plugin is found. Please go to App Store to configure first or copy the invitation URL to users instead.`,
+        `No email plugin set up. Copy the invite URL, or add one from the App Store.`,
       );
+    }
+
+    // Signup clears the token, so only a pending invite still holds one. A
+    // token minted for a finished account would let its holder reset the
+    // password through signup.
+    const needsSignupLink = !!user.invite_token;
+    const invite_token = needsSignupLink ? uuidv4() : null;
+
+    if (needsSignupLink) {
+      await User.update(user.id, {
+        invite_token,
+        invite_token_expires: new Date(Date.now() + 24 * 60 * 60 * 1000),
+      });
     }
 
     await this.mailService.sendMail({
@@ -846,12 +1067,13 @@ export class BaseUsersService {
         param.user?.id,
       );
 
-      // create new base user if it doesn't exist
+      // create new base user if it doesn't exist; inherit keeps their access unchanged
       if (!existingBaseUserData?.is_mapped) {
         await BaseUser.insert(context, {
           ...baseUserData,
           base_id: param.baseId,
           fk_user_id: param.user?.id,
+          roles: ProjectRoles.INHERIT,
         });
         this.appHooksService.emit(AppEvents.PROJECT_UPDATE, {
           base: base,
@@ -880,6 +1102,77 @@ export class BaseUsersService {
     }
 
     return true;
+  }
+
+  // The base broadcast skips anyone without access, so a user who just lost
+  // theirs gets a copy of their own.
+  protected async broadcastBaseUserEvent(
+    context: NcContext,
+    params: {
+      action: 'base_user_add' | 'base_user_update' | 'base_user_remove';
+      baseId: string;
+      userId: string;
+      base?: Base;
+    },
+    ncMeta = Noco.ncMeta,
+  ) {
+    const { action, baseId, userId, base } = params;
+
+    const row: Partial<BaseUser> & {
+      invite_token?: string;
+      workspace_roles?: string;
+    } = (await BaseUser.get(context, baseId, userId, ncMeta)) ?? {};
+    // invite_token completes a pending invitee's signup; members must not see it.
+    const { invite_token: _inviteToken, ...rest } = row;
+    const baseUser = { ...rest, base_id: baseId, fk_user_id: userId };
+
+    const event = {
+      event: EventType.USER_EVENT,
+      payload: {
+        action,
+        payload:
+          action === 'base_user_add'
+            ? { baseUser, base: sanitizeBase(base) }
+            : action === 'base_user_update' && base
+            ? // The base too, so a member granted access can list it.
+              { ...baseUser, base: sanitizeBase(base) }
+            : baseUser,
+      },
+    };
+
+    await NocoSocket.broadcastEventToBaseUsers(
+      context,
+      event,
+      context.socket_id,
+    );
+
+    // Their open sockets keep rooms from the old access until re-resolved.
+    if (action !== 'base_user_add') {
+      NocoSocket.resubscribeUsers(context, [userId]).catch((e) =>
+        this.logger.error(e?.message, e?.stack),
+      );
+    }
+
+    const role = row.roles ?? WorkspaceRolesToProjectRoles[row.workspace_roles];
+    // An add carries the base itself, which a no-access invitee may not see.
+    if (
+      action !== 'base_user_add' &&
+      (!role || role === ProjectRoles.NO_ACCESS)
+    ) {
+      NocoSocket.broadcastEventToUser(
+        userId,
+        {
+          event: EventType.USER_EVENT,
+          payload: {
+            action,
+            payload: baseUser,
+            baseId,
+            workspaceId: context.workspace_id,
+          },
+        },
+        context.socket_id,
+      );
+    }
   }
 
   protected isUserManagementRestricted(_params: {

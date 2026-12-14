@@ -6,37 +6,55 @@ import {
   isAIPromptCol,
   isLinksOrLTAR,
   isVirtualCol,
+  NOCO_SERVICE_USERS,
+  parseProp,
   RelationTypes,
+  ServiceUserType,
   UITypes,
 } from 'nocodb-sdk';
-import { Injectable, NotImplementedException } from '@nestjs/common';
-import type { Job } from 'bull';
+import { Injectable, Logger, NotImplementedException } from '@nestjs/common';
+import { Job } from 'bull';
 import type { NcContext, NcRequest } from '~/interface/config';
 import type {
   DuplicateBaseJobData,
   DuplicateColumnJobData,
   DuplicateModelJobData,
 } from '~/interface/Jobs';
+import type { NocoHrTime } from '~/modules/jobs/helpers';
+import { ColumnWebhookManagerBuilder } from '~/utils/column-webhook-manager';
 import { Base, Column, Model, Source } from '~/models';
 import { BasesService } from '~/services/bases.service';
 import {
+  DroppedAttachments,
   findWithIdentifier,
   generateUniqueName,
+  holdCopiedSmartTextImages,
+  type SkippedViews,
+  sourceAttachmentHolder,
 } from '~/helpers/exportImportHelpers';
 import { BulkDataAliasService } from '~/services/bulk-data-alias.service';
 import { ColumnsService } from '~/services/columns.service';
 import { JobTypes } from '~/interface/Jobs';
 import { elapsedTime, initTime } from '~/modules/jobs/helpers';
 import { ExportService } from '~/modules/jobs/jobs/export-import/export.service';
-import { ImportService } from '~/modules/jobs/jobs/export-import/import.service';
+import {
+  IMPORT_BATCH_SIZE,
+  ImportService,
+} from '~/modules/jobs/jobs/export-import/import.service';
 import { AppHooksService } from '~/services/app-hooks/app-hooks.service';
 import { TablesService } from '~/services/tables.service';
 import { TelemetryService } from '~/services/telemetry.service';
 import { DuplicateModelUtils } from '~/utils/duplicate-model.utils';
+import { hasTableVisibilityAccess } from '~/helpers/tableHelpers';
+import { Untraced } from '~/decorators/trace-command.decorator';
+import { NcError } from '~/helpers/catchError';
+import { runWithSearchIndexDeferred } from '~/db/search/searchIndexScope';
+import { rebuildSearchIndexFields } from '~/db/search/searchIndexSync';
 
 @Injectable()
 export class DuplicateProcessor {
   protected readonly debugLog = debug('nc:jobs:duplicate');
+  protected readonly logger = new Logger(DuplicateProcessor.name);
 
   constructor(
     protected readonly exportService: ExportService,
@@ -63,11 +81,27 @@ export class DuplicateProcessor {
       excludeViews?: boolean;
       excludeComments?: boolean;
       excludeDashboards?: boolean;
+      excludeInterfaces?: boolean;
+      excludeWorkflows?: boolean;
     };
   }) {
     throw new NotImplementedException();
   }
 
+  // Runs before anything dereferences the bases: a base fetched with the wrong
+  // context or deleted mid-job arrives here as undefined.
+  protected assertDuplicateBases({
+    sourceBase,
+    targetBase,
+  }: {
+    sourceBase?: Base;
+    targetBase?: Base;
+  }) {
+    if (!sourceBase) NcError.notFound('Source base not found');
+    if (!targetBase) NcError.notFound('Target base not found');
+  }
+
+  @Untraced()
   async duplicateBaseJob({
     sourceBase,
     targetBase,
@@ -77,6 +111,8 @@ export class DuplicateProcessor {
     options,
     operation,
     targetContext: _targetContext,
+    droppedAttachments = new DroppedAttachments(),
+    skippedViews,
   }: {
     sourceBase: Base; // Base to duplicate
     targetBase: Base; // Base to duplicate to
@@ -92,9 +128,18 @@ export class DuplicateProcessor {
       excludeUsers?: boolean;
       excludeScripts?: boolean;
       excludeDashboards?: boolean;
+      excludeInterfaces?: boolean;
+      excludeWorkflows?: boolean;
+      excludeDocuments?: boolean;
+      excludePermissions?: boolean;
     };
     operation: JobTypes;
+    // Files an external source's rows name that its base doesn't hold are left out and counted here.
+    droppedAttachments?: DroppedAttachments;
+    skippedViews?: SkippedViews;
   }) {
+    this.assertDuplicateBases({ sourceBase, targetBase });
+
     const hrTime = initTime();
 
     const targetContext = _targetContext ?? {
@@ -120,15 +165,20 @@ export class DuplicateProcessor {
         });
       }
 
-      if (!sourceBase || !targetBase || !dataSource) {
-        throw new Error(`Base or source not found!`);
-      }
+      if (!dataSource) NcError.notFound('Source not found');
 
       const user = (req as any).user;
 
-      const models = (await dataSource.getModels(context)).filter(
+      const filteredModels = (await dataSource.getModels()).filter(
         (m) => m.source_id === dataSource.id && !m.mm && m.type === 'table',
       );
+
+      const models: Model[] = [];
+      for (const model of filteredModels) {
+        if (await hasTableVisibilityAccess(context, model.id, user)) {
+          models.push(model);
+        }
+      }
 
       const { serializedModels: exportedModels, idMap: exportModelMap } =
         await this.exportService.serializeModels(context, {
@@ -153,6 +203,38 @@ export class DuplicateProcessor {
         );
       }
 
+      let exportedWorkflows = null;
+
+      if (!options.excludeWorkflows) {
+        exportedWorkflows = await this.exportService.serializeWorkflows(
+          context,
+          {
+            idMap: exportModelMap,
+          },
+          req,
+        );
+
+        elapsedTime(
+          hrTime,
+          `serialize workflows schema for ${dataSource.base_id}`,
+          operation,
+        );
+      }
+
+      let exportedDocuments = null;
+
+      if (!options?.excludeDocuments) {
+        exportedDocuments = await this.exportService.serializeDocuments(
+          context,
+        );
+
+        elapsedTime(
+          hrTime,
+          `serialize documents for ${dataSource.base_id}`,
+          operation,
+        );
+      }
+
       let exportedDashboards = null;
 
       if (!options.excludeDashboards) {
@@ -171,6 +253,22 @@ export class DuplicateProcessor {
         );
       }
 
+      // Interfaces are serialized last: their page configs reference models,
+      // columns and views, so every alias must already be in the map.
+      const exportedInterfaces = options.excludeInterfaces
+        ? []
+        : await this.exportService.serializeInterfaces(context, {
+            idMap: exportModelMap,
+            req,
+            excludePermissions: options.excludePermissions,
+          });
+
+      elapsedTime(
+        hrTime,
+        `serialize interfaces schema for ${dataSource.base_id}`,
+        operation,
+      );
+
       if (!exportedModels) {
         throw new Error(`Export failed for source '${dataSource.id}'`);
       }
@@ -185,6 +283,9 @@ export class DuplicateProcessor {
         sourceId: targetBaseSource.id,
         data: exportedModels,
         req: req,
+        isDuplicateOperation: true,
+        attachmentHolder: null,
+        skippedViews,
       });
 
       if (exportedScripts) {
@@ -193,6 +294,17 @@ export class DuplicateProcessor {
           baseId: targetBase.id,
           data: exportedScripts,
           req: req,
+          idMap,
+        });
+      }
+
+      if (exportedDocuments?.length) {
+        await this.importService.importDocuments(targetContext, {
+          user,
+          baseId: targetBase.id,
+          data: exportedDocuments,
+          req: req,
+          sourceContext: context,
         });
       }
 
@@ -203,6 +315,27 @@ export class DuplicateProcessor {
           data: exportedDashboards,
           req,
           idMap,
+        });
+      }
+
+      if (exportedWorkflows?.length) {
+        idMap = await this.importService.importWorkflows(targetContext, {
+          user,
+          baseId: targetBase.id,
+          data: exportedWorkflows,
+          req,
+          idMap,
+          sourceBaseId: sourceBase.id,
+        });
+      }
+
+      if (exportedInterfaces?.length) {
+        idMap = await this.importService.importInterfaces(targetContext, {
+          user,
+          data: exportedInterfaces,
+          req,
+          idMap,
+          attachmentHolder: null,
         });
       }
 
@@ -222,6 +355,12 @@ export class DuplicateProcessor {
           options,
           hrTime,
           req,
+          droppedAttachments,
+          // Restore round-trips the original times, so the snapshot keeps them too.
+          keepSystemTimestamps: [
+            JobTypes.CreateSnapshot,
+            JobTypes.RestoreSnapshot,
+          ].includes(operation),
         });
       }
 
@@ -279,13 +418,18 @@ export class DuplicateProcessor {
   async duplicateBase(job: Job<DuplicateBaseJobData>) {
     this.debugLog(`job started for ${job.id} (${JobTypes.DuplicateBase})`);
 
-    const { context, sourceId, dupProjectId, req, options } = job.data;
+    const { context, sourceId, dupWorkspaceId, dupProjectId, req, options } =
+      job.data;
 
     const baseId = context.base_id;
 
-    // workspace templates placeholder user
+    // Workspace-template seeding runs under a placeholder user (id '1') that
+    // has no real identity/email. Attribute the duplication's audits to the
+    // system service user instead of leaving them with a NULL actor.
     if (req.user?.id === '1') {
-      delete req.user;
+      req.user = {
+        ...NOCO_SERVICE_USERS[ServiceUserType.SYSTEM_USER],
+      } as typeof req.user;
     }
 
     const excludeData = options?.excludeData || false;
@@ -295,10 +439,20 @@ export class DuplicateProcessor {
     const excludeUsers = options?.excludeUsers || false;
     const excludeScripts = options?.excludeScripts || false;
     const excludeDashboards = options?.excludeDashboards || false;
+    const excludeInterfaces = options?.excludeInterfaces || false;
+    const excludeWorkflows = options?.excludeWorkflows || false;
 
     const base = await Base.get(context, baseId);
-    const dupProject = await Base.get(context, dupProjectId);
+    const dupProject = await Base.get(
+      {
+        workspace_id: dupWorkspaceId,
+        base_id: dupProjectId,
+      },
+      dupProjectId,
+    );
     const source = await Source.get(context, sourceId);
+    const droppedAttachments = new DroppedAttachments();
+    const skippedViews: SkippedViews = { personal: 0 };
 
     await this.duplicateBaseJob({
       sourceBase: base,
@@ -306,7 +460,11 @@ export class DuplicateProcessor {
       dataSource: source,
       req,
       context,
+      // Spread original options first so EE-only flags (excludeDocuments,
+      // excludePersonalViews, excludePermissions, excludeRls, etc.) reach the
+      // processor. Normalized CE flags override after.
       options: {
+        ...(options ?? {}),
         excludeData,
         excludeHooks,
         excludeViews,
@@ -314,17 +472,28 @@ export class DuplicateProcessor {
         excludeUsers,
         excludeScripts,
         excludeDashboards,
+        excludeInterfaces,
+        excludeWorkflows,
       },
       operation: JobTypes.DuplicateBase,
+      droppedAttachments,
+      skippedViews,
     });
 
-    return { id: dupProject.id };
+    return {
+      id: dupProject.id,
+      droppedAttachments: droppedAttachments.count || undefined,
+      skippedPersonalViews: skippedViews.personal || undefined,
+    };
   }
 
+  @Untraced()
   async duplicateModel(job: Job<DuplicateModelJobData>) {
     this.debugLog(`job started for ${job.id} (${JobTypes.DuplicateModel})`);
 
     const hrTime = initTime();
+    const droppedAttachments = new DroppedAttachments();
+    const skippedViews: SkippedViews = { personal: 0 };
 
     const {
       context,
@@ -350,20 +519,38 @@ export class DuplicateProcessor {
 
     const user = (req as any).user;
 
-    const models = (await source.getModels(context)).filter(
+    const models = (await source.getModels()).filter(
       (m) => !m.mm && m.type === 'table',
     );
 
     const sourceModel = models.find((m) => m.id === modelId);
     const createdModels: string[] = [];
 
+    // TODO: replace this with the one that's generated by table webhook manager
+    // currently this one is to prevent webhook to trigger when duplicate mode
+    // The modelId here should be of the target model, We are keeping it like this, as the event is not emitted here.
+    const columnWebhookManager = (
+      await new ColumnWebhookManagerBuilder(targetContext).withModelId(modelId)
+    ).forCreate();
     try {
-      await sourceModel.getColumns(context);
+      await sourceModel.getColumns();
 
       const relatedModelIds = sourceModel.columns
         .filter((col) => isLinksOrLTAR(col))
         .map((col) => col.colOptions.fk_related_model_id)
-        .filter((id) => id);
+        .filter((id) => id)
+        .concat(
+          // concat with mm models where it's custom
+          sourceModel.columns
+            .filter(
+              (col) =>
+                isLinksOrLTAR(col) &&
+                col.colOptions.type === 'mm' &&
+                parseProp(col.meta).custom,
+            )
+            .map((col) => col.colOptions.fk_mm_model_id)
+            .filter((id) => id),
+        );
 
       const relatedModels = models.filter((m) =>
         relatedModelIds.includes(m.id),
@@ -399,7 +586,11 @@ export class DuplicateProcessor {
         data: [exportedModel],
         user,
         req,
+        attachmentHolder: null,
+        skippedViews,
         externalModels: relatedModels,
+        columnWebhookManager,
+        isDuplicateOperation: true,
       });
 
       elapsedTime(hrTime, 'import model schema', 'duplicateModel');
@@ -441,6 +632,7 @@ export class DuplicateProcessor {
           modelFieldIds: fields,
           externalModels: relatedModels,
           req,
+          droppedAttachments,
         });
 
         elapsedTime(hrTime, 'import model data', 'duplicateModel');
@@ -448,7 +640,11 @@ export class DuplicateProcessor {
 
       this.debugLog(`job completed for ${job.id} (${JobTypes.DuplicateModel})`);
 
-      const res = { id: findWithIdentifier(idMap, sourceModel.id) };
+      const res = {
+        id: findWithIdentifier(idMap, sourceModel.id),
+        droppedAttachments: droppedAttachments.count || undefined,
+        skippedPersonalViews: skippedViews.personal || undefined,
+      };
 
       this.appHooksService.emit(AppEvents.TABLE_DUPLICATE_COMPLETE, {
         sourceTable: sourceModel,
@@ -470,12 +666,21 @@ export class DuplicateProcessor {
 
       if (createdModels.length > 0) {
         for (const modelId of createdModels) {
-          await this.tablesService.tableDelete(context, {
-            tableId: modelId,
-            user: req.user,
-            forceDeleteRelations: true,
-            req,
-          });
+          // rollback: no trash entry or link placeholders for the copy
+          try {
+            await this.tablesService.tableDelete(context, {
+              tableId: modelId,
+              forceDeleteRelations: true,
+              skipLinkPlaceholder: true,
+              skipTrash: true,
+              req,
+            });
+          } catch (cleanupErr) {
+            this.logger.error(
+              `Failed to remove table ${modelId} during rollback: ${cleanupErr.message}`,
+              cleanupErr.stack,
+            );
+          }
         }
       }
 
@@ -497,9 +702,11 @@ export class DuplicateProcessor {
     }
   }
 
+  @Untraced()
   async duplicateColumn(job: Job<DuplicateColumnJobData>) {
     this.debugLog(`job started for ${job.id} (${JobTypes.DuplicateColumn})`);
     const hrTime = initTime();
+    const droppedAttachments = new DroppedAttachments();
 
     const { context, sourceId, columnId, extra, req, options } = job.data;
 
@@ -518,13 +725,13 @@ export class DuplicateProcessor {
 
     const source = await Source.get(context, sourceColumn.source_id);
 
-    const models = (await source.getModels(context)).filter(
+    const models = (await source.getModels()).filter(
       (m) => !m.mm && m.type === 'table',
     );
 
     const sourceModel = models.find((m) => m.id === sourceColumn.fk_model_id);
 
-    const columns = await sourceModel.getColumns(context);
+    const columns = await sourceModel.getColumns();
 
     const title = generateUniqueName(
       `${sourceColumn.title} copy`,
@@ -562,16 +769,43 @@ export class DuplicateProcessor {
       c.id.includes(columnId),
     );
 
+    // Not serialized, e.g. a link to another base.
+    if (!replacedColumn) {
+      throw new Error(`Column '${columnId}' cannot be duplicated`);
+    }
+
+    const columnWebhookManager = (
+      await new ColumnWebhookManagerBuilder(context).withModelId(
+        sourceColumn.fk_model_id,
+      )
+    ).forCreate();
+    // The copy's writes are left untracked: only the new fields need
+    // indexing, built once the copy is done.
+    const columnIdsBefore = new Map<string, Set<string>>();
+    for (const model of [sourceModel, ...relatedModels]) {
+      columnIdsBefore.set(
+        model.id,
+        new Set((await model.getColumns()).map((c) => c.id)),
+      );
+    }
+    const searchDeferred = <T>(fn: () => Promise<T>) =>
+      runWithSearchIndexDeferred([...columnIdsBefore.keys()], fn);
+
+    let idMap: Map<string, string>;
     try {
       // save old default value
       const oldCdf = replacedColumn.cdf;
       const oldRequired = replacedColumn.rqd;
+      const isUUIDColumn = replacedColumn.uidt === UITypes.UUID;
 
       replacedColumn.title = title;
       replacedColumn.column_name = title.toLowerCase().replace(/ /g, '_');
 
       // remove default value to avoid filling existing empty rows
-      replacedColumn.cdf = null;
+      // Exception: UUID columns need their cdf (gen_random_uuid()) to function
+      if (!isUUIDColumn) {
+        replacedColumn.cdf = null;
+      }
 
       // remove required to avoid filling existing empty rows
       if (oldRequired) {
@@ -580,16 +814,20 @@ export class DuplicateProcessor {
 
       Object.assign(replacedColumn, extra);
 
-      const idMap = await this.importService.importModels(context, {
-        baseId,
-        sourceId: source.id,
-        data: [exportedModel],
-        user,
-        req,
-        externalModels: relatedModels,
-        existingModel: sourceModel,
-        importColumnIds: [columnId],
-      });
+      idMap = await searchDeferred(() =>
+        this.importService.importModels(context, {
+          baseId,
+          sourceId: source.id,
+          data: [exportedModel],
+          user,
+          req,
+          attachmentHolder: null,
+          externalModels: relatedModels,
+          existingModel: sourceModel,
+          importColumnIds: [columnId],
+          columnWebhookManager,
+        }),
+      );
 
       elapsedTime(hrTime, 'import model schema', 'duplicateColumn');
 
@@ -599,7 +837,7 @@ export class DuplicateProcessor {
 
       if (
         !excludeData &&
-        // ignore data if replaced column is derivative types
+        // ignore data if replaced column is derivative types or auto-generated types like UUID
         ![
           UITypes.Button,
           UITypes.Formula,
@@ -607,6 +845,7 @@ export class DuplicateProcessor {
           UITypes.QrCode,
           UITypes.Rollup,
           UITypes.Lookup,
+          UITypes.UUID,
         ].includes(replacedColumn.uidt)
       ) {
         const fields: Record<string, string[]> = {};
@@ -631,20 +870,23 @@ export class DuplicateProcessor {
             fields[md.id].push(...bts);
           }
         }
-        await this.importModelsData(context, context, {
-          idMap,
-          sourceProject: base,
-          sourceModels: [],
-          destProject: base,
-          destBase: source,
-          hrTime,
-          modelFieldIds: fields,
-          externalModels: [
-            sourceModel,
-            ...relatedModels.filter((m) => m.id !== sourceModel.id),
-          ],
-          req,
-        });
+        await searchDeferred(() =>
+          this.importModelsData(context, context, {
+            idMap,
+            sourceProject: base,
+            sourceModels: [],
+            destProject: base,
+            destBase: source,
+            hrTime,
+            modelFieldIds: fields,
+            externalModels: [
+              sourceModel,
+              ...relatedModels.filter((m) => m.id !== sourceModel.id),
+            ],
+            req,
+            droppedAttachments,
+          }),
+        );
 
         elapsedTime(hrTime, 'import model data', 'duplicateColumn');
       }
@@ -655,24 +897,43 @@ export class DuplicateProcessor {
       });
 
       // update cdf and rqd
-      if (!isVirtualCol(destColumn) && !isAIPromptCol(destColumn)) {
-        await this.columnsService.columnUpdate(context, {
-          columnId: findWithIdentifier(idMap, sourceColumn.id),
-          column: {
-            ...destColumn,
-            cdf: oldCdf,
-            ...(oldRequired ? { rqd: oldRequired } : {}),
-          },
-          user: req.user,
-          req,
-        });
+      // Skip for UUID columns since their cdf was preserved during import
+      if (
+        !isVirtualCol(destColumn) &&
+        !isAIPromptCol(destColumn) &&
+        destColumn.uidt !== UITypes.UUID
+      ) {
+        await searchDeferred(() =>
+          this.columnsService.columnUpdate(context, {
+            columnId: findWithIdentifier(idMap, sourceColumn.id),
+            column: {
+              ...destColumn,
+              cdf: oldCdf,
+              ...(oldRequired ? { rqd: oldRequired } : {}),
+            },
+            user: req.user,
+            req,
+            columnWebhookManager,
+          }),
+        );
+      }
+
+      for (const [modelId, before] of columnIdsBefore) {
+        const model = await Model.get(context, modelId);
+        const added = (await model?.getColumns())
+          ?.map((c) => c.id)
+          .filter((id) => !before.has(id));
+        await rebuildSearchIndexFields(context, modelId, added ?? []);
       }
 
       this.debugLog(
         `job completed for ${job.id} (${JobTypes.DuplicateColumn})`,
       );
 
-      const res = { id: findWithIdentifier(idMap, sourceColumn.id) };
+      const res = {
+        id: findWithIdentifier(idMap, sourceColumn.id),
+        droppedAttachments: droppedAttachments.count || undefined,
+      };
       this.appHooksService.emit(AppEvents.COLUMN_DUPLICATE_COMPLETE, {
         table: sourceModel,
         sourceColumn,
@@ -683,6 +944,8 @@ export class DuplicateProcessor {
         req,
         context,
       });
+
+      await columnWebhookManager.emit();
       return res;
     } catch (e) {
       this.appHooksService.emit(AppEvents.COLUMN_DUPLICATE_FAIL, {
@@ -693,8 +956,175 @@ export class DuplicateProcessor {
         context,
         error: e.message,
       });
+
+      // drop the half-filled column created by this job; reuse the
+      // never-emitted create manager so no field-deleted webhook fires
+      const newColumnId = idMap && findWithIdentifier(idMap, sourceColumn.id);
+      if (newColumnId) {
+        try {
+          await this.columnsService.columnDelete(context, {
+            columnId: newColumnId,
+            req,
+            skipTrash: true,
+            columnWebhookManager,
+          });
+        } catch (cleanupErr) {
+          this.logger.error(
+            `Failed to remove duplicated column ${newColumnId}: ${cleanupErr.message}`,
+            cleanupErr.stack,
+          );
+        }
+      }
       throw e;
     }
+  }
+
+  async importModelsDataWithSameId(
+    targetContext: NcContext,
+    sourceContext: NcContext,
+    param: {
+      sourceProject: Base;
+      sourceModels: Model[];
+      destProject: Base;
+      destBase: Source;
+      hrTime: NocoHrTime;
+      options?: {
+        excludeData?: boolean;
+        excludeViews?: boolean;
+        excludeHooks?: boolean;
+        excludeComments?: boolean;
+        excludeUsers?: boolean;
+        crossBaseLinkMmModelIds?: string[];
+      };
+      /**
+       * Junctions already imported, carried in and out so a caller invoking this
+       * per source base does not write a shared junction twice — the composite
+       * primary key makes the second write fatal.
+       */
+      handledLinks?: string[];
+      req: any;
+      droppedAttachments: DroppedAttachments;
+      // Snapshots keep the rows' original system created/modified times.
+      keepSystemTimestamps?: boolean;
+    },
+  ) {
+    const {
+      sourceProject,
+      sourceModels,
+      destProject,
+      destBase,
+      hrTime,
+      options,
+      req,
+    } = param;
+
+    let handledLinks = param.handledLinks ?? [];
+    let error = null;
+
+    // For same-ID duplication, we need to handle the :: notation properly
+    // CSV headers use format: ${base_id}::${source_id}::${model_id}::${column_id}
+    // We need to map these hierarchical IDs to the target column IDs (which are the same)
+    const identityIdMap = new Map<string, string>();
+
+    // Get the source from the source project to build correct hierarchical IDs
+    const sourceBase = await sourceProject.getSources();
+    const sourceSource = sourceBase?.[0];
+
+    if (!sourceSource) {
+      throw new Error('Source not found in source project');
+    }
+
+    // Build identity map for all models and columns with hierarchical notation
+    for (const sourceModel of sourceModels) {
+      await sourceModel.getColumns();
+
+      // Map model ID with hierarchical notation
+      const sourceModelHierarchicalId = `${sourceProject.id}::${sourceSource.id}::${sourceModel.id}`;
+      identityIdMap.set(sourceModelHierarchicalId, sourceModel.id);
+      identityIdMap.set(sourceModel.id, sourceModel.id);
+
+      for (const col of sourceModel.columns) {
+        // Map column ID with hierarchical notation from source to target
+        const sourceColHierarchicalId = `${sourceProject.id}::${sourceSource.id}::${sourceModel.id}::${col.id}`;
+        identityIdMap.set(sourceColHierarchicalId, col.id);
+        identityIdMap.set(col.id, col.id);
+      }
+    }
+
+    // Import data for each source model
+    for (const sourceModel of sourceModels) {
+      if (error) break;
+
+      const dataStream = new Readable({
+        read() {},
+      });
+
+      const linkStream = new Readable({
+        read() {},
+      });
+
+      this.exportService
+        .streamModelDataAsCsv(sourceContext, {
+          dataStream,
+          linkStream,
+          baseId: sourceProject.id,
+          modelId: sourceModel.id,
+          handledMmList: handledLinks,
+          excludeUsers: options?.excludeUsers,
+          crossBaseLinkMmModelIds: options?.crossBaseLinkMmModelIds,
+          includeSystemTimestamps: param.keepSystemTimestamps,
+        })
+        .catch((e) => {
+          this.debugLog(e);
+          dataStream.push(null);
+          linkStream.push(null);
+          error = e;
+        });
+
+      // For same-ID duplication, the target model has the same ID as source model
+      const model = await Model.get(targetContext, sourceModel.id);
+
+      await this.importService.importDataFromCsvStream(targetContext, {
+        idMap: identityIdMap,
+        dataStream,
+        destProject,
+        destBase,
+        destModel: model,
+        req,
+        attachmentHolder: await sourceAttachmentHolder(
+          sourceContext,
+          sourceModel,
+          param.droppedAttachments,
+        ),
+        keepSystemTimestamps: param.keepSystemTimestamps,
+      });
+      await holdCopiedSmartTextImages(targetContext, {
+        sourceModel,
+        targetModel: model,
+        userId: req?.user?.id,
+      });
+
+      handledLinks = await this.importService.importLinkFromCsvStream(
+        targetContext,
+        {
+          idMap: identityIdMap,
+          linkStream,
+          destProject,
+          destBase,
+          handledLinks,
+        },
+      );
+
+      elapsedTime(
+        hrTime,
+        `import data and links for ${model.title}`,
+        'importModelsDataWithSameId',
+      );
+    }
+
+    if (error) throw error;
+
+    return handledLinks;
   }
 
   async importModelsData(
@@ -706,7 +1136,7 @@ export class DuplicateProcessor {
       sourceModels: Model[];
       destProject: Base;
       destBase: Source;
-      hrTime: { hrTime: [number, number] };
+      hrTime: NocoHrTime;
       modelFieldIds?: Record<string, string[]>;
       externalModels?: Model[];
       options?: {
@@ -717,6 +1147,9 @@ export class DuplicateProcessor {
         excludeUsers?: boolean;
       };
       req: any;
+      droppedAttachments: DroppedAttachments;
+      // Snapshots keep the rows' original system created/modified times.
+      keepSystemTimestamps?: boolean;
     },
   ) {
     const {
@@ -757,6 +1190,7 @@ export class DuplicateProcessor {
           modelId: sourceModel.id,
           handledMmList: handledLinks,
           excludeUsers: options?.excludeUsers,
+          includeSystemTimestamps: param.keepSystemTimestamps,
         })
         .catch((e) => {
           this.debugLog(e);
@@ -777,6 +1211,17 @@ export class DuplicateProcessor {
         destBase,
         destModel: model,
         req,
+        attachmentHolder: await sourceAttachmentHolder(
+          sourceContext,
+          sourceModel,
+          param.droppedAttachments,
+        ),
+        keepSystemTimestamps: param.keepSystemTimestamps,
+      });
+      await holdCopiedSmartTextImages(targetContext, {
+        sourceModel,
+        targetModel: model,
+        userId: req?.user?.id,
       });
 
       handledLinks = await this.importService.importLinkFromCsvStream(
@@ -817,14 +1262,17 @@ export class DuplicateProcessor {
         let error = null;
 
         this.exportService
-          .streamModelDataAsCsv(targetContext, {
-            dataStream,
-            linkStream,
-            baseId: sourceProject.id,
-            modelId: sourceModel.id,
-            handledMmList: handledLinks,
-            _fieldIds: fields,
-          })
+          .streamModelDataAsCsv(
+            { ...sourceContext, base_id: sourceModel.base_id },
+            {
+              dataStream,
+              linkStream,
+              baseId: sourceProject.id,
+              modelId: sourceModel.id,
+              handledMmList: handledLinks,
+              _fieldIds: fields,
+            },
+          )
           .catch((e) => {
             this.debugLog(e);
             dataStream.push(null);
@@ -894,12 +1342,12 @@ export class DuplicateProcessor {
                     }
                   }
                   chunk.push(row);
-                  if (chunk.length > 1000) {
+                  if (chunk.length >= IMPORT_BATCH_SIZE) {
                     parser.pause();
                     try {
                       // remove empty rows (only pk is present)
                       chunk = chunk.filter((r) => Object.keys(r).length > 1);
-                      if (chunk.length > 0) {
+                      if (!error && chunk.length > 0) {
                         await this.bulkDataService.bulkDataUpdate(
                           targetContext,
                           {
@@ -908,11 +1356,17 @@ export class DuplicateProcessor {
                             body: chunk,
                             cookie: req,
                             raw: true,
+                            skipPermissionCheck: true,
+                            skipPayloadLimit: true,
                           },
                         );
                       }
                     } catch (e) {
-                      this.debugLog(e);
+                      this.logger.error(
+                        `Data back-fill failed for ${model.id}: ${e.message}`,
+                        e.stack,
+                      );
+                      error = error ?? e;
                     }
                     chunk = [];
                     parser.resume();
@@ -921,7 +1375,7 @@ export class DuplicateProcessor {
               }
             },
             complete: async () => {
-              if (chunk.length > 0) {
+              if (!error && chunk.length > 0) {
                 try {
                   // remove empty rows (only pk is present)
                   chunk = chunk.filter((r) => Object.keys(r).length > 1);
@@ -932,10 +1386,16 @@ export class DuplicateProcessor {
                       body: chunk,
                       cookie: req,
                       raw: true,
+                      skipPermissionCheck: true,
+                      skipPayloadLimit: true,
                     });
                   }
                 } catch (e) {
-                  this.debugLog(e);
+                  this.logger.error(
+                    `Data back-fill failed for ${model.id}: ${e.message}`,
+                    e.stack,
+                  );
+                  error = error ?? e;
                 }
                 chunk = [];
               }

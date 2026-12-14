@@ -31,7 +31,7 @@ export class BasesController {
   constructor(protected readonly projectsService: BasesService) {}
 
   @Acl('baseList', {
-    scope: 'org',
+    scope: 'workspace',
   })
   @Get(['/api/v1/db/meta/projects/', '/api/v2/meta/bases/'])
   async list(
@@ -42,6 +42,7 @@ export class BasesController {
     const bases = await this.projectsService.baseList(context, {
       user: req.user,
       query: queryParams,
+      req,
     });
     return new PagedResponseImpl(bases as BaseType[], {
       count: bases.length,
@@ -49,7 +50,7 @@ export class BasesController {
     });
   }
 
-  @Acl('baseInfoGet')
+  @Acl('baseInfoGet', { blockPublicBaseAccess: true })
   @Get([
     '/api/v1/db/meta/projects/:baseId/info',
     '/api/v2/meta/bases/:baseId/info',
@@ -76,9 +77,8 @@ export class BasesController {
       includeConfig: false,
     });
 
-    this.projectsService.sanitizeProject(base);
-
-    return base;
+    // Returns a copy — the original still carries the password.
+    return this.projectsService.sanitizeProject(base);
   }
 
   @Acl('baseUpdate')
@@ -116,7 +116,7 @@ export class BasesController {
   }
 
   @Acl('baseCreate', {
-    scope: 'org',
+    scope: 'workspace',
   })
   @Post(['/api/v1/db/meta/projects', '/api/v2/meta/bases'])
   @HttpCode(200)
@@ -131,7 +131,7 @@ export class BasesController {
       user: req['user'],
     });
 
-    return base;
+    return this.projectsService.sanitizeProject(base);
   }
 
   @Acl('hasEmptyOrNullFilters')

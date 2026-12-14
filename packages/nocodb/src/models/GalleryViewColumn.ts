@@ -4,6 +4,7 @@ import View from '~/models/View';
 import Noco from '~/Noco';
 import NocoCache from '~/cache/NocoCache';
 import { extractProps } from '~/helpers/extractProps';
+import { replayedViewColumnId } from '~/helpers/viewColumnReplay';
 import { CacheGetType, CacheScope, MetaTable } from '~/utils/globals';
 
 export default class GalleryViewColumn {
@@ -11,6 +12,10 @@ export default class GalleryViewColumn {
   title?: string;
   show?: BoolType;
   order?: number;
+  group_by?: BoolType;
+  group_by_order?: number;
+  group_by_sort?: string;
+  group_by_enabled?: BoolType;
 
   fk_view_id: string;
   fk_column_id: string;
@@ -30,6 +35,7 @@ export default class GalleryViewColumn {
     let viewColumn =
       galleryViewColumnId &&
       (await NocoCache.get(
+        context,
         `${CacheScope.GALLERY_VIEW_COLUMN}:${galleryViewColumnId}`,
         CacheGetType.TYPE_OBJECT,
       ));
@@ -42,6 +48,7 @@ export default class GalleryViewColumn {
       );
       if (viewColumn) {
         await NocoCache.set(
+          context,
           `${CacheScope.GALLERY_VIEW_COLUMN}:${galleryViewColumnId}`,
           viewColumn,
         );
@@ -60,7 +67,16 @@ export default class GalleryViewColumn {
       'show',
       'base_id',
       'source_id',
+      'group_by',
+      'group_by_order',
+      'group_by_sort',
+      'group_by_enabled',
     ]);
+    const replayId = replayedViewColumnId(
+      insertObj.fk_view_id,
+      insertObj.fk_column_id,
+    );
+    if (replayId) insertObj.id = replayId;
 
     insertObj.order = await ncMeta.metaGetNextOrder(
       MetaTable.GALLERY_VIEW_COLUMNS,
@@ -70,7 +86,12 @@ export default class GalleryViewColumn {
     );
 
     if (!insertObj.source_id) {
-      const viewRef = await View.get(context, insertObj.fk_view_id, ncMeta);
+      const viewRef = await View.get(
+        context,
+        insertObj.fk_view_id,
+        false,
+        ncMeta,
+      );
       insertObj.source_id = viewRef.source_id;
     }
 
@@ -83,17 +104,20 @@ export default class GalleryViewColumn {
 
     // on new view column, delete any optimised single query cache
     {
-      const view = await View.get(context, column.fk_view_id, ncMeta);
-      await View.clearSingleQueryCache(
-        context,
-        view.fk_model_id,
-        [view],
-        ncMeta,
-      );
+      const view = await View.get(context, column.fk_view_id, false, ncMeta);
+      if (view) {
+        await View.clearSingleQueryCache(
+          context,
+          view.fk_model_id,
+          [view],
+          ncMeta,
+        );
+      }
     }
 
     return this.get(context, id, ncMeta).then(async (viewColumn) => {
       await NocoCache.appendToList(
+        context,
         CacheScope.GALLERY_VIEW_COLUMN,
         [column.fk_view_id],
         `${CacheScope.GALLERY_VIEW_COLUMN}:${id}`,
@@ -107,9 +131,11 @@ export default class GalleryViewColumn {
     viewId: string,
     ncMeta = Noco.ncMeta,
   ): Promise<GalleryViewColumn[]> {
-    const cachedList = await NocoCache.getList(CacheScope.GALLERY_VIEW_COLUMN, [
-      viewId,
-    ]);
+    const cachedList = await NocoCache.getList(
+      context,
+      CacheScope.GALLERY_VIEW_COLUMN,
+      [viewId],
+    );
     let { list: views } = cachedList;
     const { isNoneList } = cachedList;
     if (!isNoneList && !views.length) {
@@ -126,7 +152,12 @@ export default class GalleryViewColumn {
           },
         },
       );
-      await NocoCache.setList(CacheScope.GALLERY_VIEW_COLUMN, [viewId], views);
+      await NocoCache.setList(
+        context,
+        CacheScope.GALLERY_VIEW_COLUMN,
+        [viewId],
+        views,
+      );
     }
     views.sort(
       (a, b) =>
@@ -142,7 +173,14 @@ export default class GalleryViewColumn {
     body: Partial<GalleryViewColumn>,
     ncMeta = Noco.ncMeta,
   ) {
-    const updateObj = extractProps(body, ['order', 'show']);
+    const updateObj = extractProps(body, [
+      'order',
+      'show',
+      'group_by',
+      'group_by_order',
+      'group_by_sort',
+      'group_by_enabled',
+    ]);
 
     // set meta
     const res = await ncMeta.metaUpdate(
@@ -155,13 +193,17 @@ export default class GalleryViewColumn {
 
     // get existing cache
     const key = `${CacheScope.GALLERY_VIEW_COLUMN}:${columnId}`;
-    await NocoCache.update(key, updateObj);
+    await NocoCache.update(context, key, updateObj);
 
     // on view column update, delete any optimised single query cache
     {
       const viewCol = await this.get(context, columnId, ncMeta);
-      const view = await View.get(context, viewCol.fk_view_id, ncMeta);
-      await View.clearSingleQueryCache(context, view.fk_model_id, [view]);
+      if (viewCol?.fk_view_id) {
+        const view = await View.get(context, viewCol.fk_view_id, false, ncMeta);
+        if (view) {
+          await View.clearSingleQueryCache(context, view.fk_model_id, [view]);
+        }
+      }
     }
 
     return res;

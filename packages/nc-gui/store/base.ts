@@ -1,4 +1,4 @@
-import type { BaseType, OracleUi, SourceType, TableType } from 'nocodb-sdk'
+import type { BaseType, SourceType, TableType } from 'nocodb-sdk'
 import { SqlUiFactory } from 'nocodb-sdk'
 import { isString } from '@vue/shared'
 import { acceptHMRUpdate, defineStore } from 'pinia'
@@ -16,9 +16,28 @@ export const useBase = defineStore('baseStore', () => {
 
   const forcedProjectId = ref<string>()
 
-  const baseId = computed(() => forcedProjectId.value || (route.value.params.baseId as string))
-
   const basesStore = useBases()
+
+  const managedApp = ref<any>(null)
+
+  const managedAppVersions = ref<any[]>([])
+
+  const managedAppVersionsInfo = computed(() => {})
+
+  const isManagedAppMaster = ref(false)
+
+  /** EE-only: store listings do not exist in CE. */
+  const listingManagedAppId = computed<string | undefined>(() => undefined)
+
+  const isManagedAppInstaller = ref(false)
+
+  const baseId = computed(() => {
+    // In shared base mode, use activeProjectId from basesStore which has the correct base ID
+    if (route.value.params.typeOrId === 'base') {
+      return forcedProjectId.value || basesStore.activeProjectId || (route.value.params.baseId as string)
+    }
+    return forcedProjectId.value || (route.value.params.baseId as string)
+  })
 
   const tablesStore = useTablesStore()
 
@@ -69,10 +88,7 @@ export const useBase = defineStore('baseStore', () => {
     const temp: Record<string, any> = {}
     for (const source of sources.value) {
       if (source.id) {
-        temp[source.id] = SqlUiFactory.create({ client: source.type }) as Exclude<
-          ReturnType<(typeof SqlUiFactory)['create']>,
-          typeof OracleUi
-        >
+        temp[source.id] = SqlUiFactory.create({ client: source.type })
       }
     }
     return temp
@@ -103,6 +119,14 @@ export const useBase = defineStore('baseStore', () => {
 
   function isPg(sourceId?: string) {
     return getBaseType(sourceId) === 'pg'
+  }
+
+  function isMssql(sourceId?: string) {
+    return getBaseType(sourceId) === ClientType.MSSQL
+  }
+
+  function isOracle(sourceId?: string) {
+    return getBaseType(sourceId) === ClientType.ORACLE
   }
 
   function isSnowflake(sourceId?: string) {
@@ -181,9 +205,11 @@ export const useBase = defineStore('baseStore', () => {
 
     await loadTables()
 
-    await basesStore.getBaseUsers({
-      baseId: base.value.id || baseId.value,
-    })
+    if (!isSharedBase.value) {
+      await basesStore.getBaseUsers({
+        baseId: base.value.id || baseId.value,
+      })
+    }
 
     // if (withTheme) setTheme(baseMeta.value?.theme)
 
@@ -257,8 +283,16 @@ export const useBase = defineStore('baseStore', () => {
 
     const basUrl = `/nc/${id}`
 
-    return `${basUrl}${projectPage ? `?page=${projectPage}` : ''}`
+    if (projectPage) {
+      return `${basUrl}/settings/${baseSettingsTabToSlug[projectPage] || projectPage}`
+    }
+
+    return basUrl
   }
+
+  const loadManagedApp = async () => {}
+
+  const loadCurrentVersion = async () => {}
 
   watch(
     () => route.value.params.baseType,
@@ -279,36 +313,31 @@ export const useBase = defineStore('baseStore', () => {
     },
   )
 
-  const navigateToProjectPage = async ({
-    page,
-    action,
-  }: {
-    page: 'overview' | 'collaborator' | 'data-source'
-    action?: string
-  }) => {
-    await router.push({
-      name: 'index-typeOrId-baseId-index-index',
-      params: {
-        typeOrId: route.value.params.typeOrId,
-        baseId: route.value.params.baseId,
-      },
-      query: {
-        page,
-        ...(action ? { action } : {}),
-      },
-    })
+  const navigateToProjectPage = async ({ page, action }: { page: 'collaborator' | 'data-source'; action?: string }) => {
+    // The settings shell is an overlay on the current route, so entry points
+    // open it in place rather than navigating to a page of its own.
+    const query: Record<string, string> = { ...(route.value.query as Record<string, string>) }
+
+    query.settings = baseSettingsTabToSlug[page] || page
+
+    if (action) query.action = action
+
+    navigateTo({ query })
   }
 
   return {
     base,
     sources,
     tables,
+    baseId,
     loadRoles,
     loadProject,
     updateProject,
     loadTables,
     isMysql,
     isPg,
+    isMssql,
+    isOracle,
     isSqlite,
     isSnowflake,
     isDatabricks,
@@ -333,6 +362,14 @@ export const useBase = defineStore('baseStore', () => {
     idUserMap,
     isPrivateBase,
     showBaseAccessRequestOverlay,
+    isManagedAppMaster,
+    listingManagedAppId,
+    isManagedAppInstaller,
+    managedApp,
+    loadManagedApp,
+    loadCurrentVersion,
+    managedAppVersions,
+    managedAppVersionsInfo,
   }
 })
 

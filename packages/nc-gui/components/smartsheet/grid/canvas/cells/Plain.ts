@@ -10,7 +10,8 @@ export const PlainCellRenderer: CellRenderer = {
       width,
       height,
       padding,
-      textColor = '#4a5268',
+      textColor = themeV4Colors.gray['600'],
+      getColor,
       fontFamily = '500 13px Inter',
       meta,
       metas,
@@ -19,6 +20,7 @@ export const PlainCellRenderer: CellRenderer = {
       isXcdbBase,
       t,
       isUnderLookup,
+      isGroupHeader,
     } = props
 
     if (!meta || !metas) return
@@ -34,6 +36,8 @@ export const PlainCellRenderer: CellRenderer = {
       isXcdbBase,
       t,
       isUnderLookup,
+      // Abbreviation would merge distinct group keys (1210 and 1240 both read 1.2K)
+      numberFormat: isGroupHeader ? { skipAbbreviation: true } : undefined,
     })
 
     if (props.tag?.renderAsTag) {
@@ -50,7 +54,7 @@ export const PlainCellRenderer: CellRenderer = {
         text,
         maxWidth: width - padding * 2,
         fontFamily,
-        fillStyle: textColor,
+        fillStyle: getColor(textColor),
         height,
       })
 

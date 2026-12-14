@@ -10,7 +10,1903 @@
  */
 
 /**
- * Workspace roles for the user.
+ * Workflow execution with full details
+ */
+export interface WorkflowExecutionGetResponseV3Type {
+  /** Unique identifier for the execution */
+  id: string;
+  /** Unique identifier for the workflow */
+  workflow_id: string;
+  /** Execution status. A new execution starts as `queued`; `completed`, `error`, `cancelled` and `skipped` are terminal. */
+  status:
+    | 'queued'
+    | 'running'
+    | 'waiting'
+    | 'paused'
+    | 'completed'
+    | 'error'
+    | 'cancelled'
+    | 'skipped';
+  /** Full execution state including node results, loops, and pause/resume data */
+  execution_data?: WorkflowExecutionDataV3Type;
+  /**
+   * Timestamp when the execution started
+   * @format date-time
+   */
+  started_at?: string | null;
+  /**
+   * Timestamp when the execution finished
+   * @format date-time
+   */
+  finished_at?: string | null;
+  /** The execution whose record write triggered this one; null when not triggered by a workflow */
+  parent_execution_id?: string | null;
+  /** Trigger hops (workflow or agent writes) that led to this execution; 0 when started by a person or a schedule */
+  execution_depth?: number;
+  /** ID of the person who started this execution: a manual run, retry, button click or record change. Null for schedules, webhooks, service accounts, agents and other workflows' writes. The execution still runs as the workflow's run-as identity. Below Creator, only executions the caller started are returned. */
+  triggered_by?: string | null;
+  /**
+   * Timestamp when the execution record was created
+   * @format date-time
+   */
+  created_at?: string;
+}
+
+export interface WorkflowExecutionListV3Type {
+  list: {
+    /** Unique identifier for the execution */
+    id: string;
+    /** Unique identifier for the workflow */
+    workflow_id: string;
+    /** Execution status. A new execution starts as `queued`; `completed`, `error`, `cancelled` and `skipped` are terminal. */
+    status:
+      | 'queued'
+      | 'running'
+      | 'waiting'
+      | 'paused'
+      | 'completed'
+      | 'error'
+      | 'cancelled'
+      | 'skipped';
+    /**
+     * Timestamp when the execution started
+     * @format date-time
+     */
+    started_at?: string | null;
+    /**
+     * Timestamp when the execution finished
+     * @format date-time
+     */
+    finished_at?: string | null;
+    /** The execution whose record write triggered this one; null when not triggered by a workflow */
+    parent_execution_id?: string | null;
+    /** Trigger hops (workflow or agent writes) that led to this execution; 0 when started by a person or a schedule */
+    execution_depth?: number;
+    /** ID of the person who started this execution: a manual run, retry, button click or record change. Null for schedules, webhooks, service accounts, agents and other workflows' writes. The execution still runs as the workflow's run-as identity. Below Creator, only executions the caller started are returned. */
+    triggered_by?: string | null;
+    /**
+     * Timestamp when the execution record was created
+     * @format date-time
+     */
+    created_at?: string;
+  }[];
+}
+
+/**
+ * Update an existing workflow node
+ */
+export interface WorkflowNodeUpdateReqV3Type {
+  /** Node type identifier. */
+  type?: string;
+  /** Position of the node on the canvas. */
+  position?: {
+    /** X coordinate. */
+    x?: number;
+    /** Y coordinate. */
+    y?: number;
+  };
+  /** Node configuration and metadata. */
+  data?: {
+    /** Node-specific configuration. */
+    config?: object;
+    /** Display title for the node. */
+    title?: string;
+    /** Optional description. */
+    description?: string | null;
+  };
+  /** Position of the incoming connection handle. */
+  targetPosition?: 'top' | 'bottom' | 'left' | 'right';
+  /** Position of the outgoing connection handle. */
+  sourcePosition?: 'top' | 'bottom' | 'left' | 'right';
+}
+
+/**
+ * Create a new workflow node
+ */
+export interface WorkflowNodeCreateReqV3Type {
+  /** Node type identifier. */
+  type: string;
+  /** Position of the node on the canvas. */
+  position: {
+    /** X coordinate. */
+    x: number;
+    /** Y coordinate. */
+    y: number;
+  };
+  /** Node configuration and metadata. */
+  data: {
+    /** Node-specific configuration. */
+    config?: object;
+    /** Display title for the node. */
+    title?: string;
+    /** Optional description. */
+    description?: string | null;
+  };
+  /** Position of the incoming connection handle. Defaults to 'top'. */
+  targetPosition?: 'top' | 'bottom' | 'left' | 'right';
+  /** Position of the outgoing connection handle. Defaults to 'bottom'. */
+  sourcePosition?: 'top' | 'bottom' | 'left' | 'right';
+  /** Optional edges to add along with the node. */
+  edges?: WorkflowEdgeV3Type[];
+}
+
+/**
+ * List of workflow nodes and edges
+ */
+export interface WorkflowNodeListResponseV3Type {
+  /** Workflow nodes. */
+  nodes?: WorkflowNodeGetResponseV3Type[];
+  /** Connections between nodes. */
+  edges?: WorkflowEdgeV3Type[];
+}
+
+/**
+ * A single workflow node
+ */
+export interface WorkflowNodeGetResponseV3Type {
+  /** Unique identifier for the node. */
+  id: string;
+  /** Node type identifier. */
+  type: string;
+  /** Position of the node on the canvas. */
+  position: {
+    /** X coordinate. */
+    x: number;
+    /** Y coordinate. */
+    y: number;
+  };
+  /** Node configuration and metadata. */
+  data: WorkflowNodeDataV3Type;
+  /** Position of the incoming connection handle. */
+  targetPosition?: 'top' | 'bottom' | 'left' | 'right';
+  /** Position of the outgoing connection handle. */
+  sourcePosition?: 'top' | 'bottom' | 'left' | 'right';
+}
+
+/**
+ * Workflow test node request body
+ */
+export interface WorkflowTestNodeReqV3Type {
+  /** Unique identifier of the node to test. */
+  node_id: string;
+  /** Optional test data to pass to the node. */
+  test_trigger_data?: object;
+  /** Test mode. Defaults to sample_data if not specified. */
+  test_mode?: 'sample_data' | 'listen_webhook' | 'trigger_event';
+}
+
+/**
+ * Workflow execute request body
+ */
+export interface WorkflowExecuteReqV3Type {
+  /** Data to pass to the workflow trigger. */
+  trigger_data?: object;
+}
+
+/**
+ * Workflow with full details including nodes and edges
+ */
+export interface WorkflowGetResponseV3Type {
+  /** Unique identifier for the workflow */
+  id: string;
+  /** Title of the workflow */
+  title: string;
+  /** Description of the workflow */
+  description?: string | null;
+  /** Unique identifier for the base */
+  base_id: string;
+  /** Unique identifier for the workspace */
+  workspace_id: string;
+  /** Whether the workflow is enabled */
+  enabled?: boolean;
+  /** Published workflow node definitions */
+  nodes?: WorkflowNodeV3Type[];
+  /** Published connections between workflow nodes */
+  edges?: WorkflowEdgeV3Type[];
+  /** Draft configuration with unpublished changes. Null when no draft exists. */
+  draft?: WorkflowDraftV3Type;
+  /** Workflow options including execution configuration and display settings */
+  options?: WorkflowOptionsV3Type;
+  /**
+   * Timestamp when the workflow was created
+   * @format date-time
+   */
+  created_at: string;
+  /**
+   * Timestamp when the workflow was last updated
+   * @format date-time
+   */
+  updated_at: string;
+  /** User ID of the creator */
+  created_by?: string;
+  /** User ID of the last updater */
+  updated_by?: string;
+}
+
+/**
+ * Workflow options including execution configuration and display settings
+ */
+export interface WorkflowOptionsV3Type {
+  /** Execution identity — determines the permissions context under which the workflow runs */
+  run_as?: {
+    /** Identity type. 'service_account' runs as a system user with creator role, 'role' runs with a specified role, 'user' runs as a specific user */
+    type: 'service_account' | 'role' | 'user';
+    /** Role name (when type='role') or user ID (when type='user'). Not required for 'service_account' */
+    value?: string;
+  };
+  /** Custom emoji icon for the workflow */
+  icon?: string;
+}
+
+/**
+ * Draft version of workflow nodes and edges for create/update requests. Node data does not accept testResult.
+ */
+export interface WorkflowDraftRequestV3Type {
+  /** Draft workflow node definitions */
+  nodes?: WorkflowNodeRequestV3Type[];
+  /** Draft connections between nodes */
+  edges?: WorkflowEdgeV3Type[];
+}
+
+/**
+ * A workflow node in create/update requests. Same as WorkflowNode but node data does not accept testResult.
+ */
+export interface WorkflowNodeRequestV3Type {
+  /** Unique identifier for this node within the workflow */
+  id: string;
+  /** Node type identifier determining behavior and available configuration. */
+  type: string;
+  /** Position of the node on the workflow canvas */
+  position: {
+    /** X coordinate */
+    x: number;
+    /** Y coordinate */
+    y: number;
+  };
+  /** Data payload for a workflow node in create/update requests. Does not accept testResult — that field is server-managed. */
+  data: WorkflowNodeDataRequestV3Type;
+  /** Position of the incoming connection handle */
+  targetPosition?: 'top' | 'bottom' | 'left' | 'right';
+  /** Position of the outgoing connection handle */
+  sourcePosition?: 'top' | 'bottom' | 'left' | 'right';
+}
+
+/**
+ * Data payload for a workflow node in create/update requests. Does not accept testResult — that field is server-managed.
+ */
+export interface WorkflowNodeDataRequestV3Type {
+  /** Display title of the node */
+  title: string;
+  /** Description of the node */
+  description?: string;
+  /** Node-specific configuration. Structure varies by node type — e.g. table ID for record triggers, conditions array for If nodes, duration/unit for Delay nodes, array expression for Iterate nodes */
+  config: object;
+  /** Input variable definitions for this node */
+  inputVariables?: WorkflowVariableDefinitionV3Type[];
+  /** Output variable definitions produced by this node */
+  outputVariables?: WorkflowVariableDefinitionV3Type[];
+}
+
+/**
+ * Draft version of workflow nodes and edges with unpublished changes. Must be published via the publish endpoint for changes to take effect.
+ */
+export interface WorkflowDraftV3Type {
+  /** Draft workflow node definitions */
+  nodes?: WorkflowNodeV3Type[];
+  /** Draft connections between nodes */
+  edges?: WorkflowEdgeV3Type[];
+}
+
+/**
+ * Full execution state of a workflow run, including all node results, loop data, and pause/resume information
+ */
+export interface WorkflowExecutionDataV3Type {
+  /** Execution state ID */
+  id: string;
+  /** ID of the workflow being executed */
+  workflowId: string;
+  /** Execution status. A new execution starts as `queued`; `completed`, `error`, `cancelled` and `skipped` are terminal. */
+  status:
+    | 'queued'
+    | 'running'
+    | 'waiting'
+    | 'paused'
+    | 'completed'
+    | 'error'
+    | 'cancelled'
+    | 'skipped';
+  /** Execution start time (Unix timestamp in milliseconds) */
+  startTime: number;
+  /** Execution end time (Unix timestamp in milliseconds) */
+  endTime?: number;
+  /** Ordered list of node execution results */
+  nodeResults: WorkflowNodeExecutionResultV3Type[];
+  /** ID of the currently executing node (when status is 'running') */
+  currentNodeId?: string;
+  /** Data that triggered the workflow execution */
+  triggerData?: object;
+  /** Title of the trigger node */
+  triggerNodeTitle?: string;
+  /** Loop execution data keyed by iterate node ID */
+  loops?: Record<string, WorkflowLoopDataV3Type>;
+  /** Timestamp when execution was paused (for delay/wait-until nodes) */
+  pausedAt?: number;
+  /** Timestamp when execution should resume */
+  resumeAt?: number;
+  /** ID of the node to resume execution from */
+  nextNodeId?: string;
+  /** Why a `skipped` execution was not run by the trigger loop guard: the event came from this workflow's own write, or the trigger chain reached its limit of 3 */
+  skipReason?: 'self_triggered' | 'chain_depth_exceeded';
+  /** How many trigger events this `skipped` execution stands for, e.g. every record of a bulk change; the trigger data keeps the first */
+  skippedCount?: number;
+  /** Plain-language reason shown with the status, e.g. why a run was not run or was stopped */
+  errorMessage?: string;
+}
+
+/**
+ * Execution data for a single iterate/loop node across all its iterations
+ */
+export interface WorkflowLoopDataV3Type {
+  /** ID of the iterate node */
+  nodeId: string;
+  /** Title of the iterate node */
+  nodeTitle: string;
+  /** Total number of iterations executed */
+  totalIterations: number;
+  /** Map of iteration index to iteration data. Each iteration contains its own nodeResults and optional nested childLoops. */
+  iterations?: Record<
+    string,
+    {
+      /** 0-based iteration index */
+      iterationIndex?: number;
+      /** Node execution results within this iteration */
+      nodeResults?: WorkflowNodeExecutionResultV3Type[];
+      /** Nested loop data for loops-within-loops */
+      childLoops?: Record<string, WorkflowLoopDataV3Type>;
+    }
+  >;
+}
+
+/**
+ * Result of executing a single workflow node
+ */
+export interface WorkflowNodeExecutionResultV3Type {
+  /** ID of the node that was executed */
+  nodeId: string;
+  /** Title of the node at execution time */
+  nodeTitle: string;
+  /** Execution status of the node */
+  status: 'pending' | 'running' | 'success' | 'error' | 'skipped';
+  /** Interpolated input data passed to the node */
+  input?: object;
+  /** Output data produced by the node */
+  output?: object;
+  /** Error message if the node failed */
+  error?: string;
+  /** Execution start time (Unix timestamp in milliseconds) */
+  startTime: number;
+  /** Execution end time (Unix timestamp in milliseconds) */
+  endTime?: number;
+  /** Explicit next node title for routing (used by conditional nodes) */
+  nextNode?: string;
+  /** Execution log entries from the node */
+  logs?: {
+    /** Log level */
+    level: 'info' | 'warn' | 'error';
+    /** Log message */
+    message: string;
+    /** Timestamp of the log entry */
+    ts?: number;
+    /** Additional structured log data */
+    data?: object;
+  }[];
+  /** Execution metrics (e.g. execution time, condition count) */
+  metrics?: object;
+  /** Input variable definitions at execution time */
+  inputVariables?: WorkflowVariableDefinitionV3Type[];
+  /** Output variable definitions at execution time */
+  outputVariables?: WorkflowVariableDefinitionV3Type[];
+  /** Loop context for iterate nodes — contains loop state, body port, and exit port */
+  loopContext?: {
+    /** Serializable loop state */
+    state?: {
+      /** Array of items being iterated */
+      items?: any[];
+      /** Current iteration index (0-based) */
+      currentIndex?: number;
+      /** Total number of items to iterate */
+      totalItems?: number;
+    };
+    /** Port ID for the loop body (e.g. 'body') */
+    bodyPort?: string;
+    /** Port ID for the loop exit (e.g. 'output') */
+    exitPort?: string;
+  };
+  /** Whether this test result is stale (node config changed since last test) */
+  isStale?: boolean;
+}
+
+/**
+ * A directed connection between two workflow nodes defining execution flow. For conditional/loop nodes, sourcePortId determines which branch is followed.
+ */
+export interface WorkflowEdgeV3Type {
+  /** Unique identifier for this edge */
+  id: string;
+  /** ID of the source node */
+  source: string;
+  /** ID of the target node */
+  target: string;
+  /** Whether the edge should be animated in the UI */
+  animated?: boolean;
+  /** Display label on the edge (e.g. 'True', 'False', 'For Each Item') */
+  label?: string;
+  /** Output port ID on the source node. Used for branching — e.g. 'true'/'false' for If nodes, 'body'/'output' for Iterate nodes */
+  sourcePortId?: string;
+  /** Input port ID on the target node */
+  targetPortId?: string;
+}
+
+/**
+ * A node in the workflow graph representing a trigger, action, or flow control operation. Node type IDs follow the pattern '{provider}.{category}.{name}' (e.g. 'nocodb.trigger.after_insert', 'core.flow.if', 'slack.send_message').
+ */
+export interface WorkflowNodeV3Type {
+  /** Unique identifier for this node within the workflow */
+  id: string;
+  /** Node type identifier determining behavior and available configuration. Categories: trigger (start events), action (operations), flow (control flow). Examples: 'nocodb.trigger.after_insert', 'core.action.http', 'core.flow.if', 'core.flow.iterate', 'core.flow.delay', 'slack.send_message', 'ai.action.generate-text' */
+  type: string;
+  /** Position of the node on the workflow canvas */
+  position: {
+    /** X coordinate */
+    x: number;
+    /** Y coordinate */
+    y: number;
+  };
+  /** Data payload of a workflow node containing its configuration and metadata */
+  data: WorkflowNodeDataV3Type;
+  /** Position of the incoming connection handle */
+  targetPosition?: 'top' | 'bottom' | 'left' | 'right';
+  /** Position of the outgoing connection handle */
+  sourcePosition?: 'top' | 'bottom' | 'left' | 'right';
+}
+
+/**
+ * Data payload of a workflow node containing its configuration and metadata
+ */
+export interface WorkflowNodeDataV3Type {
+  /** Display title of the node */
+  title: string;
+  /** Description of the node */
+  description?: string;
+  /** Node-specific configuration. Structure varies by node type — e.g. table ID for record triggers, conditions array for If nodes, duration/unit for Delay nodes, array expression for Iterate nodes */
+  config: object;
+  /** Result from the most recent test execution of this node (only present on draft nodes) */
+  testResult?: WorkflowNodeExecutionResultV3Type;
+  /** Input variable definitions for this node */
+  inputVariables?: WorkflowVariableDefinitionV3Type[];
+  /** Output variable definitions produced by this node */
+  outputVariables?: WorkflowVariableDefinitionV3Type[];
+}
+
+/**
+ * Variable definition describing an input or output of a workflow node
+ */
+export interface WorkflowVariableDefinitionV3Type {
+  /** Expression reference key (e.g. 'fields.Title', 'meta.id') */
+  key: string;
+  /** Human-readable display name */
+  name: string;
+  /** Data type of the variable */
+  type:
+    | 'string'
+    | 'number'
+    | 'integer'
+    | 'boolean'
+    | 'object'
+    | 'array'
+    | 'date'
+    | 'datetime';
+  /** Grouping category — 'meta' for system fields, 'fields' for user data, 'iteration' for loop variables */
+  groupKey?: 'meta' | 'fields' | 'iteration';
+  /** Whether this variable represents an array of values */
+  isArray?: boolean;
+  /** Additional metadata (entity references, icons, UI type hints) */
+  extra?: {
+    /** ID of the referenced entity (column, table, or view) */
+    entity_id?: string;
+    /** Type of the referenced entity */
+    entity?: 'column' | 'table' | 'view';
+    /** Icon identifier for display */
+    icon?: string;
+    /** UI data type hint */
+    uiType?: string;
+    /** Description of the variable */
+    description?: string;
+    /** Port ID this variable belongs to (for multi-port nodes like If/Iterate) */
+    port?: string;
+  };
+  /** Nested variable definitions for object/array types */
+  children?: WorkflowVariableDefinitionV3Type[];
+}
+
+/**
+ * Port definition for a workflow node (input/output connection point)
+ */
+export interface WorkflowNodePortV3Type {
+  /** Unique port identifier within the node (e.g. 'true', 'false', 'body', 'output') */
+  id: string;
+  /** Display label for the port (e.g. 'True', 'False', 'For Each Item') */
+  label?: string;
+  /** Whether this port accepts incoming or outgoing connections */
+  direction: 'input' | 'output';
+  /** Display order of the port */
+  order?: number;
+}
+
+export interface WorkflowListV3Type {
+  list: {
+    /** Unique identifier for the workflow */
+    id: string;
+    /** Title of the workflow */
+    title: string;
+    /** Description of the workflow */
+    description?: string | null;
+    /** Unique identifier for the base */
+    base_id: string;
+    /** Unique identifier for the workspace */
+    workspace_id: string;
+    /** Whether the workflow is enabled */
+    enabled?: boolean;
+    /**
+     * Timestamp when the workflow was created
+     * @format date-time
+     */
+    created_at?: string;
+    /**
+     * Timestamp when the workflow was last updated
+     * @format date-time
+     */
+    updated_at?: string;
+    /** User ID of the creator */
+    created_by?: string;
+    /** User ID of the last updater */
+    updated_by?: string;
+  }[];
+}
+
+/**
+* One validation rule on a form field. The renderer matches on `type` with no fallback branch, so a type outside this enum is dropped silently — the enum is kept in sync with `nocodb-sdk`'s validation type unions (`src/lib/form.ts`).
+
+Note `required` is NOT a validator type: use the sibling `required` boolean on the field config. Option limiting is not a validator either: use `is_limit_option`.
+
+Custom validators are evaluated by the Enterprise form renderer only.
+*/
+export interface FormFieldValidatorV3Type {
+  /**
+   * Type of validation to apply. Applicable field types:
+   * - text: `minLength`, `maxLength`, `startsWith`, `endsWith`, `includes`, `notIncludes`, `regex`
+   * - Email / PhoneNumber / URL: `email`, `businessEmail`, `phoneNumber`, `url`
+   * - numeric: `min`, `max`
+   * - Date / DateTime: `minDate`, `maxDate`
+   * - Time: `minTime`, `maxTime`
+   * - Year: `minYear`, `maxYear`
+   * - MultiSelect / User: `minSelected`, `maxSelected`
+   * - Attachment: `fileTypes`, `fileSize`, `fileCount`
+   */
+  type:
+    | 'minLength'
+    | 'maxLength'
+    | 'startsWith'
+    | 'endsWith'
+    | 'includes'
+    | 'notIncludes'
+    | 'regex'
+    | 'email'
+    | 'businessEmail'
+    | 'phoneNumber'
+    | 'url'
+    | 'min'
+    | 'max'
+    | 'minDate'
+    | 'maxDate'
+    | 'minTime'
+    | 'maxTime'
+    | 'minYear'
+    | 'maxYear'
+    | 'minSelected'
+    | 'maxSelected'
+    | 'fileTypes'
+    | 'fileSize'
+    | 'fileCount';
+  /**
+   * Validator parameter. Number for `minLength`, `maxLength`, `min`, `max`, `minYear`, `maxYear`, `minSelected`, `maxSelected`, `fileCount`, `fileSize` (kilobytes, whatever `unit` says). String for `startsWith`, `endsWith`, `includes`, `notIncludes`, `minDate`, `maxDate`, `minTime`, `maxTime`. Array of MIME patterns (`image/*`, `application/pdf`) for `fileTypes`. Omitted for `email`, `businessEmail`, `phoneNumber`, `url`, which are presence toggles, and for `regex`, which reads `regex` instead.
+   *
+   * An empty string or explicit null disables the rule.
+   */
+  value?: string | number | any[] | null;
+  /** Error message shown when the rule fails. Falls back to a generated message. */
+  message?: string;
+  /** Regular expression pattern. Required when `type` is `regex`, ignored otherwise. Evaluated by the form renderer in the browser only — the submit endpoint does not re-check it, because an author-supplied backtracking pattern would stall the server. */
+  regex?: string;
+  /** `fileSize` only — the unit the limit was authored in. `value` is stored in kilobytes either way; this only controls how the limit is displayed. */
+  unit?: 'KB' | 'MB';
+}
+
+/**
+ * Form-specific configuration for a field.
+ */
+export interface FormFieldConfigV3Type {
+  /** Display label override for the field. */
+  alias?: string;
+  /** Help text shown below the field. */
+  description?: string;
+  /** Whether the field is required. */
+  required?: boolean;
+  /** Whether to show QR/barcode scanner input. */
+  allow_scanner_input?: boolean;
+  /** Whether to display as list layout. */
+  is_list?: boolean;
+  /** Whether to limit selectable options. */
+  is_limit_option?: boolean;
+  /** List of validators for the field. Evaluated by the Enterprise form renderer only; the community edition ignores them. */
+  validators?: FormFieldValidatorV3Type[];
+}
+
+/**
+ * An image attached to a form (banner or logo).
+ */
+export interface FormImageV3Type {
+  /**
+   * Publicly reachable image URL.
+   * @format uri
+   */
+  url?: string;
+  /** Storage path, for images already uploaded to this instance. */
+  path?: string;
+  /** Display title. */
+  title?: string;
+  /** MIME type of the image. */
+  mimetype?: string;
+  /** Size in bytes. */
+  size?: number;
+  /** Icon name shown in place of a thumbnail. */
+  icon?: string;
+  /** Read-only. Signed URL generated on read; ignored on write. */
+  signedUrl?: string;
+  /** Read-only. Signed path generated on read; ignored on write. */
+  signedPath?: string;
+}
+
+/**
+ * List of comments for a record.
+ */
+export interface CommentListResponseV3Type {
+  list: CommentV3Type[];
+}
+
+/**
+ * Request body for updating a comment.
+ */
+export interface CommentUpdateRequestV3Type {
+  /**
+   * Updated comment text.
+   * @example Updated comment
+   */
+  comment: string;
+}
+
+/**
+ * Request body for creating a comment.
+ */
+export interface CommentCreateRequestV3Type {
+  /**
+   * Comment text (supports markdown).
+   * @example This is a comment
+   */
+  comment: string;
+  /**
+   * Field the comment is about. Omit to comment on the whole record.
+   * @example cl_8iw2o4ejzvdyna
+   */
+  field_id?: string;
+}
+
+/**
+ * A comment on a record.
+ */
+export interface CommentV3Type {
+  /**
+   * Unique comment ID.
+   * @example cmt_abc123
+   */
+  id?: string;
+  /**
+   * Record ID this comment belongs to.
+   * @example 1
+   */
+  record_id?: string;
+  /**
+   * Table ID this comment belongs to.
+   * @example mrc5unwjdov67vr
+   */
+  table_id?: string;
+  /**
+   * Comment text (supports markdown).
+   * @example This is a comment
+   */
+  comment?: string;
+  /**
+   * User ID of the comment creator.
+   * @example usr_abc123
+   */
+  created_by?: string;
+  /**
+   * User ID who resolved this comment (null if not resolved).
+   * @example null
+   */
+  resolved_by?: string | null;
+  /**
+   * Parent comment ID for threaded comments.
+   * @example null
+   */
+  parent_comment_id?: string | null;
+  /**
+   * Field the comment is about (null when it is about the whole record).
+   * @example null
+   */
+  field_id?: string | null;
+  /**
+   * Creation timestamp.
+   * @format date-time
+   * @example 2024-01-15T10:30:00.000Z
+   */
+  created_at?: string;
+  /**
+   * Last update timestamp.
+   * @format date-time
+   * @example 2024-01-15T10:30:00.000Z
+   */
+  updated_at?: string;
+}
+
+/**
+ * List of documents.
+ */
+export interface DocumentListResponseV3Type {
+  list: DocumentListItemV3Type[];
+}
+
+/**
+ * Document summary returned in list responses. Excludes the `content` field.
+ */
+export interface DocumentListItemV3Type {
+  id: string;
+  base_id: string;
+  title: string;
+  meta?: object;
+  order: number;
+  parent_id: string | null;
+  has_children: boolean;
+  version: number;
+  comment_count?: number;
+  created_by?: string;
+  updated_by?: string;
+  /** @format date-time */
+  created_at: string;
+  /** @format date-time */
+  updated_at: string;
+}
+
+/**
+ * Full document response (includes content).
+ */
+export interface DocumentV3Type {
+  /** Unique document identifier. */
+  id: string;
+  /** Base this document belongs to. */
+  base_id: string;
+  /** Document title. */
+  title: string;
+  /** Document body as a ProseMirror / TipTap JSON node tree. */
+  content: object;
+  /** Document metadata (icon, cover, lock, settings). */
+  meta?: object;
+  /** Sort order among siblings. */
+  order: number;
+  /** Parent document ID. null for root documents. */
+  parent_id: string | null;
+  /** Whether this document has child documents. */
+  has_children: boolean;
+  /** Optimistic concurrency version counter. */
+  version: number;
+  /** Number of comments on this document. */
+  comment_count?: number;
+  /** User ID of the document creator. */
+  created_by?: string;
+  /** User ID of the last editor. */
+  updated_by?: string;
+  /**
+   * Creation timestamp.
+   * @format date-time
+   */
+  created_at: string;
+  /**
+   * Last update timestamp.
+   * @format date-time
+   */
+  updated_at: string;
+}
+
+/**
+ * Request body for reordering or moving a document. At least one of order or parent_id must be provided.
+ */
+export interface DocumentReorderV3Type {
+  /** New sort order value (float). Compute midpoint between neighbors for fractional ordering. */
+  order?: number;
+  /** New parent document ID. null to move to root. Omit to keep current parent. */
+  parent_id?: string | null;
+}
+
+/**
+ * Request body for updating a document.
+ */
+export interface DocumentUpdateV3Type {
+  /** Updated title. */
+  title?: string;
+  /** Replacement document body, as a ProseMirror / TipTap JSON node tree. Markdown and HTML strings are not parsed. */
+  content?: object;
+  /** Updated metadata. */
+  meta?: object;
+  /** Current document version, for optimistic concurrency control. Always required by request validation. The server only compares it against the stored version when the body also carries `title` or `content`; a metadata-only update is last-write-wins and the value is ignored. */
+  version: number;
+}
+
+/**
+ * Request body for creating a document.
+ */
+export interface DocumentCreateV3Type {
+  /** Title of the document. Defaults to 'Untitled' if omitted. */
+  title?: string;
+  /** Document body as a ProseMirror / TipTap JSON node tree. Markdown and HTML strings are not parsed. Defaults to an empty document when omitted. */
+  content?: object;
+  /** Arbitrary metadata (icon, cover image, settings, etc.). */
+  meta?: object;
+  /** Parent document ID. null or omitted for root-level documents. */
+  parent_id?: string | null;
+}
+
+/**
+ * One access scope on a fine-grained API token: the resource it reaches and what it may do there. A token may carry at most 100 scopes. The minting user must already have access to every base or workspace named, or the request is rejected with `400`.
+ */
+export interface ApiTokenScopeV3Type {
+  /** Scope identifier. Returned on reads; ignored on writes. */
+  id?: string;
+  /**
+   * What the scope names. `all` is account-wide: every resource the token's user can reach, present or future.
+   * @example base
+   */
+  resource_type: 'base' | 'workspace' | 'all';
+  /**
+   * ID of the base or workspace the scope grants access to. Use `*` when `resource_type` is `all`.
+   * @example p_abc123def456
+   */
+  resource_id: string;
+  /** Permission level per resource category. A category that is omitted is treated as `none`. An unknown category key is rejected with `400`. */
+  permissions?: ApiTokenPermissionsV3Type;
+}
+
+/**
+ * Permission level per resource category. A category that is omitted is treated as `none`. An unknown category key is rejected with `400`.
+ */
+export interface ApiTokenPermissionsV3Type {
+  /** Permission level for one resource category. `delete` is the top of the ladder and includes everything `write` allows. */
+  records?: ApiTokenPermissionLevelV3Type;
+  /** Permission level for one resource category. `delete` is the top of the ladder and includes everything `write` allows. */
+  tables?: ApiTokenPermissionLevelV3Type;
+  /** Permission level for one resource category. `delete` is the top of the ladder and includes everything `write` allows. */
+  fields?: ApiTokenPermissionLevelV3Type;
+  /** Permission level for one resource category. `delete` is the top of the ladder and includes everything `write` allows. */
+  views?: ApiTokenPermissionLevelV3Type;
+  /** Permission level for one resource category. `delete` is the top of the ladder and includes everything `write` allows. */
+  base?: ApiTokenPermissionLevelV3Type;
+  /** Permission level for one resource category. `delete` is the top of the ladder and includes everything `write` allows. */
+  comments?: ApiTokenPermissionLevelV3Type;
+  /** Permission level for one resource category. `delete` is the top of the ladder and includes everything `write` allows. */
+  webhooks?: ApiTokenPermissionLevelV3Type;
+  /** Permission level for one resource category. `delete` is the top of the ladder and includes everything `write` allows. */
+  users?: ApiTokenPermissionLevelV3Type;
+  /** Permission level for one resource category. `delete` is the top of the ladder and includes everything `write` allows. */
+  workflows?: ApiTokenPermissionLevelV3Type;
+  /** Permission level for one resource category. `delete` is the top of the ladder and includes everything `write` allows. */
+  agents?: ApiTokenPermissionLevelV3Type;
+  /** Permission level for one resource category. `delete` is the top of the ladder and includes everything `write` allows. */
+  scripts?: ApiTokenPermissionLevelV3Type;
+  /** Permission level for one resource category. `delete` is the top of the ladder and includes everything `write` allows. */
+  integrations?: ApiTokenPermissionLevelV3Type;
+  /** Permission level for one resource category. `delete` is the top of the ladder and includes everything `write` allows. */
+  environments?: ApiTokenPermissionLevelV3Type;
+  /** Permission level for one resource category. `delete` is the top of the ladder and includes everything `write` allows. */
+  apps?: ApiTokenPermissionLevelV3Type;
+  /** Permission level for one resource category. `delete` is the top of the ladder and includes everything `write` allows. */
+  workspaces?: ApiTokenPermissionLevelV3Type;
+}
+
+/**
+ * Permission level for one resource category. `delete` is the top of the ladder and includes everything `write` allows.
+ */
+export enum ApiTokenPermissionLevelV3Type {
+  None = 'none',
+  Read = 'read',
+  Write = 'write',
+  Delete = 'delete',
+}
+
+export type ApiTokenWithTokenV3V3Type = ApiTokenV3V3Type & {
+  /**
+   * The actual API token value. Returned only on creation — it is stored hashed and cannot be retrieved again. Fine-grained tokens are prefixed `nc_pat_`.
+   * @example nc_pat_wxAFzFO2wwOf9ozVRjragBJ7KPWMaW2OGpklGqHh
+   */
+  token: string;
+};
+
+export interface ApiTokenV3V3Type {
+  /**
+   * Token ID
+   * @example 5
+   */
+  id: number;
+  /**
+   * Token title / description
+   * @example Github Integration
+   */
+  title: string;
+  /**
+   * Token creation timestamp
+   * @format date-time
+   * @example 2025-12-30 15:17:24+00:00
+   */
+  created_at: string;
+  /**
+   * Token last update timestamp
+   * @format date-time
+   * @example 2025-12-30 15:17:24+00:00
+   */
+  updated_at: string;
+  /** Access scopes attached to the token. Present on fine-grained tokens, which is every token minted through this API on Cloud and licensed self-hosted deployments. */
+  scopes?: ApiTokenScopeV3Type[];
+  /**
+   * First 12 characters of the token value, kept for display. Fine-grained tokens only — the value itself is stored hashed and is never returned again after creation.
+   * @example nc_pat_wxAFz
+   */
+  token_prefix?: string;
+  /**
+   * Expiry timestamp, or null for a token that never expires. Always null outside Cloud and licensed self-hosted deployments.
+   * @format date-time
+   * @example 2026-12-30 15:17:24+00:00
+   */
+  expiry?: string | null;
+  /**
+   * Whether the token is currently accepted. Fine-grained tokens only.
+   * @example true
+   */
+  enabled?: boolean;
+  /**
+   * IPv4/IPv6 addresses and CIDR ranges the token is accepted from, in canonical form. Absent when the token is unrestricted.
+   * @example ["203.0.113.4","10.0.0.0/8"]
+   */
+  ip_allowlist?: string[];
+  /**
+   * Present on create / update responses when the caller's own IP is outside the allowlist just set. The write still succeeds.
+   * @example true
+   */
+  self_lockout_warning?: boolean;
+  /**
+   * The caller IP the server saw, returned with `self_lockout_warning`; IPv4-mapped IPv6 is given as plain IPv4. Behind a proxy it reflects `NC_TRUST_PROXY`: unset, it is the proxy's address.
+   * @example 203.0.113.4
+   */
+  caller_ip?: string;
+  /**
+   * Present when `caller_ip` is a private or loopback address, as it is for every caller behind a proxy when `NC_TRUST_PROXY` is unset.
+   * @example true
+   */
+  caller_ip_internal?: boolean;
+  /**
+   * When the token was last used. Absent until the token has been used; updated on a 5-second batched flush, so it lags slightly behind live use.
+   * @format date-time
+   * @example 2025-12-31 09:02:11+00:00
+   */
+  last_used_at?: string;
+}
+
+/**
+ * Widget update request body
+ */
+export interface WidgetUpdateReqV3Type {
+  /** Title of the widget. */
+  title?: string;
+  /** Description of the widget. */
+  description?: string | null;
+  /** Widget configuration. `anyOf`, not `oneOf`: the metric, text and iframe shapes constrain nothing, so they overlap every chart body by construction. */
+  options?:
+    | WidgetOptionsMetricV3Type
+    | WidgetOptionsTextV3Type
+    | WidgetOptionsIframeV3Type
+    | WidgetOptionsPieChartV3Type
+    | WidgetOptionsDonutChartV3Type
+    | WidgetOptionsBarChartV3Type
+    | WidgetOptionsLineChartV3Type
+    | WidgetOptionsScatterV3Type
+    | WidgetOptionsFunnelV3Type
+    | (WidgetOptionsMetricV3Type &
+        WidgetOptionsTextV3Type &
+        WidgetOptionsIframeV3Type &
+        WidgetOptionsPieChartV3Type &
+        WidgetOptionsDonutChartV3Type &
+        WidgetOptionsBarChartV3Type &
+        WidgetOptionsLineChartV3Type &
+        WidgetOptionsScatterV3Type &
+        WidgetOptionsFunnelV3Type);
+  /** Display order of the widget. */
+  order?: number;
+  /** Position and size of the widget on the dashboard grid. */
+  position?: {
+    /** Column position of the widget on the dashboard grid (0-indexed, left to right). e.g. 0 means the first column, 6 means starting at the 7th column. */
+    x?: number;
+    /** Row position of the widget on the dashboard grid (0-indexed, top to bottom). e.g. 0 means the first row, 4 means starting at the 5th row. */
+    y?: number;
+    /** Width of the widget in grid columns. e.g. 6 means the widget spans 6 columns (half of a 12-column grid). */
+    w?: number;
+    /** Height of the widget in grid rows. e.g. 4 means the widget spans 4 rows tall. */
+    h?: number;
+  };
+  /** Unique identifier for the associated table. */
+  table_id?: string | null;
+  /** Unique identifier for the associated view. */
+  view_id?: string | null;
+}
+
+/**
+ * Widget create request body
+ */
+export interface WidgetCreateReqV3Type {
+  /** Title of the widget. */
+  title: string;
+  /** Description of the widget. */
+  description?: string | null;
+  /** Type of the widget. `gauge`, `table` and `pivot` exist and are returned by read, but are not accepted here yet. */
+  type: 'chart' | 'metric' | 'text' | 'iframe';
+  /** Widget configuration. `anyOf`, not `oneOf`: the metric, text and iframe shapes constrain nothing, so they overlap every chart body by construction. */
+  options?:
+    | WidgetOptionsMetricV3Type
+    | WidgetOptionsTextV3Type
+    | WidgetOptionsIframeV3Type
+    | WidgetOptionsPieChartV3Type
+    | WidgetOptionsDonutChartV3Type
+    | WidgetOptionsBarChartV3Type
+    | WidgetOptionsLineChartV3Type
+    | WidgetOptionsScatterV3Type
+    | WidgetOptionsFunnelV3Type
+    | (WidgetOptionsMetricV3Type &
+        WidgetOptionsTextV3Type &
+        WidgetOptionsIframeV3Type &
+        WidgetOptionsPieChartV3Type &
+        WidgetOptionsDonutChartV3Type &
+        WidgetOptionsBarChartV3Type &
+        WidgetOptionsLineChartV3Type &
+        WidgetOptionsScatterV3Type &
+        WidgetOptionsFunnelV3Type);
+  /** Position and size of the widget on the dashboard grid. */
+  position?: {
+    /** Column position of the widget on the dashboard grid (0-indexed, left to right). e.g. 0 means the first column, 6 means starting at the 7th column. */
+    x?: number;
+    /** Row position of the widget on the dashboard grid (0-indexed, top to bottom). e.g. 0 means the first row, 4 means starting at the 5th row. */
+    y?: number;
+    /** Width of the widget in grid columns. e.g. 6 means the widget spans 6 columns (half of a 12-column grid). */
+    w?: number;
+    /** Height of the widget in grid rows. e.g. 4 means the widget spans 4 rows tall. */
+    h?: number;
+  };
+  /** Unique identifier for the associated table. */
+  table_id?: string | null;
+  /** Unique identifier for the associated view. */
+  view_id?: string | null;
+}
+
+/**
+ * Dashboard update request body
+ */
+export interface DashboardUpdateReqV3Type {
+  /** Title of the dashboard. */
+  title?: string;
+  /** Description of the dashboard. */
+  description?: string | null;
+}
+
+/**
+ * Dashboard create request body
+ */
+export interface DashboardCreateReqV3Type {
+  /** Title of the dashboard. */
+  title: string;
+  /** Description of the dashboard. */
+  description?: string | null;
+}
+
+export interface WidgetListV3Type {
+  list: WidgetReadV3Type[];
+}
+
+export interface WidgetReadV3Type {
+  /** Unique identifier for the widget. */
+  id: string;
+  /** Title of the widget. */
+  title: string;
+  /** Description of the widget. */
+  description?: string | null;
+  /** Unique identifier for the parent dashboard. */
+  dashboard_id: string;
+  /** Type of the widget. `gauge`, `table` and `pivot` widgets are returned here but cannot yet be created or updated through this API — create them in the dashboard editor. */
+  type: 'chart' | 'metric' | 'gauge' | 'table' | 'pivot' | 'text' | 'iframe';
+  /** Widget configuration. Structure depends on widget type. The branches below cover `metric`, `text`, `iframe` and `chart` with `chart_type` pie, donut, bar, line, scatter or funnel. A `gauge`, `table` or `pivot` widget, or a chart with `chart_type: treemap`, is returned with an options shape that is not modelled here yet and matches the open branch instead. */
+  options?:
+    | WidgetOptionsMetricV3Type
+    | WidgetOptionsPieChartV3Type
+    | WidgetOptionsDonutChartV3Type
+    | WidgetOptionsBarChartV3Type
+    | WidgetOptionsLineChartV3Type
+    | WidgetOptionsScatterV3Type
+    | WidgetOptionsFunnelV3Type
+    | WidgetOptionsTextV3Type
+    | WidgetOptionsIframeV3Type
+    | object
+    | (WidgetOptionsMetricV3Type &
+        WidgetOptionsPieChartV3Type &
+        WidgetOptionsDonutChartV3Type &
+        WidgetOptionsBarChartV3Type &
+        WidgetOptionsLineChartV3Type &
+        WidgetOptionsScatterV3Type &
+        WidgetOptionsFunnelV3Type &
+        WidgetOptionsTextV3Type &
+        WidgetOptionsIframeV3Type &
+        object);
+  /** Display order of the widget. */
+  order?: number | null;
+  /** Position and size of the widget on the dashboard grid. */
+  position?: {
+    /** Column position of the widget on the dashboard grid (0-indexed, left to right). e.g. 0 means the first column, 6 means starting at the 7th column. */
+    x?: number;
+    /** Row position of the widget on the dashboard grid (0-indexed, top to bottom). e.g. 0 means the first row, 4 means starting at the 5th row. */
+    y?: number;
+    /** Width of the widget in grid columns. e.g. 6 means the widget spans 6 columns (half of a 12-column grid). */
+    w?: number;
+    /** Height of the widget in grid rows. e.g. 4 means the widget spans 4 rows tall. */
+    h?: number;
+  };
+  /** Unique identifier for the associated table. */
+  table_id?: string | null;
+  /** Unique identifier for the associated view. */
+  view_id?: string | null;
+  /** Whether the widget has a configuration error. */
+  error?: boolean;
+  /**
+   * Timestamp when the widget was created.
+   * @format date-time
+   */
+  created_at: string;
+  /**
+   * Timestamp when the widget was last updated.
+   * @format date-time
+   */
+  updated_at: string;
+}
+
+/**
+ * Options for an iframe widget (type=iframe).
+ */
+export interface WidgetOptionsIframeV3Type {
+  /** URL to embed. */
+  url?: string;
+  /** Whether to allow fullscreen. */
+  allow_fullscreen?: boolean;
+}
+
+/**
+ * Options for a text widget (type=text). Formatting is nested inside appearance.
+ */
+export interface WidgetOptionsTextV3Type {
+  /** Text content (plain text or markdown). */
+  content?: string;
+  /** Text rendering mode. */
+  type?: 'markdown' | 'text';
+  appearance?: {
+    /** Text formatting options. */
+    formatting?: {
+      horizontal_align?: 'flex-start' | 'center' | 'flex-end';
+      vertical_align?: 'flex-start' | 'center' | 'flex-end';
+      bold?: boolean;
+      italic?: boolean;
+      underline?: boolean;
+      strikethrough?: boolean;
+    };
+    /** Font settings (only for type=text). */
+    font?: {
+      family?: string;
+      weight?: 100 | 200 | 300 | 400 | 500 | 600 | 700 | 800 | 900;
+      /** Font size in pixels. */
+      size?: number;
+      /** Line height multiplier. */
+      line_height?: number;
+    };
+    /** Hex color (only for type=text). */
+    color?: string;
+  };
+}
+
+/**
+ * Options for a funnel chart widget (type=chart, chart_type=funnel). One stage per option of a SingleSelect field, in the field's option order. In the widget data each stage carries `value` (0 for a stage with no records; null when its records have nothing to sum), `count`, `color` (the stage option's colour) and `conversion_from_previous` (a ratio, null for the first stage, for a `current` funnel, when either side is unknown, or when the previous value is 0 or less).
+ */
+export interface WidgetOptionsFunnelV3Type {
+  chart_type: 'funnel';
+  data_source?: 'table' | 'view' | 'filter';
+  data?: {
+    category?: {
+      /** SingleSelect field whose options are the stages. Records with an empty stage are not counted. */
+      field_id: string;
+      /** Option titles left out of the funnel, e.g. "Lost". */
+      excluded_stages?: string[];
+    };
+    value?: {
+      type: 'count' | 'summary';
+      /** Numeric field to sum. Required when type is 'summary'. */
+      field_id?: string;
+      /** Required when type is 'summary'. Only 'sum': conversion between stages needs an additive value. */
+      aggregation?: 'sum';
+    };
+    /** Which records a stage counts. 'reached' (default): records at this stage or any later one. 'current': records whose stage field holds this stage now. */
+    population?: 'current' | 'reached';
+  };
+  appearance?: {
+    size?: 'small' | 'medium' | 'large';
+    show_value_in_chart?: boolean;
+    show_conversion_in_chart?: boolean;
+    color_schema?:
+      | 'default'
+      | 'classic'
+      | 'vibrant'
+      | 'pastel'
+      | 'earth'
+      | 'monoBlue'
+      | 'custom';
+  };
+}
+
+/**
+ * Options for a scatter plot widget (type=chart, chart_type=scatter). Same data structure as bar chart.
+ */
+export interface WidgetOptionsScatterV3Type {
+  chart_type: 'scatter';
+  data_source?: 'table' | 'view' | 'filter';
+  data?: {
+    x_axis?: {
+      field_id: string;
+      sort_by?: 'x_axis' | 'y_axis';
+      order_by?: 'default' | 'asc' | 'desc';
+      include_empty_records?: boolean;
+      include_others?: boolean;
+      category_limit?: number;
+    };
+    y_axis?: {
+      start_at_zero?: boolean;
+      fields?: {
+        field_id: string;
+        aggregation: string;
+      }[];
+      group_by?: string | null;
+    };
+  };
+  appearance?: {
+    size?: 'small' | 'medium' | 'large';
+    show_count_in_legend?: boolean;
+    show_value_in_chart?: boolean;
+    legend_position?: 'top' | 'right' | 'bottom' | 'left' | 'none';
+    color_schema?:
+      | 'default'
+      | 'classic'
+      | 'vibrant'
+      | 'pastel'
+      | 'earth'
+      | 'monoBlue'
+      | 'custom';
+  };
+}
+
+/**
+ * Options for a line chart widget (type=chart, chart_type=line). Same data structure as bar chart with additional line-specific appearance options.
+ */
+export interface WidgetOptionsLineChartV3Type {
+  chart_type: 'line';
+  data_source?: 'table' | 'view' | 'filter';
+  data?: {
+    x_axis?: {
+      field_id: string;
+      sort_by?: 'x_axis' | 'y_axis';
+      order_by?: 'default' | 'asc' | 'desc';
+      include_empty_records?: boolean;
+      include_others?: boolean;
+      category_limit?: number;
+    };
+    y_axis?: {
+      start_at_zero?: boolean;
+      fields?: {
+        field_id: string;
+        aggregation: string;
+      }[];
+      group_by?: string | null;
+    };
+  };
+  appearance?: {
+    size?: 'small' | 'medium' | 'large';
+    /** Smooth curve vs straight line segments. */
+    smooth_lines?: boolean;
+    /** Show dots at data points. */
+    plot_data_points?: boolean;
+    show_count_in_legend?: boolean;
+    show_value_in_chart?: boolean;
+    legend_position?: 'top' | 'right' | 'bottom' | 'left' | 'none';
+    color_schema?:
+      | 'default'
+      | 'classic'
+      | 'vibrant'
+      | 'pastel'
+      | 'earth'
+      | 'monoBlue'
+      | 'custom';
+  };
+}
+
+/**
+ * Options for a bar chart widget (type=chart, chart_type=bar).
+ */
+export interface WidgetOptionsBarChartV3Type {
+  chart_type: 'bar';
+  data_source?: 'table' | 'view' | 'filter';
+  data?: {
+    /** X-axis (category) configuration. */
+    x_axis?: {
+      /** X-axis grouping field. */
+      field_id: string;
+      /** Sort by x-axis labels or y-axis values. */
+      sort_by?: 'x_axis' | 'y_axis';
+      order_by?: 'default' | 'asc' | 'desc';
+      include_empty_records?: boolean;
+      include_others?: boolean;
+      /** Max categories (10-50). */
+      category_limit?: number;
+    };
+    /** Y-axis (value) configuration. */
+    y_axis?: {
+      start_at_zero?: boolean;
+      /** Fields to aggregate on the y-axis. */
+      fields?: {
+        field_id: string;
+        aggregation: string;
+      }[];
+      /** Optional secondary grouping field ID. */
+      group_by?: string | null;
+    };
+  };
+  appearance?: {
+    size?: 'small' | 'medium' | 'large';
+    show_count_in_legend?: boolean;
+    show_value_in_chart?: boolean;
+    legend_position?: 'top' | 'right' | 'bottom' | 'left' | 'none';
+    color_schema?:
+      | 'default'
+      | 'classic'
+      | 'vibrant'
+      | 'pastel'
+      | 'earth'
+      | 'monoBlue'
+      | 'custom';
+  };
+}
+
+/**
+ * Options for a donut chart widget (type=chart, chart_type=donut). Same structure as pie chart.
+ */
+export interface WidgetOptionsDonutChartV3Type {
+  chart_type: 'donut';
+  data_source?: 'table' | 'view' | 'filter';
+  data?: {
+    category?: {
+      field_id: string;
+      order_by?: 'default' | 'asc' | 'desc';
+      category_limit?: number;
+      include_empty_records?: boolean;
+      include_others?: boolean;
+    };
+    value?: {
+      type: 'count' | 'summary';
+      field_id?: string;
+      aggregation?: string;
+    };
+  };
+  appearance?: {
+    size?: 'small' | 'medium' | 'large';
+    show_count_in_legend?: boolean;
+    show_percentage_on_chart?: boolean;
+    legend_position?: 'top' | 'right' | 'bottom' | 'left' | 'none';
+    color_schema?:
+      | 'default'
+      | 'classic'
+      | 'vibrant'
+      | 'pastel'
+      | 'earth'
+      | 'monoBlue'
+      | 'custom';
+    custom_color_schema?: {
+      color?: string;
+      label?: string;
+    }[];
+  };
+}
+
+/**
+ * Options for a pie chart widget (type=chart, chart_type=pie).
+ */
+export interface WidgetOptionsPieChartV3Type {
+  chart_type: 'pie';
+  data_source?: 'table' | 'view' | 'filter';
+  data?: {
+    category?: {
+      /** Column to group by. */
+      field_id: string;
+      order_by?: 'default' | 'asc' | 'desc';
+      /** Max categories (10-50). */
+      category_limit?: number;
+      include_empty_records?: boolean;
+      /** Aggregate remaining into 'Others'. */
+      include_others?: boolean;
+    };
+    value?: {
+      type: 'count' | 'summary';
+      /** Column to aggregate. Required when type is 'summary'. */
+      field_id?: string;
+      /** Aggregation function. Required when type is 'summary'. */
+      aggregation?: string;
+    };
+  };
+  appearance?: {
+    size?: 'small' | 'medium' | 'large';
+    show_count_in_legend?: boolean;
+    show_percentage_on_chart?: boolean;
+    legend_position?: 'top' | 'right' | 'bottom' | 'left' | 'none';
+    color_schema?:
+      | 'default'
+      | 'classic'
+      | 'vibrant'
+      | 'pastel'
+      | 'earth'
+      | 'monoBlue'
+      | 'custom';
+    custom_color_schema?: {
+      color?: string;
+      label?: string;
+    }[];
+  };
+}
+
+/**
+ * Options for a metric widget (type=metric).
+ */
+export interface WidgetOptionsMetricV3Type {
+  /** Data source type. */
+  data_source?: 'table' | 'view' | 'filter';
+  /** Metric aggregation configuration. */
+  metric?: {
+    /** 'count' counts all rows, 'summary' aggregates a column. */
+    type: 'count' | 'summary';
+    /** Column to aggregate. Required when type is 'summary'. */
+    field_id?: string;
+    /** Aggregation function. */
+    aggregation: 'sum' | 'avg' | 'count' | 'min' | 'max';
+  };
+  appearance?: {
+    /** Visual style variant. */
+    type?: 'default' | 'filled' | 'coloured';
+    /** Color theme. */
+    theme?:
+      | 'gray'
+      | 'red'
+      | 'green'
+      | 'yellow'
+      | 'pink'
+      | 'blue'
+      | 'orange'
+      | 'maroon'
+      | 'purple';
+  };
+}
+
+export interface DashboardDataResponseV3Type {
+  /** Map of widget IDs to their data. A widget that fails to load maps to `{ error }` instead of failing the request. */
+  widgets: Record<
+    string,
+    | object
+    | {
+        /** Why the widget's data could not be loaded. */
+        error: string;
+      }
+    | (object & {
+        /** Why the widget's data could not be loaded. */
+        error: string;
+      })
+  >;
+}
+
+export type DashboardGetResponseV3Type = DashboardListItemV3Type & {
+  /** List of widgets. Only included when the request passes `include=widgets`. */
+  widgets?: WidgetReadV3Type[];
+};
+
+export interface DashboardListV3Type {
+  list: DashboardListItemV3Type[];
+}
+
+export interface DashboardListItemV3Type {
+  /** Unique identifier for the dashboard. */
+  id: string;
+  /** Title of the dashboard. */
+  title: string;
+  /** Description of the dashboard. */
+  description?: string | null;
+  /** Unique identifier for the base. */
+  base_id: string;
+  /** Unique identifier for the workspace. */
+  workspace_id: string;
+  /**
+   * Timestamp when the dashboard was created.
+   * @format date-time
+   */
+  created_at: string;
+  /**
+   * Timestamp when the dashboard was last updated.
+   * @format date-time
+   */
+  updated_at: string;
+  /** User ID of the dashboard creator. */
+  created_by?: string;
+}
+
+/**
+ * Script with additional info
+ */
+export interface ScriptGetResponseV3Type {
+  /** Unique identifier for the script */
+  id: string;
+  /** Title of the script. */
+  title: string;
+  /** Description of the script. */
+  description?: string | null;
+  /** Script content. */
+  script: string;
+  /** Configuration for the script. */
+  config?: object;
+  /** Metadata of the script. */
+  meta?: object;
+  /** Unique identifier for the base */
+  base_id: string;
+  /** Unique identifier for the workspace */
+  workspace_id: string;
+  /**
+   * Timestamp when the script was created
+   * @format date-time
+   */
+  created_at: string;
+  /**
+   * Timestamp when the script was last updated
+   * @format date-time
+   */
+  updated_at: string;
+}
+
+/**
+ * Script update request body
+ */
+export interface ScriptUpdateReqV3Type {
+  /** Title of the script. */
+  title?: string;
+  /** Description of the script. */
+  description?: string | null;
+  /** Script content. */
+  script?: string;
+  /** Configuration for the script. */
+  config?: object;
+  /** Metadata for the script. */
+  meta?: object;
+}
+
+/**
+ * Script create request body
+ */
+export interface ScriptCreateReqV3Type {
+  /** Title of the script. */
+  title: string;
+  /** Description of the script. */
+  description?: string | null;
+  /** Script content. */
+  script?: string;
+  /** Configuration for the script. */
+  config?: object;
+  /** Metadata for the script. */
+  meta?: object;
+}
+
+export interface ScriptListV3Type {
+  list: {
+    /** Unique identifier for the script. */
+    id: string;
+    /** Title of the script. */
+    title: string;
+    /** Description of the script. */
+    description?: string | null;
+    /** Unique identifier for the base to which this script belongs to. */
+    base_id: string;
+    /** Unique identifier for the workspace to which this base belongs to. */
+    workspace_id: string;
+  }[];
+}
+
+export interface PermissionSetV3Type {
+  /** What the grant is attached to. */
+  entity: 'table' | 'field';
+  /** Table ID for entity `table`, field ID for entity `field`. */
+  entity_id: string;
+  /** `TABLE_*` keys attach to a table, `RECORD_FIELD_EDIT` to a field. `TABLE_DATA_DOWNLOAD` controls CSV, Excel and JSON downloads; with no grant, every base member can download. */
+  permission:
+    | 'TABLE_VISIBILITY'
+    | 'TABLE_RECORD_ADD'
+    | 'TABLE_RECORD_DELETE'
+    | 'TABLE_DATA_DOWNLOAD'
+    | 'RECORD_FIELD_EDIT';
+  /** `role`: a minimum base role. `user`: only the listed subjects. `nobody`: no one. */
+  granted_type: 'role' | 'user' | 'nobody';
+  /** Minimum role. Required with `granted_type` `role` and rejected otherwise. To restrict to owners, use `granted_type` `user`. */
+  granted_role?: 'creator' | 'editor';
+  /** Users and teams allowed. Required (non-empty) with `granted_type` `user`, rejected otherwise. Give each by `id`, or a user by `email`. */
+  subjects?: {
+    type: 'user' | 'team';
+    id?: string;
+    /** @format email */
+    email?: string;
+    /** Team subjects only: whether the grant covers just that team or its sub-teams too. */
+    hierarchy_scope?: 'self_only' | 'self_and_descendants';
+  }[];
+  /** Also enforce for automations. */
+  enforce_for_automation?: boolean;
+  /** Also enforce for form submissions. */
+  enforce_for_form?: boolean;
+}
+
+export interface PermissionListV3Type {
+  list: PermissionV3Type[];
+}
+
+export interface PermissionV3Type {
+  /** Unique identifier for the grant. */
+  id?: string;
+  /** What the grant is attached to. */
+  entity?: 'table' | 'field';
+  /** Table ID or field ID. */
+  entity_id?: string;
+  /** `TABLE_*` keys attach to a table, `RECORD_FIELD_EDIT` to a field. `TABLE_DATA_DOWNLOAD` controls CSV, Excel and JSON downloads; with no grant, every base member can download. */
+  permission?:
+    | 'TABLE_VISIBILITY'
+    | 'TABLE_RECORD_ADD'
+    | 'TABLE_RECORD_DELETE'
+    | 'TABLE_DATA_DOWNLOAD'
+    | 'RECORD_FIELD_EDIT';
+  /** `role`: a minimum base role. `user`: only the listed subjects. `nobody`: no one. */
+  granted_type?: 'role' | 'user' | 'nobody';
+  /** Minimum role for a role grant, else null. */
+  granted_role?: string | null;
+  subjects?: {
+    type?: 'user' | 'team' | 'appTeam' | 'agent';
+    id?: string;
+    /** Team subjects only: whether the grant covers just that team or its sub-teams too. */
+    hierarchy_scope?: 'self_only' | 'self_and_descendants';
+  }[];
+  enforce_for_automation?: boolean;
+  enforce_for_form?: boolean;
+  created_by?: string;
+}
+
+/**
+ * Bulk delete base team requests for v3 API
+ */
+export interface BaseTeamDeleteBulkV3Type {
+  /**
+   * Array of teams to remove from base
+   * @example [{"team_id":"team123"},{"team_id":"team456"}]
+   */
+  teams: BaseTeamDeleteV3Type[];
+}
+
+/**
+ * Delete base team request for v3 API
+ */
+export interface BaseTeamDeleteV3Type {
+  /**
+   * Team ID to remove from base
+   * @example team123
+   */
+  team_id: string;
+}
+
+/**
+ * Update base team request for v3 API
+ */
+export interface BaseTeamUpdateV3Type {
+  /**
+   * Team ID to update in base
+   * @example team123
+   */
+  team_id: string;
+  /**
+   * New base role for the team (creator or lower only). app-user is the base standing of an app-attached team.
+   * @example viewer
+   */
+  base_role:
+    | 'creator'
+    | 'editor'
+    | 'viewer'
+    | 'commenter'
+    | 'app-user'
+    | 'no-access';
+}
+
+/**
+ * Bulk create base team requests for v3 API
+ */
+export interface BaseTeamCreateBulkV3Type {
+  /**
+   * Array of teams to add to base
+   * @example [{"team_id":"team123","base_role":"editor"},{"team_id":"team456","base_role":"viewer"}]
+   */
+  teams: BaseTeamCreateV3Type[];
+}
+
+/**
+ * Create base team request for v3 API
+ */
+export interface BaseTeamCreateV3Type {
+  /**
+   * Team ID to add to base
+   * @example team123
+   */
+  team_id: string;
+  /**
+   * Base role to assign to the team (creator or lower only). app-user is the base standing of an app-attached team.
+   * @example editor
+   */
+  base_role:
+    | 'creator'
+    | 'editor'
+    | 'viewer'
+    | 'commenter'
+    | 'app-user'
+    | 'no-access';
+}
+
+/**
+ * Bulk delete workspace team requests for v3 API
+ */
+export interface WorkspaceTeamDeleteBulkV3Type {
+  /**
+   * Array of teams to remove from workspace
+   * @example [{"team_id":"team123"},{"team_id":"team456"}]
+   */
+  teams: WorkspaceTeamDeleteV3Type[];
+}
+
+/**
+ * Delete workspace team request for v3 API
+ */
+export interface WorkspaceTeamDeleteV3Type {
+  /**
+   * Team ID to remove from workspace
+   * @example team123
+   */
+  team_id: string;
+}
+
+/**
+ * Update workspace team request for v3 API
+ */
+export interface WorkspaceTeamUpdateV3Type {
+  /**
+   * Team ID to update in workspace
+   * @example team123
+   */
+  team_id: string;
+  /**
+   * New workspace role for the team (creator or lower only)
+   * @example workspace-level-viewer
+   */
+  workspace_role:
+    | 'workspace-level-creator'
+    | 'workspace-level-editor'
+    | 'workspace-level-viewer'
+    | 'workspace-level-commenter'
+    | 'workspace-level-no-access';
+}
+
+/**
+ * Bulk create workspace team requests for v3 API
+ */
+export interface WorkspaceTeamCreateBulkV3Type {
+  /**
+   * Array of teams to add to workspace
+   * @example [{"team_id":"team123","workspace_role":"workspace-level-editor"},{"team_id":"team456","workspace_role":"workspace-level-viewer"}]
+   */
+  teams: WorkspaceTeamCreateV3Type[];
+}
+
+/**
+ * Create workspace team request for v3 API
+ */
+export interface WorkspaceTeamCreateV3Type {
+  /**
+   * Team ID to add to workspace
+   * @example team123
+   */
+  team_id: string;
+  /**
+   * Workspace role to assign to the team (creator or lower only)
+   * @example workspace-level-editor
+   */
+  workspace_role:
+    | 'workspace-level-creator'
+    | 'workspace-level-editor'
+    | 'workspace-level-viewer'
+    | 'workspace-level-commenter'
+    | 'workspace-level-no-access';
+}
+
+/**
+ * Workspace role as reported on a member read. A superset of `WorkspaceRoles`: `workspace-level-inherit` means the role is inherited from the organization rather than set on the workspace. It cannot be assigned — it is never valid in a request body.
+ */
+export enum WorkspaceRolesResponseV3Type {
+  WorkspaceLevelOwner = 'workspace-level-owner',
+  WorkspaceLevelCreator = 'workspace-level-creator',
+  WorkspaceLevelEditor = 'workspace-level-editor',
+  WorkspaceLevelViewer = 'workspace-level-viewer',
+  WorkspaceLevelCommenter = 'workspace-level-commenter',
+  WorkspaceLevelNoAccess = 'workspace-level-no-access',
+  WorkspaceLevelInherit = 'workspace-level-inherit',
+}
+
+/**
+ * Workspace roles for the user. These are the values accepted when granting a role.
  */
 export enum WorkspaceRolesV3Type {
   WorkspaceLevelOwner = 'workspace-level-owner',
@@ -19,6 +1915,417 @@ export enum WorkspaceRolesV3Type {
   WorkspaceLevelViewer = 'workspace-level-viewer',
   WorkspaceLevelCommenter = 'workspace-level-commenter',
   WorkspaceLevelNoAccess = 'workspace-level-no-access',
+}
+
+/**
+ * Team user relationship
+ */
+export interface TeamUserV3Type {
+  /** Team ID */
+  fk_team_id: string;
+  /** User ID */
+  fk_user_id: string;
+  /** Whether user is team owner */
+  is_owner: boolean;
+  /**
+   * Creation timestamp
+   * @format date-time
+   */
+  created_at?: string;
+  /**
+   * Last update timestamp
+   * @format date-time
+   */
+  updated_at?: string;
+}
+
+/**
+ * Update team members request for v3 API
+ */
+export interface TeamMembersUpdateV3ReqV3Type {
+  /**
+   * User ID to update
+   * @example user123
+   */
+  user_id: string;
+  /**
+   * New team role
+   * @example member
+   */
+  team_role: 'member' | 'owner';
+}
+
+/**
+ * Remove team members request for v3 API
+ */
+export interface TeamMembersRemoveV3ReqV3Type {
+  /**
+   * User ID to remove
+   * @example user123
+   */
+  user_id: string;
+}
+
+/**
+ * Add team members request for v3 API
+ */
+export interface TeamMembersAddV3ReqV3Type {
+  /**
+   * User ID to add
+   * @example xxxx
+   */
+  user_id: string;
+  /**
+   * Team role to assign
+   * @example member
+   */
+  team_role: 'member' | 'owner';
+}
+
+/**
+ * Team member response for v3 API
+ */
+export interface TeamMemberV3ResponseV3Type {
+  /**
+   * User email address
+   * @format email
+   * @example user@nocodb.com
+   */
+  user_email: string;
+  /**
+   * User ID
+   * @example id
+   */
+  user_id: string;
+  /**
+   * Team role
+   * @example member
+   */
+  team_role: 'member' | 'owner';
+}
+
+/**
+ * Team member information for v3 API
+ */
+export interface TeamMemberV3V3Type {
+  /**
+   * User ID
+   * @example xxxx
+   */
+  user_id: string;
+  /**
+   * Team role
+   * @example member
+   */
+  team_role: 'member' | 'owner';
+}
+
+/**
+ * A team member inherited from an ancestor team
+ */
+export interface InheritedTeamMemberV3V3Type {
+  /**
+   * Member email address
+   * @example user@example.com
+   */
+  user_email: string;
+  /**
+   * Member user ID
+   * @example usr_xxxx
+   */
+  user_id: string;
+  /**
+   * Member role in the ancestor team
+   * @example member
+   */
+  team_role: 'owner' | 'member';
+  /**
+   * ID of the ancestor team this member is inherited from
+   * @example tm_xxxx
+   */
+  inherited_from_team_id: string;
+  /**
+   * Title of the ancestor team this member is inherited from
+   * @example Engineering
+   */
+  inherited_from_team_title: string;
+}
+
+/**
+ * Detailed team information for v3 API
+ */
+export interface TeamDetailV3V3Type {
+  /**
+   * Team name
+   * @example Design Team
+   */
+  title: string;
+  /**
+   * Team icon (emoji or icon identifier)
+   * @example 🎨
+   */
+  icon?: string | null;
+  /**
+   * Team icon type
+   * @example EMOJI
+   */
+  icon_type?: 'EMOJI' | 'ICON' | null;
+  /**
+   * Team badge color (hex code)
+   * @example #FF5733
+   */
+  badge_color?: string;
+  /** Team members */
+  members: TeamMemberV3ResponseV3Type[];
+  /** Members inherited from ancestor teams */
+  inherited_members?: InheritedTeamMemberV3V3Type[];
+}
+
+/**
+ * Environment update request for v3 API. Only `title`, `description`, `color` and `order` are editable — the `key` slug is frozen at create time and renaming the title never re-derives it. The built-in environments (`production` / `staging`) cannot be updated.
+ */
+export interface EnvironmentUpdateV3ReqV3Type {
+  /**
+   * New environment name. The `key` slug is NOT re-derived on rename.
+   * @example QA Renamed
+   */
+  title?: string;
+  /**
+   * Optional description shown on the environment card / editor
+   * @example Pre-release verification
+   */
+  description?: string;
+  /**
+   * Solid color (hex) used for the environment’s dot / badge
+   * @example #c2410c
+   */
+  color?: string;
+  /**
+   * Display position among environments. Write-only — it is persisted but is not returned on any environment response.
+   * @example 1
+   */
+  order?: number;
+}
+
+/**
+ * Environment creation request for v3 API. Creates a CUSTOM environment — the built-in `production` and `staging` environments always exist and cannot be created. The stable `key` slug is auto-derived from the title server-side; clients never send a key.
+ */
+export interface EnvironmentCreateV3ReqV3Type {
+  /**
+   * Environment name. Must contain at least one letter or number, must not collide with a built-in environment name (Production / Staging), and must derive to a key not already in use in the scope.
+   * @example QA
+   */
+  title: string;
+  /**
+   * Optional description shown on the environment card / editor
+   * @example Pre-release verification
+   */
+  description?: string;
+  /**
+   * Solid color (hex) used for the environment’s dot / badge
+   * @example #6A7184
+   */
+  color?: string;
+  /**
+   * Display position among environments; defaults to the end of the list. Write-only — it is persisted but is not returned on any environment response.
+   * @example 1
+   */
+  order?: number;
+}
+
+/**
+ * Environment for v3 API — a named stage (production / staging / custom) that resolves per-environment integration configuration. The built-in `production` and `staging` environments are virtual: they exist for every workspace and organization without a stored row, are locked, and use their reserved key as `id`.
+ */
+export interface EnvironmentV3V3Type {
+  /**
+   * Environment ID. Custom environments use a generated ID; the built-in environments use their reserved key (`production` / `staging`).
+   * @example envabc12345
+   */
+  id: string;
+  /**
+   * Stable slug auto-derived from the title at create time and frozen thereafter — renaming the title never changes it. Used to reference the environment.
+   * @example qa
+   */
+  key: string;
+  /**
+   * Human-readable environment name
+   * @example QA
+   */
+  title: string;
+  /**
+   * Optional description shown on the environment card / editor
+   * @example Pre-release verification
+   */
+  description?: string | null;
+  /**
+   * Solid color (hex) used for the environment’s dot / badge
+   * @example #6A7184
+   */
+  color?: string | null;
+  /** True only for the built-in `production` environment — the fallback whose configuration is the integration’s own config. */
+  is_default: boolean;
+  /** True for the built-in environments (`production` / `staging`) — they cannot be renamed or deleted. */
+  is_locked: boolean;
+  /**
+   * Present on workspace-scoped custom environments. At most one of `workspace_id` / `org_id` is set; both are absent on the virtual built-in environments.
+   * @example w6dw3fo0
+   */
+  workspace_id?: string;
+  /**
+   * Present on organization-scoped environments, which are shared by all of the organization’s workspaces.
+   * @example org123
+   */
+  org_id?: string;
+  /**
+   * Creation timestamp (absent on the virtual built-in environments)
+   * @format date-time
+   */
+  created_at?: string;
+  /**
+   * Last update timestamp (absent on the virtual built-in environments)
+   * @format date-time
+   */
+  updated_at?: string;
+  /**
+   * ID of the user who created the environment (absent on the virtual built-in environments)
+   * @example usr1234567
+   */
+  created_by?: string;
+}
+
+/**
+ * Team update request for v3 API
+ */
+export interface TeamUpdateV3ReqV3Type {
+  /**
+   * Updated team name
+   * @example Updated Team Name
+   */
+  title?: string;
+  /**
+   * Updated team icon (emoji or icon identifier)
+   * @example 🛠️
+   */
+  icon?: string | null;
+  /**
+   * Team icon type
+   * @example EMOJI
+   */
+  icon_type?: 'EMOJI' | 'ICON' | null;
+  /**
+   * Updated team badge color (hex code)
+   * @pattern ^#[0-9A-Fa-f]{6}$
+   * @example #00AEEF
+   */
+  badge_color?: string;
+}
+
+/**
+ * Team creation request for v3 API
+ */
+export interface TeamCreateV3ReqV3Type {
+  /**
+   * Team name
+   * @example Design Team
+   */
+  title: string;
+  /**
+   * Team icon (emoji or icon identifier)
+   * @example 🎨
+   */
+  icon?: string | null;
+  /**
+   * Team icon type
+   * @example EMOJI
+   */
+  icon_type?: 'EMOJI' | 'ICON' | null;
+  /**
+   * Team badge color (hex code)
+   * @pattern ^#[0-9A-Fa-f]{6}$
+   * @example #FF5733
+   */
+  badge_color?: string;
+  /** Initial team members */
+  members?: TeamMemberV3V3Type[];
+  /**
+   * Parent team ID. Null or omitted = root team.
+   * @example tmd_abc123
+   */
+  parent_team_id?: string | null;
+}
+
+/**
+ * Team information for v3 API
+ */
+export interface TeamV3V3Type {
+  /**
+   * Unique team identifier
+   * @example t12345
+   */
+  id: string;
+  /**
+   * Team name
+   * @example Design Team
+   */
+  title: string;
+  /**
+   * Team icon (emoji or icon identifier)
+   * @example 🎨
+   */
+  icon?: string | null;
+  /**
+   * Team icon type
+   * @example EMOJI
+   */
+  icon_type?: 'EMOJI' | 'ICON' | null;
+  /**
+   * Team badge color (hex code)
+   * @pattern ^#[0-9A-Fa-f]{6}$
+   * @example #FF5733
+   */
+  badge_color?: string;
+  /**
+   * Number of team members
+   * @example 10
+   */
+  members_count: number;
+  /**
+   * Number of team managers
+   * @example 2
+   */
+  managers_count?: number;
+  /** Organization ID (for Cloud Enterprise) */
+  fk_org_id?: string;
+  /** Workspace ID (for other plans) */
+  fk_workspace_id?: string;
+  /**
+   * Team creation timestamp
+   * @format date-time
+   */
+  created_at?: string;
+  /**
+   * Team last update timestamp
+   * @format date-time
+   */
+  updated_at?: string;
+  /** Parent team ID. Null = root team. */
+  fk_parent_team_id?: string | null;
+  /**
+   * Depth in the team tree. Root teams have depth 0.
+   * @example 1
+   */
+  depth?: number;
+  /**
+   * Materialized path for efficient ancestor/descendant queries.
+   * @example /eng/fe/web
+   */
+  path?: string;
+  /** Whether the requesting user is a member of this team. */
+  is_member?: boolean;
+  /** Whether the team is provisioned by SCIM from an identity provider. */
+  scim_managed?: boolean;
+  /** List of user IDs who are owners/managers of this team. */
+  managers?: string[];
 }
 
 /**
@@ -82,7 +2389,7 @@ export interface WorkspaceUserV3Type {
    */
   updated_at: string;
   /** Role assigned to the user in the workspace */
-  workspace_role: WorkspaceRolesV3Type;
+  workspace_role: WorkspaceRolesResponseV3Type;
 }
 
 /**
@@ -107,7 +2414,7 @@ export interface WorkspaceMemberV3Type {
    */
   updated_at: string;
   /** Role assigned to the user in the workspace */
-  workspace_role: WorkspaceRolesV3Type;
+  workspace_role: WorkspaceRolesResponseV3Type;
 }
 
 /**
@@ -119,6 +2426,54 @@ export type WorkspaceWithMembersV3Type = WorkspaceV3Type & {
     workspace_members: WorkspaceMemberV3Type[];
   };
 };
+
+/**
+ * Workspace list response
+ */
+export interface WorkspaceV3ListResponseV3Type {
+  /** List of workspaces */
+  list: WorkspaceV3V3Type[];
+}
+
+/**
+ * Workspace update request
+ */
+export interface WorkspaceV3UpdateV3Type {
+  /** Title of the workspace */
+  title: string;
+}
+
+/**
+ * Workspace creation request
+ */
+export interface WorkspaceV3CreateV3Type {
+  /** Title of the workspace */
+  title: string;
+  /** Organization identifier (required for cloud, absent for on-prem EE) */
+  org_id?: string;
+}
+
+/**
+ * Workspace V3 information with meta data
+ */
+export interface WorkspaceV3V3Type {
+  /** Unique identifier for the workspace */
+  id: string;
+  /** Title of the workspace */
+  title: string;
+  /** Organization identifier (required for cloud, absent for on-prem EE) */
+  org_id?: string;
+  /**
+   * Timestamp when the workspace was created
+   * @format date-time
+   */
+  created_at: string;
+  /**
+   * Timestamp when the workspace was last updated
+   * @format date-time
+   */
+  updated_at: string;
+}
 
 /**
  * Basic workspace information
@@ -141,7 +2496,21 @@ export interface WorkspaceV3Type {
 }
 
 /**
- * Base roles for the user.
+ * Base role as reported on a member read. A superset of `BaseRoles`: `inherit` means the role comes from the workspace rather than the base, and `app-user` is an external app-only collaborator with no ambient base access. Neither can be assigned — they are never valid in a request body.
+ */
+export enum BaseRolesResponseV3Type {
+  Owner = 'owner',
+  Creator = 'creator',
+  Editor = 'editor',
+  Viewer = 'viewer',
+  Commenter = 'commenter',
+  NoAccess = 'no-access',
+  Inherit = 'inherit',
+  AppUser = 'app-user',
+}
+
+/**
+ * Base roles for the user. These are the values accepted when granting a role.
  */
 export enum BaseRolesV3Type {
   Owner = 'owner',
@@ -150,20 +2519,6 @@ export enum BaseRolesV3Type {
   Viewer = 'viewer',
   Commenter = 'commenter',
   NoAccess = 'no-access',
-}
-
-/**
- * Model for Paginated
- */
-export interface PaginatedV3Type {
-  /** URL to access next page */
-  next?: string;
-  /** URL to access previous page */
-  prev?: string;
-  /** URL to access current page data with next set of nested fields data */
-  nestedNext?: string;
-  /** URL to access current page data with previous set of nested fields data */
-  nestedPrev?: string;
 }
 
 /**
@@ -178,6 +2533,10 @@ export interface DataNestedListResponseV3V3Type {
   next?: string | null;
   /** Pagination token for previous page */
   prev?: string | null;
+  /** Nested pagination token for next page */
+  nestedNext?: string | null;
+  /** Nested pagination token for previous page */
+  nestedPrev?: string | null;
 }
 
 /**
@@ -201,9 +2560,13 @@ export interface DataUpdateResponseV3V3Type {
   records: {
     /** Updated record identifier */
     id: string | number;
-    /** Record fields data (excluding primary key). Undefined when empty. */
+    /** Record fields data, excluding the primary key. Always present; an empty object when the record has no other fields. */
     fields?: Record<string, any>;
   }[];
+  /** Present when part of the write was not applied, e.g. computed fields named in the payload. */
+  warnings?: string[];
+  /** Titles of computed fields (Formula, Lookup, Rollup, ...) named in the payload. Their values are calculated, so they were not written. */
+  ignored_fields?: string[];
 }
 
 /**
@@ -212,6 +2575,26 @@ export interface DataUpdateResponseV3V3Type {
 export interface DataInsertResponseV3V3Type {
   /** Array of created records */
   records: DataRecordV3V3Type[];
+  /** Present when part of the write was not applied, e.g. computed fields named in the payload. */
+  warnings?: string[];
+  /** Titles of computed fields (Formula, Lookup, Rollup, ...) named in the payload. Their values are calculated, so they were not written. */
+  ignored_fields?: string[];
+}
+
+/**
+ * A conditional write's `expected` values no longer match.
+ */
+export interface RecordConflictErrorV3V3Type {
+  error?: 'ERR_RECORD_CONFLICT';
+  message?: string;
+  details?: {
+    records?: {
+      id: string | number;
+      /** The record's current values; absent when the caller can no longer read the record. */
+      fields?: Record<string, any>;
+      mismatched: string[];
+    }[];
+  };
 }
 
 /**
@@ -220,6 +2603,8 @@ export interface DataInsertResponseV3V3Type {
 export interface DataDeleteRequestV3V3Type {
   /** Record identifier */
   id: string | number;
+  /** Delete only if the record still holds these values, checked by the server under a row lock in the same transaction; otherwise nothing is written and the call answers 409. Keys are field names or ids, values are compared for equality as a read returns them (`null` or `[]` means empty). Fields stored on the record can be named (text, number, select, checkbox, date, JSON and user fields, plus `CreatedAt`/`UpdatedAt` — the record's `UpdatedAt` serves as its version, `null` until its first update; MySQL, SQL Server and Oracle store it to the second, so it is refused there); any of them also takes `{ "blank": true }` or `{ "notblank": true }`, named like the filter operators. A link field takes only `{ "blank": true }` (no linked records, e.g. link a many-to-one field only while it is empty) or `{ "notblank": true }`. A link condition holds against other conditional writes to the record; a plain link write (the links endpoint) to a has-many or many-to-many field doesn't wait for it. In a bulk call every condition must hold, or no record is written. */
+  expected?: Record<string, any>;
 }
 
 /**
@@ -230,6 +2615,8 @@ export interface DataUpdateRequestV3V3Type {
   id: string | number;
   /** Record fields data to update */
   fields: Record<string, any>;
+  /** Update only if the record still holds these values, checked by the server under a row lock in the same transaction; otherwise nothing is written and the call answers 409. Keys are field names or ids, values are compared for equality as a read returns them (`null` or `[]` means empty). Fields stored on the record can be named (text, number, select, checkbox, date, JSON and user fields, plus `CreatedAt`/`UpdatedAt` — the record's `UpdatedAt` serves as its version, `null` until its first update; MySQL, SQL Server and Oracle store it to the second, so it is refused there); any of them also takes `{ "blank": true }` or `{ "notblank": true }`, named like the filter operators. A link field takes only `{ "blank": true }` (no linked records, e.g. link a many-to-one field only while it is empty) or `{ "notblank": true }`. To link records only while no other record has them (has-many, one-to-one), update them from the other table: set their link field back to this record with `{ "blank": true }` on it in `expected`. A link condition holds against other conditional writes to the record; a plain link write (the links endpoint) to a has-many or many-to-many field doesn't wait for it. Link conditions are refused on an update to a SQLite database, where links are written after the check. In a bulk call every condition must hold, or no record is written. */
+  expected?: Record<string, any>;
 }
 
 /**
@@ -267,8 +2654,12 @@ export type DataRecordWithDeletedV3V3Type = DataRecordV3V3Type & {
 export interface DataRecordV3V3Type {
   /** Record identifier (primary key value) */
   id: string | number;
-  /** Record fields data (excluding primary key). Undefined when empty. */
+  /** Individual primary key field values as object */
+  id_fields?: Record<string, any>;
+  /** Record fields data, excluding the primary key. Always present; an empty object when the record has no other fields. */
   fields?: Record<string, any>;
+  /** Fields whose value could not be computed because the field is broken (e.g. a lookup through a deleted link). Their value in `fields` is null. */
+  field_errors?: string[];
 }
 
 export interface SortListResponseV3Type {
@@ -282,6 +2673,55 @@ export type FilterUpdateV3Type = {
 
 export type FilterCreateV3Type = FilterV3Type | FilterGroupLevel1V3Type;
 
+export type FilterCreateUpdateResponseV3Type =
+  | FilterResponseV3Type
+  | FilterGroupResponseV3Type;
+
+/**
+ * A filter group as returned by the API. Nested filters are `FilterResponse`, so their `value` is always a string (or `null`).
+ */
+export interface FilterGroupResponseV3Type {
+  /** Unique identifier for the group. */
+  id: string;
+  /** Parent ID of this filter-group. */
+  parent_id?: string;
+  /** Logical operator for combining filters in the group. */
+  group_operator: 'AND' | 'OR';
+  /** Whether the group is switched on. A switched-off group is skipped only when the plan includes toggle filters; otherwise it is still applied. Returned on reads; ignored on create, update and replace, so a recreated group comes back switched on. */
+  enabled?: boolean;
+  /** Nested filters or filter groups. */
+  filters: (
+    | FilterResponseV3Type
+    | FilterGroupResponseV3Type
+    | (FilterResponseV3Type & FilterGroupResponseV3Type)
+  )[];
+}
+
+/**
+ * A filter as returned by the API. Same shape as `Filter`, except that `value` always comes back as a string (or `null`).
+ */
+export interface FilterResponseV3Type {
+  /** Unique identifier for the filter. */
+  id?: string;
+  /** Parent ID of the filter, specifying this filters group association. Defaults to **root**. */
+  parent_id?: string;
+  /** Field ID to which this filter applies. */
+  field_id: string;
+  /** Primary comparison operator (e.g., eq, gt, lt). */
+  operator: string;
+  /** Secondary comparison operator (if applicable). */
+  sub_operator?: string | null;
+  /** Value for comparison, always returned as a string: a filter created with `100` reads back as `"100"`, and `true` as `"true"`. */
+  value?: string | null;
+  /** Whether the filter is switched on. A switched-off filter is skipped only when the plan includes toggle filters; otherwise it is still applied. Returned on reads; ignored on create, update and replace, so a recreated filter comes back switched on. */
+  enabled?: boolean;
+  /**
+   * IANA time zone (e.g. `Asia/Kolkata`) used to evaluate date and date-time conditions such as `today` or `exactDate`. When the filter has none, the field's display time zone is used, then the request's `whereTz` query parameter, then UTC. An unknown zone is rejected. On create, a date filter that omits it stores the request's `whereTz` when the field has no time zone of its own; `null` stores no zone. Send `null` on update to clear it.
+   * @example Asia/Kolkata
+   */
+  timezone?: string | null;
+}
+
 export interface FilterGroupV3Type {
   /** Unique identifier for the group. */
   id: string;
@@ -289,6 +2729,8 @@ export interface FilterGroupV3Type {
   parent_id?: string;
   /** Logical operator for combining filters in the group. */
   group_operator: 'AND' | 'OR';
+  /** Whether the group is switched on. A switched-off group is skipped only when the plan includes toggle filters; otherwise it is still applied. Returned on reads; ignored on create, update and replace, so a recreated group comes back switched on. */
+  enabled?: boolean;
   /** Nested filters or filter groups. */
   filters: (
     | FilterV3Type
@@ -319,8 +2761,8 @@ export interface FilterGroupLevel3V3Type {
 }
 
 export interface FilterListResponseV3Type {
-  /** List of filter groups. Initial set of filters are mapped to a default group with group-id set to **root**. */
-  list: FilterGroupV3Type[];
+  /** The view's filters, nested under a single root group whose `id` is **root**. Despite the name this is one group object, not an array. Omitted when the view has no filters. */
+  list?: FilterGroupResponseV3Type;
 }
 
 export interface FilterV3Type {
@@ -334,10 +2776,20 @@ export interface FilterV3Type {
   operator: string;
   /** Secondary comparison operator (if applicable). */
   sub_operator?: string | null;
-  /** Value for comparison. */
-  value: string | number | boolean | null;
+  /** Value for comparison. Numbers and booleans are accepted, but stored and returned as strings (see `FilterResponse`). */
+  value?: string | number | boolean | null;
+  /** Whether the filter is switched on. A switched-off filter is skipped only when the plan includes toggle filters; otherwise it is still applied. Returned on reads; ignored on create, update and replace, so a recreated filter comes back switched on. */
+  enabled?: boolean;
+  /**
+   * IANA time zone (e.g. `Asia/Kolkata`) used to evaluate date and date-time conditions such as `today` or `exactDate`. When the filter has none, the field's display time zone is used, then the request's `whereTz` query parameter, then UTC. An unknown zone is rejected. On create, a date filter that omits it stores the request's `whereTz` when the field has no time zone of its own; `null` stores no zone. Send `null` on update to clear it.
+   * @example Asia/Kolkata
+   */
+  timezone?: string | null;
 }
 
+/**
+ * The type-specific half of the body. `anyOf`, not `oneOf`: PATCH is partial, so a body that omits `type` constrains none of these branches.
+ */
 export type FieldUpdateV3Type = FieldBaseV3Type &
   (
     | {
@@ -357,7 +2809,7 @@ export type FieldUpdateV3Type = FieldBaseV3Type &
       }
     | {
         type?: 'Currency';
-        /** Currency settings for this column. Locale defaults to `en-US` and currency code defaults to `USD` */
+        /** Currency settings for this column. `currency_locale` defaults to `en-US` and `currency_code` defaults to `USD` */
         options?: FieldOptionsCurrencyV3Type;
       }
     | {
@@ -402,13 +2854,154 @@ export type FieldUpdateV3Type = FieldBaseV3Type &
       }
     | {
         type?: 'Links';
+        /** Creates a relation between two tables, stored with field type `Links`. `LinkToAnotherRecord` accepts the same options and creates the same kind of relation; for `relation_type: oo` the choice decides the underlying implementation (`Links` the foreign-key form, `LinkToAnotherRecord` the junction-table form). Neither type is deprecated. */
         options?: FieldOptionsLinksV3Type;
       }
     | {
         type?: 'LinkToAnotherRecord';
+        /** Creates a relation between two tables, stored with field type `LinkToAnotherRecord`. `Links` accepts the same options and creates the same kind of relation; for `relation_type: oo` the choice decides the underlying implementation (`Links` the foreign-key form, `LinkToAnotherRecord` the junction-table form). Neither type is deprecated. */
         options?: FieldOptionsLinkToAnotherRecordV3Type;
       }
+    | {
+        type?: 'Rollup';
+        /** Plain rollups take no `display_type`. Numeric formatting is `precision` and `separator`; currency and percent come from the rolled-up field (a Currency or Percent field, or the `display_type` of a Formula or Lookup it reads). A formula rollup (`rollup_function` `formula`) can instead set `display_type` and `display_column_meta` to render its result as another field type. */
+        options?: FieldOptionsRollupV3Type;
+      }
+    | {
+        type?: 'Button';
+        options?: FieldOptionsButtonV3Type;
+      }
+    | {
+        type?: 'Attachment';
+        options?: FieldOptionsAttachmentV3Type;
+      }
+    | {
+        type?: 'QrCode';
+        options?: FieldOptionsQrCodeV3Type;
+      }
+    | {
+        type?: 'CreatedTime' | 'LastModifiedTime';
+        options?: FieldOptionsDateTimeV3Type;
+      }
+    | {
+        type?: 'CreatedBy';
+        options?: FieldOptionsCreatedByV3Type;
+      }
+    | {
+        type?: 'LastModifiedBy';
+        options?: FieldOptionsLastModifiedByV3Type;
+      }
+    | {
+        type?: 'Geometry' | 'Year' | 'AutoNumber';
+      }
+    | ({
+        type?: 'LongText';
+        options?: FieldOptionsLongTextV3Type;
+      } & {
+        type?: 'PhoneNumber' | 'URL' | 'Email';
+        options?: FieldOptionsPhoneNumberV3Type;
+      } & {
+        type?: 'Number' | 'Decimal';
+        options?: FieldOptionsNumberV3Type;
+      } & {
+        type?: 'JSON';
+      } & {
+        type?: 'Currency';
+        /** Currency settings for this column. `currency_locale` defaults to `en-US` and `currency_code` defaults to `USD` */
+        options?: FieldOptionsCurrencyV3Type;
+      } & {
+        type?: 'Percent';
+        options?: FieldOptionsPercentV3Type;
+      } & {
+        type?: 'Duration';
+        options?: FieldOptionsDurationV3Type;
+      } & {
+        type?: 'Date' | 'DateTime' | 'Time';
+        options?: FieldOptionsDateTimeV3Type;
+      } & {
+        type?: 'SingleSelect' | 'MultiSelect';
+        options?: FieldOptionsSelectV3Type;
+      } & {
+        type?: 'Checkbox';
+        options?: FieldOptionsCheckboxV3Type;
+      } & {
+        type?: 'Rating';
+        options?: FieldOptionsRatingV3Type;
+      } & {
+        type?: 'Barcode';
+        options?: FieldOptionsBarcodeV3Type;
+      } & {
+        type?: 'Formula';
+        options?: FieldOptionsFormulaV3Type;
+      } & {
+        type?: 'User';
+        options?: FieldOptionsUserV3Type;
+      } & {
+        type?: 'Lookup';
+        options?: FieldOptionsLookupV3Type;
+      } & {
+        type?: 'Links';
+        /** Creates a relation between two tables, stored with field type `Links`. `LinkToAnotherRecord` accepts the same options and creates the same kind of relation; for `relation_type: oo` the choice decides the underlying implementation (`Links` the foreign-key form, `LinkToAnotherRecord` the junction-table form). Neither type is deprecated. */
+        options?: FieldOptionsLinksV3Type;
+      } & {
+        type?: 'LinkToAnotherRecord';
+        /** Creates a relation between two tables, stored with field type `LinkToAnotherRecord`. `Links` accepts the same options and creates the same kind of relation; for `relation_type: oo` the choice decides the underlying implementation (`Links` the foreign-key form, `LinkToAnotherRecord` the junction-table form). Neither type is deprecated. */
+        options?: FieldOptionsLinkToAnotherRecordV3Type;
+      } & {
+        type?: 'Rollup';
+        /** Plain rollups take no `display_type`. Numeric formatting is `precision` and `separator`; currency and percent come from the rolled-up field (a Currency or Percent field, or the `display_type` of a Formula or Lookup it reads). A formula rollup (`rollup_function` `formula`) can instead set `display_type` and `display_column_meta` to render its result as another field type. */
+        options?: FieldOptionsRollupV3Type;
+      } & {
+        type?: 'Button';
+        options?: FieldOptionsButtonV3Type;
+      } & {
+        type?: 'Attachment';
+        options?: FieldOptionsAttachmentV3Type;
+      } & {
+        type?: 'QrCode';
+        options?: FieldOptionsQrCodeV3Type;
+      } & {
+        type?: 'CreatedTime' | 'LastModifiedTime';
+        options?: FieldOptionsDateTimeV3Type;
+      } & {
+        type?: 'CreatedBy';
+        options?: FieldOptionsCreatedByV3Type;
+      } & {
+        type?: 'LastModifiedBy';
+        options?: FieldOptionsLastModifiedByV3Type;
+      } & {
+        type?: 'Geometry' | 'Year' | 'AutoNumber';
+      })
   );
+
+/**
+ * Remove choices (options) from a SingleSelect/MultiSelect field by title. Titles not present on the field are ignored (idempotent).
+ */
+export interface FieldOptionsDeleteReqV3Type {
+  choices: FieldOptionDeleteItemV3Type[];
+}
+
+/**
+ * Add choices (options) to a SingleSelect/MultiSelect field. Titles that already exist on the field are skipped (idempotent).
+ */
+export interface FieldOptionsAddReqV3Type {
+  choices: FieldOptionAddItemV3Type[];
+}
+
+export interface FieldOptionDeleteItemV3Type {
+  /** Title of the choice to remove. Must match an existing choice title exactly. */
+  title: string;
+}
+
+export interface FieldOptionAddItemV3Type {
+  /** Choice title. */
+  title: string;
+  /**
+   * Tile color for the choice as a hex code (e.g. `#36BFFF`). Defaults to a palette color when omitted.
+   * @pattern ^#([0-9A-Fa-f]{6}|[0-9A-Fa-f]{8})$
+   */
+  color?: string;
+}
 
 export type FilterCreateUpdateV3Type = FilterV3Type | FilterGroupV3Type;
 
@@ -434,7 +3027,7 @@ export type FieldV3Type = FieldBaseV3Type &
       }
     | {
         type?: 'Currency';
-        /** Currency settings for this column. Locale defaults to `en-US` and currency code defaults to `USD` */
+        /** Currency settings for this column. `currency_locale` defaults to `en-US` and `currency_code` defaults to `USD` */
         options?: FieldOptionsCurrencyV3Type;
       }
     | {
@@ -454,8 +3047,12 @@ export type FieldV3Type = FieldBaseV3Type &
         options?: FieldOptionsSelectV3Type;
       }
     | {
-        type?: 'Rating' | 'Checkbox';
+        type?: 'Rating';
         options?: FieldOptionsRatingV3Type;
+      }
+    | {
+        type?: 'Checkbox';
+        options?: FieldOptionsCheckboxV3Type;
       }
     | {
         type?: 'Barcode';
@@ -475,40 +3072,82 @@ export type FieldV3Type = FieldBaseV3Type &
       }
     | {
         type?: 'Links';
+        /** Creates a relation between two tables, stored with field type `Links`. `LinkToAnotherRecord` accepts the same options and creates the same kind of relation; for `relation_type: oo` the choice decides the underlying implementation (`Links` the foreign-key form, `LinkToAnotherRecord` the junction-table form). Neither type is deprecated. */
         options?: FieldOptionsLinksV3Type;
       }
     | {
         type?: 'LinkToAnotherRecord';
+        /** Creates a relation between two tables, stored with field type `LinkToAnotherRecord`. `Links` accepts the same options and creates the same kind of relation; for `relation_type: oo` the choice decides the underlying implementation (`Links` the foreign-key form, `LinkToAnotherRecord` the junction-table form). Neither type is deprecated. */
         options?: FieldOptionsLinkToAnotherRecordV3Type;
+      }
+    | {
+        type?: 'Rollup';
+        /** Plain rollups take no `display_type`. Numeric formatting is `precision` and `separator`; currency and percent come from the rolled-up field (a Currency or Percent field, or the `display_type` of a Formula or Lookup it reads). A formula rollup (`rollup_function` `formula`) can instead set `display_type` and `display_column_meta` to render its result as another field type. */
+        options?: FieldOptionsRollupV3Type;
+      }
+    | {
+        type?: 'Button';
+        options?: FieldOptionsButtonV3Type;
+      }
+    | {
+        type?: 'Attachment';
+        options?: FieldOptionsAttachmentV3Type;
+      }
+    | {
+        type?: 'QrCode';
+        options?: FieldOptionsQrCodeV3Type;
+      }
+    | {
+        type?: 'CreatedTime' | 'LastModifiedTime';
+        options?: FieldOptionsDateTimeV3Type;
+      }
+    | {
+        type?: 'CreatedBy';
+        options?: FieldOptionsCreatedByV3Type;
+      }
+    | {
+        type?: 'LastModifiedBy';
+        options?: FieldOptionsLastModifiedByV3Type;
+      }
+    | {
+        type?: 'Geometry' | 'Year' | 'AutoNumber';
       }
   );
 
+/**
+ * Creates a relation between two tables, stored with field type `LinkToAnotherRecord`. `Links` accepts the same options and creates the same kind of relation; for `relation_type: oo` the choice decides the underlying implementation (`Links` the foreign-key form, `LinkToAnotherRecord` the junction-table form). Neither type is deprecated.
+ */
 export interface FieldOptionsLinkToAnotherRecordV3Type {
   /**
-   * Type of relationship.
+   * Type of relationship: `om` one-to-many, `mo` many-to-one, `mm` many-to-many, `oo` one-to-one, `hm` has-many, `bt` belongs-to.
    *
-   * Supported options are listed below
-   * - `mm` many-to-many
-   * - `hm` has-many
-   * - `oo` one-to-one
+   * Normalised on create: when the link is backed by a junction table `hm` is stored as `om` and `bt` as `mo`, and `oo` is always stored as a `LinkToAnotherRecord` field, so a read may report a different field type than the one requested.
    */
-  relation_type: string;
+  relation_type: 'om' | 'mo' | 'mm' | 'oo' | 'hm' | 'bt';
   /** Identifier of the linked table. */
   related_table_id: string;
+  /** Identifier of the base the linked table belongs to, for a link to a table in another base of the same workspace. Omit it for a link within this base. Read back only on a cross-base link. */
+  related_base_id?: string;
+  /** Apply the link's configured filters when resolving linked records. */
+  enable_conditions?: boolean;
 }
 
+/**
+ * Creates a relation between two tables, stored with field type `Links`. `LinkToAnotherRecord` accepts the same options and creates the same kind of relation; for `relation_type: oo` the choice decides the underlying implementation (`Links` the foreign-key form, `LinkToAnotherRecord` the junction-table form). Neither type is deprecated.
+ */
 export interface FieldOptionsLinksV3Type {
   /**
-   * Type of relationship.
+   * Type of relationship: `om` one-to-many, `mo` many-to-one, `mm` many-to-many, `oo` one-to-one, `hm` has-many, `bt` belongs-to.
    *
-   * Supported options are listed below
-   * - `mm` many-to-many
-   * - `hm` has-many
-   * - `oo` one-to-one
+   * Normalised on create: when the link is backed by a junction table `hm` is stored as `om` and `bt` as `mo`, and `oo` is always stored as a `LinkToAnotherRecord` field, so a read may report a different field type than the one requested.
    */
-  relation_type: string;
+  relation_type: 'om' | 'mo' | 'mm' | 'oo' | 'hm' | 'bt';
   /** Identifier of the linked table. */
   related_table_id: string;
+  /** Identifier of the base the linked table belongs to, for a link to a table in another base of the same workspace. Omit it for a link within this base. Read back only on a cross-base link. */
+  related_base_id?: string;
+  /** Apply the link's configured filters when resolving linked records. */
+  enable_conditions?: boolean;
 }
 
 export type FieldOptionsButtonV3Type =
@@ -517,12 +3156,53 @@ export type FieldOptionsButtonV3Type =
       type: 'formula';
       /** Formula to execute */
       formula: string;
+      /** Label of the button */
+      label?: string;
+      /** Icon of the button */
+      icon?: string;
+      /** Color of the button */
+      color?:
+        | 'brand'
+        | 'red'
+        | 'green'
+        | 'maroon'
+        | 'blue'
+        | 'orange'
+        | 'pink'
+        | 'purple'
+        | 'yellow'
+        | 'gray';
+      /** Theme of the button */
+      theme?: 'solid' | 'light' | 'text';
     }
   | {
       /** Button type: webhook */
       type: 'webhook';
       /** ID of the webhook to trigger */
-      button_hook_id: string;
+      webhook_id: string;
+      /**
+       * Deprecated alias of `webhook_id`, accepted on write and normalised to it. Responses always use `webhook_id`.
+       * @deprecated
+       */
+      button_hook_id?: string;
+      /** Label of the button */
+      label?: string;
+      /** Icon of the button */
+      icon?: string;
+      /** Color of the button */
+      color?:
+        | 'brand'
+        | 'red'
+        | 'green'
+        | 'maroon'
+        | 'blue'
+        | 'orange'
+        | 'pink'
+        | 'purple'
+        | 'yellow'
+        | 'gray';
+      /** Theme of the button */
+      theme?: 'solid' | 'light' | 'text';
     }
   | {
       /** Button type: AI */
@@ -532,7 +3212,7 @@ export type FieldOptionsButtonV3Type =
       /** Integration ID for AI service */
       integration_id: string;
       /** Theme of the button */
-      theme?: string;
+      theme?: 'solid' | 'light' | 'text';
       /** IDs of columns where AI output should be stored */
       output_column_ids?: string;
       /** Label of the button */
@@ -540,24 +3220,112 @@ export type FieldOptionsButtonV3Type =
       /** Icon of the button */
       icon?: string;
       /** Color of the button */
-      color?: string;
+      color?:
+        | 'brand'
+        | 'red'
+        | 'green'
+        | 'maroon'
+        | 'blue'
+        | 'orange'
+        | 'pink'
+        | 'purple'
+        | 'yellow'
+        | 'gray';
+    }
+  | {
+      /** Button type: script */
+      type: 'script';
+      /** ID of the script to trigger */
+      script_id: string;
+      /** Label of the button */
+      label?: string;
+      /** Icon of the button */
+      icon?: string;
+      /** Color of the button */
+      color?:
+        | 'brand'
+        | 'red'
+        | 'green'
+        | 'maroon'
+        | 'blue'
+        | 'orange'
+        | 'pink'
+        | 'purple'
+        | 'yellow'
+        | 'gray';
+      /** Theme of the button */
+      theme?: 'solid' | 'light' | 'text';
+    }
+  | {
+      /** Button type: url */
+      type: 'url';
+      /** Formula that produces the URL to open */
+      formula: string;
+      /** Label of the button */
+      label?: string;
+      /** Icon of the button */
+      icon?: string;
+      /** Color of the button */
+      color?:
+        | 'brand'
+        | 'red'
+        | 'green'
+        | 'maroon'
+        | 'blue'
+        | 'orange'
+        | 'pink'
+        | 'purple'
+        | 'yellow'
+        | 'gray';
+      /** Theme of the button */
+      theme?: 'solid' | 'light' | 'text';
     };
 
+/**
+ * Plain rollups take no `display_type`. Numeric formatting is `precision` and `separator`; currency and percent come from the rolled-up field (a Currency or Percent field, or the `display_type` of a Formula or Lookup it reads). A formula rollup (`rollup_function` `formula`) can instead set `display_type` and `display_column_meta` to render its result as another field type.
+ */
 export interface FieldOptionsRollupV3Type {
   /** Linked field ID. */
   related_field_id: string;
   /** Rollup field ID in the linked table. */
   related_table_rollup_field_id: string;
-  /** Rollup function. */
+  /** Rollup function. The accepted set depends on the target field's type — date-like targets take only `count`, `countAll`, `min`, `max` and `countDistinct`, numeric targets additionally take `sum`, `avg`, `sumDistinct` and `avgDistinct`. A function outside the target's set is rejected with `400`. `count` counts linked records whose target value is not empty; `countAll` counts every linked record. With no linked records (or only empty values), `sum` and the count functions return `0`, while `avg`, `min` and `max` return `null`. `formula` aggregates with `formula` instead, for any target type. */
   rollup_function:
     | 'count'
+    | 'countAll'
     | 'min'
     | 'max'
     | 'avg'
     | 'sum'
     | 'countDistinct'
     | 'sumDistinct'
-    | 'avgDistinct';
+    | 'avgDistinct'
+    | 'formula';
+  /** Required when `rollup_function` is `formula`: an expression over `values`, the linked records' values of the rollup field — e.g. `ROUND(SUM(values) * 1.1, 2)` or `ARRAYJOIN(ARRAYUNIQUE(values), "; ")`. Aggregates: SUM, AVERAGE, MIN, MAX, COUNT, COUNTA, COUNTALL, AND, OR, XOR, CONCATENATE, ARRAYJOIN; set modifiers: ARRAYUNIQUE, ARRAYCOMPACT, ARRAYSLICE, ARRAYFLATTEN. */
+  formula?: string;
+  /** Error message recorded by the server when a field this one depends on is deleted. Server-maintained and never returned by v3 reads. */
+  error?: string;
+  /**
+   * Number of decimal places for numeric rollups. Defaults to 0; a formula rollup defaults to the digits of an outer ROUND, else 0 for a whole-number result and 2 otherwise. Display-only: the API returns the unrounded value.
+   * @min 0
+   * @max 8
+   */
+  precision?: number;
+  /** Formula rollups only: field type the result is rendered as (e.g. `Currency`, `Percent`, `Date`). Null renders the raw result. */
+  display_type?: string | null;
+  /** Formula rollups only: field options applied to the rendered result, shaped like the `display_type` field's own options. */
+  display_column_meta?: object;
+  /** Apply the linked field's filters when computing the rollup. */
+  enable_conditions?: boolean;
+  /** Thousand/decimal separator style for numeric rollups. `locale` uses the runtime locale, `none_period` / `none_comma` disable thousand grouping. */
+  separator?:
+    | 'locale'
+    | 'none_period'
+    | 'none_comma'
+    | 'comma_period'
+    | 'period_comma'
+    | 'space_period'
+    | 'space_comma';
 }
 
 export interface FieldOptionsLookupV3Type {
@@ -565,16 +3333,68 @@ export interface FieldOptionsLookupV3Type {
   related_field_id: string;
   /** Lookup field ID in the linked table. */
   related_table_lookup_field_id: string;
+  /** Error message recorded by the server when a field this one depends on is deleted. Server-maintained and never returned by v3 reads. */
+  error?: string;
+  /** Apply the linked field's filters when resolving the lookup. */
+  enable_conditions?: boolean;
+  /**
+   * Show only the first N linked records in this lookup (N = this number); `lookup_limit_type: 'last'` shows the last N instead. `null` or `0` removes the limit. PostgreSQL bases only (other databases reject it with a 400), and requires a plan with lookup sort and limit (otherwise the write is rejected naming that plan feature).
+   * @min 0
+   */
+  lookup_limit?: number | null;
+  /** Which end of the linked records `lookup_limit` keeps. Defaults to `first`. Only meaningful with `lookup_limit`. */
+  lookup_limit_type?: 'first' | 'last';
+  /** Resolve lookups of lookups recursively. */
+  use_recursive_evaluation?: boolean;
+  /** Field type the looked-up value is rendered as. Null renders the raw value. */
+  display_type?: string | null;
+  /** Options for the `display_type` field, nested as `{meta: {...}, custom: {}}`, e.g. `{meta: {currency_code: 'USD'}, custom: {}}`. Flat options are nested on write. */
+  display_column_meta?: object;
 }
 
 export interface FieldOptionsUserV3Type {
   /** Allow selecting multiple users. */
   allow_multiple_users?: boolean;
+  /** Notify the user when they are assigned to a record. */
+  notify?: boolean;
+}
+
+export interface FieldOptionsLastModifiedByV3Type {
+  /** Allow selecting multiple users. */
+  allow_multiple_users?: boolean;
+  /** Notify the user when they are assigned to a record. */
+  notify?: boolean;
+}
+
+export interface FieldOptionsCreatedByV3Type {
+  /** Allow selecting multiple users. */
+  allow_multiple_users?: boolean;
+  /** Notify the user when they are assigned to a record. */
+  notify?: boolean;
+}
+
+export interface FieldOptionsAttachmentV3Type {
+  /**
+   * Maximum number of files per cell. Cannot raise the cap above the workspace plan's per-cell attachment limit (10 on the free plan), which still applies.
+   * @min 1
+   */
+  max_number_of_attachments?: number;
+  /**
+   * Maximum size per file, in megabytes.
+   * @min 1
+   */
+  max_attachment_size?: number;
+  /** Allowed MIME types. `*` allows everything. */
+  supported_attachment_mime_types?: string[];
 }
 
 export interface FieldOptionsFormulaV3Type {
-  /** Formula expression. */
+  /** Formula expression. Numeric results are returned as raw floating-point values (e.g. `468.90000000000003`), not rounded; wrap the expression in `ROUND()` for a fixed number of decimals. */
   formula?: string;
+  /** Field type the formula result is rendered as. Null renders the raw result. */
+  display_type?: string | null;
+  /** Options for the `display_type` field, nested as `{meta: {...}, custom: {}}`, e.g. `{meta: {currency_code: 'USD'}, custom: {}}`. Flat options are nested on write. */
+  display_column_meta?: object;
 }
 
 export interface FieldOptionsQrCodeV3Type {
@@ -584,7 +3404,7 @@ export interface FieldOptionsQrCodeV3Type {
 
 export interface FieldOptionsBarcodeV3Type {
   /** Barcode format (e.g., CODE128). */
-  format?: string;
+  barcode_format?: string;
   /** Field ID that contains the value. */
   barcode_value_field_id?: string;
 }
@@ -609,8 +3429,8 @@ export interface FieldOptionsCheckboxV3Type {
     | 'thumbs-up'
     | 'flag';
   /**
-   * Specifies icon color using a hexadecimal color code (e.g., `#36BFFF`).
-   * @pattern ^#[0-9A-Fa-f]{6}$
+   * Specifies icon color using a hexadecimal color code (e.g., `#36BFFF`). 3-, 6- and 8-digit (with alpha) forms are accepted.
+   * @pattern ^#([0-9A-Fa-f]{3}|[0-9A-Fa-f]{6}|[0-9A-Fa-f]{8})$
    */
   color?: string;
 }
@@ -632,19 +3452,21 @@ export interface FieldOptionsRatingV3Type {
    */
   max_value?: number;
   /**
-   * Specifies icon color using a hexadecimal color code (e.g., `#36BFFF`).
-   * @pattern ^#[0-9A-Fa-f]{6}$
+   * Specifies icon color using a hexadecimal color code (e.g., `#36BFFF`). 3-, 6- and 8-digit (with alpha) forms are accepted.
+   * @pattern ^#([0-9A-Fa-f]{3}|[0-9A-Fa-f]{6}|[0-9A-Fa-f]{8})$
    */
   color?: string;
 }
 
 export interface FieldOptionsSelectV3Type {
   choices?: {
+    /** Stable identifier for the choice. Returned on reads; pass it back unchanged on update so the choice and the records referencing it are preserved. */
+    id?: string;
     /** Choice title. */
     title: string;
     /**
      * Specifies the tile color for the choice using a hexadecimal color code (e.g., `#36BFFF`).
-     * @pattern ^#[0-9A-Fa-f]{6}$
+     * @pattern ^#([0-9A-Fa-f]{6}|[0-9A-Fa-f]{8})$
      */
     color?: string;
   }[];
@@ -669,6 +3491,12 @@ export interface FieldOptionsDateV3Type {
    * - `MM DD YYYY`
    * - `YYYY-MM`
    * - `YYYY MM`
+   * - `dddd YYYY-MM-DD`
+   * - `ddd YYYY-MM-DD`
+   * - `dddd DD/MM/YYYY`
+   * - `ddd DD/MM/YYYY`
+   * - `dddd MM/DD/YYYY`
+   * - `ddd MM/DD/YYYY`
    */
   date_format?: string;
 }
@@ -687,6 +3515,12 @@ export interface FieldOptionsDateTimeV3Type {
    * - `MM DD YYYY`
    * - `YYYY-MM`
    * - `YYYY MM`
+   * - `dddd YYYY-MM-DD`
+   * - `ddd YYYY-MM-DD`
+   * - `dddd DD/MM/YYYY`
+   * - `ddd DD/MM/YYYY`
+   * - `dddd MM/DD/YYYY`
+   * - `ddd MM/DD/YYYY`
    */
   date_format?: string;
   /**
@@ -708,29 +3542,97 @@ export interface FieldOptionsDateTimeV3Type {
 
 export interface FieldOptionsDurationV3Type {
   /**
-   * Duration format. Supported options are listed below
+   * Duration format.
+   *
    * - `h:mm`
    * - `h:mm:ss`
-   * - `h:mm:ss.S`
-   * - `h:mm:ss.SS`
-   * - `h:mm:ss.SSS`
+   * - `h:mm:ss.s`
+   * - `h:mm:ss.ss`
+   * - `h:mm:ss.sss`
+   * - `d h`
+   * - `d h:mm`
+   * - `d h:mm:ss`
+   * - `d h m`
+   * - `d h m s`
+   * `h:mm:ss.S`, `h:mm:ss.SS` and `h:mm:ss.SSS` are accepted as aliases of the lowercase forms, which earlier revisions of this document named instead.
    */
-  duration_format?: string;
+  duration_format?:
+    | 'h:mm'
+    | 'h:mm:ss'
+    | 'h:mm:ss.s'
+    | 'h:mm:ss.ss'
+    | 'h:mm:ss.sss'
+    | 'd h'
+    | 'd h:mm'
+    | 'd h:mm:ss'
+    | 'd h m'
+    | 'd h m s'
+    | 'h:mm:ss.S'
+    | 'h:mm:ss.SS'
+    | 'h:mm:ss.SSS';
 }
 
 export interface FieldOptionsPercentV3Type {
   /** Display as a progress bar. */
   show_as_progress?: boolean;
+  /**
+   * Progress bar shape. Only applies when `show_as_progress` is enabled.
+   * - `bar` (default)
+   * - `circle`
+   */
+  shape?: 'bar' | 'circle';
+  /**
+   * Number of decimal places. Defaults to 2.
+   * @min 0
+   * @max 8
+   */
+  precision?: number;
+  /**
+   * Progress bar fill colour as a hex code (e.g. `#36BFFF`), used when no `progress_color_conditions` rule matches. Only applies when `show_as_progress` is enabled.
+   * @pattern ^#([0-9A-Fa-f]{3}|[0-9A-Fa-f]{6}|[0-9A-Fa-f]{8})$
+   */
+  progress_color?: string;
+  /** Ordered colour rules for the progress bar. The first rule whose conditions match sets the colour; otherwise `progress_color` is used. Only applies when `show_as_progress` is enabled. */
+  progress_color_conditions?: {
+    id?: string;
+    /**
+     * Hex colour applied when the rule matches.
+     * @pattern ^#([0-9A-Fa-f]{3}|[0-9A-Fa-f]{6}|[0-9A-Fa-f]{8})$
+     */
+    color: string;
+    /** How the rule's conditions combine. Defaults to `and`. */
+    logical_op?: 'and' | 'or';
+    conditions: {
+      id?: string;
+      comparison_op: 'eq' | 'neq' | 'lt' | 'gt' | 'lte' | 'gte';
+      /** Compared with the stored value in percent units (50 means 50%). */
+      value: number | null;
+    }[];
+  }[];
 }
 
 /**
- * Currency settings for this column. Locale defaults to `en-US` and currency code defaults to `USD`
+ * Currency settings for this column. `currency_locale` defaults to `en-US` and `currency_code` defaults to `USD`
  */
 export interface FieldOptionsCurrencyV3Type {
+  /** Large number abbreviation for display (1.2K, 3.4M). `auto` picks the unit by magnitude; `none` shows the full number. Defaults to `none`. */
+  abbreviate?:
+    | 'none'
+    | 'auto'
+    | 'thousand'
+    | 'million'
+    | 'billion'
+    | 'trillion';
   /** Locale for currency formatting. Refer https://simplelocalize.io/data/locales/ */
-  locale?: string;
-  /** Currency code. Refer https://simplelocalize.io/data/locales/ */
-  code?:
+  currency_locale?: string;
+  /**
+   * Number of decimal places. Defaults to 2.
+   * @min 0
+   * @max 8
+   */
+  precision?: number;
+  /** Currency code (ISO 4217). Refer https://simplelocalize.io/data/locales/. Withdrawn codes such as BYR or GHC are still accepted so existing columns keep validating. */
+  currency_code?:
     | 'AED'
     | 'AFN'
     | 'ALL'
@@ -755,6 +3657,7 @@ export interface FieldOptionsCurrencyV3Type {
     | 'BSD'
     | 'BTN'
     | 'BWP'
+    | 'BYN'
     | 'BYR'
     | 'BZD'
     | 'CAD'
@@ -768,6 +3671,7 @@ export interface FieldOptionsCurrencyV3Type {
     | 'COP'
     | 'COU'
     | 'CRC'
+    | 'CUC'
     | 'CUP'
     | 'CVE'
     | 'CYP'
@@ -786,6 +3690,7 @@ export interface FieldOptionsCurrencyV3Type {
     | 'GBP'
     | 'GEL'
     | 'GHC'
+    | 'GHS'
     | 'GIP'
     | 'GMD'
     | 'GNF'
@@ -830,6 +3735,7 @@ export interface FieldOptionsCurrencyV3Type {
     | 'MNT'
     | 'MOP'
     | 'MRO'
+    | 'MRU'
     | 'MTL'
     | 'MUR'
     | 'MVR'
@@ -862,20 +3768,26 @@ export interface FieldOptionsCurrencyV3Type {
     | 'SBD'
     | 'SCR'
     | 'SDD'
+    | 'SDG'
     | 'SEK'
     | 'SGD'
     | 'SHP'
     | 'SIT'
     | 'SKK'
+    | 'SLE'
     | 'SLL'
     | 'SOS'
     | 'SRD'
+    | 'SSP'
     | 'STD'
+    | 'STN'
+    | 'SVC'
     | 'SYP'
     | 'SZL'
     | 'THB'
     | 'TJS'
     | 'TMM'
+    | 'TMT'
     | 'TND'
     | 'TOP'
     | 'TRY'
@@ -887,9 +3799,13 @@ export interface FieldOptionsCurrencyV3Type {
     | 'USD'
     | 'USN'
     | 'USS'
+    | 'UYI'
     | 'UYU'
+    | 'UYW'
     | 'UZS'
     | 'VEB'
+    | 'VED'
+    | 'VES'
     | 'VND'
     | 'VUV'
     | 'WST'
@@ -908,41 +3824,78 @@ export interface FieldOptionsCurrencyV3Type {
     | 'XPD'
     | 'XPF'
     | 'XPT'
+    | 'XSU'
     | 'XTS'
+    | 'XUA'
     | 'XXX'
     | 'YER'
     | 'ZAR'
     | 'ZMK'
-    | 'ZWD';
+    | 'ZMW'
+    | 'ZWD'
+    | 'ZWG'
+    | 'ZWL';
 }
 
 export interface FieldOptionsDecimalV3Type {
+  /** Large number abbreviation for display (1.2K, 3.4M). `auto` picks the unit by magnitude; `none` shows the full number. Defaults to `none`. */
+  abbreviate?:
+    | 'none'
+    | 'auto'
+    | 'thousand'
+    | 'million'
+    | 'billion'
+    | 'trillion';
   /**
    * Decimal field precision. Defaults to 0
    * @min 0
-   * @max 5
+   * @max 8
    */
   precision?: number;
+  /** Thousand/decimal separator style. `locale` uses the runtime locale, `none_period` / `none_comma` disable thousand grouping. */
+  separator?:
+    | 'locale'
+    | 'none_period'
+    | 'none_comma'
+    | 'comma_period'
+    | 'period_comma'
+    | 'space_period'
+    | 'space_comma';
 }
 
 export interface FieldOptionsNumberV3Type {
-  /** Show thousand separator on the UI. */
-  locale_string?: boolean;
+  /** Large number abbreviation for display (1.2K, 3.4M). `auto` picks the unit by magnitude; `none` shows the full number. Defaults to `none`. */
+  abbreviate?:
+    | 'none'
+    | 'auto'
+    | 'thousand'
+    | 'million'
+    | 'billion'
+    | 'trillion';
+  /** Thousand/decimal separator style. `locale` uses the runtime locale, `none_period` / `none_comma` disable thousand grouping. */
+  separator?:
+    | 'locale'
+    | 'none_period'
+    | 'none_comma'
+    | 'comma_period'
+    | 'period_comma'
+    | 'space_period'
+    | 'space_comma';
 }
 
 export interface FieldOptionsEmailV3Type {
   /** Enable validation for Email. */
-  validation?: boolean;
+  validate?: boolean;
 }
 
 export interface FieldOptionsURLV3Type {
   /** Enable validation for URL. */
-  validation?: boolean;
+  validate?: boolean;
 }
 
 export interface FieldOptionsPhoneNumberV3Type {
   /** Enable validation for phone numbers. */
-  validation?: boolean;
+  validate?: boolean;
 }
 
 export interface FieldOptionsLongTextV3Type {
@@ -950,7 +3903,45 @@ export interface FieldOptionsLongTextV3Type {
   rich_text?: boolean;
   /** Enable text generation for this field using NocoAI. */
   generate_text_using_ai?: boolean;
+  /** Enable smart text mode. */
+  smart_mode?: boolean;
 }
+
+export type TableFieldBaseCreateV3Type = FieldBaseV3Type & {
+  /** Field data type. */
+  type?:
+    | 'SingleLineText'
+    | 'LongText'
+    | 'PhoneNumber'
+    | 'URL'
+    | 'Email'
+    | 'Number'
+    | 'Decimal'
+    | 'Currency'
+    | 'Percent'
+    | 'Duration'
+    | 'Date'
+    | 'DateTime'
+    | 'Time'
+    | 'SingleSelect'
+    | 'MultiSelect'
+    | 'Rating'
+    | 'Checkbox'
+    | 'Attachment'
+    | 'Geometry'
+    | 'Links'
+    | 'LinkToAnotherRecord'
+    | 'Button'
+    | 'Formula'
+    | 'Year'
+    | 'CreatedTime'
+    | 'LastModifiedTime'
+    | 'CreatedBy'
+    | 'LastModifiedBy'
+    | 'User'
+    | 'JSON'
+    | 'AutoNumber';
+};
 
 export type FieldBaseCreateV3Type = FieldBaseV3Type;
 
@@ -958,8 +3949,8 @@ export interface FieldBaseV3Type {
   /** Unique identifier for the field. */
   id?: string;
   /** Title of the field. */
-  title: string;
-  /** Field data type. */
+  title?: string;
+  /** Field data type. Read responses additionally return `ID` for a table's auto-generated primary-key field; `ID` cannot be used when creating or updating a field. */
   type?:
     | 'SingleLineText'
     | 'LongText'
@@ -988,37 +3979,31 @@ export interface FieldBaseV3Type {
     | 'Barcode'
     | 'Year'
     | 'QrCode'
-    | 'CreatedAt'
-    | 'LastModifiedAt'
+    | 'CreatedTime'
+    | 'LastModifiedTime'
     | 'CreatedBy'
     | 'LastModifiedBy'
     | 'LinkToAnotherRecord'
     | 'User'
-    | 'JSON';
+    | 'JSON'
+    | 'AutoNumber';
   /** Description of the field. */
   description?: string | null;
-  /** Default value for the field. Applicable for SingleLineText, LongText, PhoneNumber, URL, Email, Number, Decimal, Currency, Percent, Duration, Date, DateTime, Time, SingleSelect, MultiSelect, Rating, Checkbox, User and JSON fields. */
+  /** Default value for the field. Applicable for SingleLineText, LongText, PhoneNumber, URL, Email, Number, Decimal, Currency, Percent, Duration, Date, DateTime, Time, SingleSelect, MultiSelect, Rating, Checkbox, User and JSON fields. A MultiSelect default holding several choices is given as a single comma-separated string of choice titles. */
   default_value?: string | boolean | number;
+  /** Enable unique constraint for the field. When enabled, the field will only accept unique values (no duplicates allowed). Note: Unique constraint is only supported for NC-DB (not external databases) and is mutually exclusive with default values. Supported field types: SingleLineText, PhoneNumber, URL, Email, Number, Decimal, Currency, Percent, Date, DateTime and Time */
+  unique?: boolean;
 }
 
 export type ViewV3Type = {
-  /**
-   * Unique identifier for the view.
-   * @format uuid
-   */
+  /** Unique identifier for the view. */
   id: string;
-  /** Indicates if this is the default view. Omitted if not the default view. */
-  is_default?: boolean;
+  /** Id of table associated with the view. */
+  table_id?: string;
 } & ViewBaseV3Type & {
-    /**
-     * User ID of the creator.
-     * @format uuid
-     */
+    /** User ID of the creator. */
     created_by?: string;
-    /**
-     * User ID of the owner.
-     * @format uuid
-     */
+    /** User ID of the owner. */
     owned_by?: string;
     /**
      * Timestamp of creation.
@@ -1036,74 +4021,150 @@ export type ViewV3Type = {
         options?: ViewOptionsGridV3Type;
         /** List of sorts to be applied to the view. */
         sorts?: SortCreateV3Type[];
-        filters?: FilterCreateUpdateV3Type;
+        filters?: FilterCreateUpdateResponseV3Type;
         /**
          * List of fields to be displayed in the view.
          *
          * - If not specified, all fields are displayed by default.
-         * - If an empty array is provided, only the display value field will be shown.
+         * - If an empty array is provided, only the display value field will be shown (form views hide it as well).
+         * - On every view type except form the display value field is pinned visible, so its position in the list is not applied.
          * - In case of partial list, fields not included in the list will be excluded from the view.
+         * - A `field_id` that does not exist on the table is rejected with `422` (`ERR_FIELD_NOT_FOUND`).
          */
         fields?: ViewFieldsV3Type;
-        /** Row colour configuration for the the view. */
-        row_coloring?: ViewRowColourV3Type;
+        /** Row colour configuration for the view. */
+        row_coloring?: ViewRowColourResponseV3Type;
       }
     | {
         type?: 'gallery';
         options?: ViewOptionsGalleryV3Type;
         /** List of sorts to be applied to the view. */
         sorts?: SortCreateV3Type[];
-        filters?: FilterCreateUpdateV3Type;
+        filters?: FilterCreateUpdateResponseV3Type;
         /**
          * List of fields to be displayed in the view.
          *
          * - If not specified, all fields are displayed by default.
-         * - If an empty array is provided, only the display value field will be shown.
+         * - If an empty array is provided, only the display value field will be shown (form views hide it as well).
+         * - On every view type except form the display value field is pinned visible, so its position in the list is not applied.
          * - In case of partial list, fields not included in the list will be excluded from the view.
+         * - A `field_id` that does not exist on the table is rejected with `422` (`ERR_FIELD_NOT_FOUND`).
          */
         fields?: ViewFieldsV3Type;
-        /** Row colour configuration for the the view. */
-        row_coloring?: ViewRowColourV3Type;
+        /** Row colour configuration for the view. */
+        row_coloring?: ViewRowColourResponseV3Type;
       }
     | {
         type?: 'kanban';
         options: ViewOptionsKanbanV3Type;
         /** List of sorts to be applied to the view. */
         sorts?: SortCreateV3Type[];
-        filters?: FilterCreateUpdateV3Type;
+        filters?: FilterCreateUpdateResponseV3Type;
         /**
          * List of fields to be displayed in the view.
          *
          * - If not specified, all fields are displayed by default.
-         * - If an empty array is provided, only the display value field will be shown.
+         * - If an empty array is provided, only the display value field will be shown (form views hide it as well).
+         * - On every view type except form the display value field is pinned visible, so its position in the list is not applied.
          * - In case of partial list, fields not included in the list will be excluded from the view.
+         * - A `field_id` that does not exist on the table is rejected with `422` (`ERR_FIELD_NOT_FOUND`).
          */
         fields?: ViewFieldsV3Type;
-        /** Row colour configuration for the the view. */
-        row_coloring?: ViewRowColourV3Type;
+        /** Row colour configuration for the view. */
+        row_coloring?: ViewRowColourResponseV3Type;
       }
     | {
         type?: 'calendar';
         options: ViewOptionsCalendarV3Type;
         /** List of sorts to be applied to the view. */
         sorts?: SortCreateV3Type[];
-        filters?: FilterCreateUpdateV3Type;
+        filters?: FilterCreateUpdateResponseV3Type;
         /**
          * List of fields to be displayed in the view.
          *
          * - If not specified, all fields are displayed by default.
-         * - If an empty array is provided, only the display value field will be shown.
+         * - If an empty array is provided, only the display value field will be shown (form views hide it as well).
+         * - On every view type except form the display value field is pinned visible, so its position in the list is not applied.
          * - In case of partial list, fields not included in the list will be excluded from the view.
+         * - A `field_id` that does not exist on the table is rejected with `422` (`ERR_FIELD_NOT_FOUND`).
          */
         fields?: ViewFieldsV3Type;
-        /** Row colour configuration for the the view. */
-        row_coloring?: ViewRowColourV3Type;
+        /** Row colour configuration for the view. */
+        row_coloring?: ViewRowColourResponseV3Type;
+      }
+    | {
+        type?: 'timeline';
+        /** Timeline view configuration. A timeline may have multiple date ranges (e.g. "planned" vs "actual"); each range has a required start field and an optional end field. */
+        options: ViewOptionsTimelineV3Type;
+        /** List of sorts to be applied to the view. */
+        sorts?: SortCreateV3Type[];
+        filters?: FilterCreateUpdateResponseV3Type;
+        /**
+         * List of fields to be displayed in the view.
+         *
+         * - If not specified, all fields are displayed by default.
+         * - If an empty array is provided, only the display value field will be shown (form views hide it as well).
+         * - On every view type except form the display value field is pinned visible, so its position in the list is not applied.
+         * - In case of partial list, fields not included in the list will be excluded from the view.
+         * - A `field_id` that does not exist on the table is rejected with `422` (`ERR_FIELD_NOT_FOUND`).
+         */
+        fields?: ViewFieldsV3Type;
+        /** Row colour configuration for the view. */
+        row_coloring?: ViewRowColourResponseV3Type;
+      }
+    | {
+        type?: 'gantt';
+        /** Gantt view configuration. Bundles the per-view DateDependency rule with presentation settings stored on the view's meta JSON. */
+        options?: ViewOptionsGanttV3Type;
+        /** List of sorts to be applied to the view. */
+        sorts?: SortCreateV3Type[];
+        filters?: FilterCreateUpdateResponseV3Type;
+        /**
+         * List of fields to be displayed in the view.
+         *
+         * - If not specified, all fields are displayed by default.
+         * - If an empty array is provided, only the display value field will be shown (form views hide it as well).
+         * - On every view type except form the display value field is pinned visible, so its position in the list is not applied.
+         * - In case of partial list, fields not included in the list will be excluded from the view.
+         * - A `field_id` that does not exist on the table is rejected with `422` (`ERR_FIELD_NOT_FOUND`).
+         */
+        fields?: ViewFieldsV3Type;
+        /** Row colour configuration for the view. */
+        row_coloring?: ViewRowColourResponseV3Type;
+      }
+    | {
+        type?: 'map';
+        options?: ViewOptionsMapV3Type;
+        /** List of sorts to be applied to the view. */
+        sorts?: SortCreateV3Type[];
+        filters?: FilterCreateUpdateResponseV3Type;
+        /**
+         * List of fields to be displayed in the view.
+         *
+         * - If not specified, all fields are displayed by default.
+         * - If an empty array is provided, only the display value field will be shown (form views hide it as well).
+         * - On every view type except form the display value field is pinned visible, so its position in the list is not applied.
+         * - In case of partial list, fields not included in the list will be excluded from the view.
+         * - A `field_id` that does not exist on the table is rejected with `422` (`ERR_FIELD_NOT_FOUND`).
+         */
+        fields?: ViewFieldsV3Type;
+        /** Row colour configuration for the view. */
+        row_coloring?: ViewRowColourResponseV3Type;
+      }
+    | {
+        type?: 'list';
+        /** List view configuration. Records are organised into a hierarchy of levels; each level is a table linked to its parent through a link field. */
+        options?: ViewOptionsListV3Type;
       }
   );
 
+/**
+ * The type-specific half of the body. `anyOf`, not `oneOf`: PATCH is partial, so a body that omits `type` constrains none of these branches.
+ */
 export type ViewUpdateV3Type = ViewBaseInUpdateV3Type &
   (
     | {
+        type?: any;
         options?: ViewOptionsGridV3Type;
         /** List of sorts to be applied to the view. */
         sorts?: SortCreateV3Type[];
@@ -1112,14 +4173,17 @@ export type ViewUpdateV3Type = ViewBaseInUpdateV3Type &
          * List of fields to be displayed in the view.
          *
          * - If not specified, all fields are displayed by default.
-         * - If an empty array is provided, only the display value field will be shown.
+         * - If an empty array is provided, only the display value field will be shown (form views hide it as well).
+         * - On every view type except form the display value field is pinned visible, so its position in the list is not applied.
          * - In case of partial list, fields not included in the list will be excluded from the view.
+         * - A `field_id` that does not exist on the table is rejected with `422` (`ERR_FIELD_NOT_FOUND`).
          */
         fields?: ViewFieldsV3Type;
-        /** Row colour configuration for the the view. */
+        /** Row colour configuration for the view. */
         row_coloring?: ViewRowColourV3Type;
       }
     | {
+        type?: any;
         options?: ViewOptionsGalleryV3Type;
         /** List of sorts to be applied to the view. */
         sorts?: SortCreateV3Type[];
@@ -1128,14 +4192,17 @@ export type ViewUpdateV3Type = ViewBaseInUpdateV3Type &
          * List of fields to be displayed in the view.
          *
          * - If not specified, all fields are displayed by default.
-         * - If an empty array is provided, only the display value field will be shown.
+         * - If an empty array is provided, only the display value field will be shown (form views hide it as well).
+         * - On every view type except form the display value field is pinned visible, so its position in the list is not applied.
          * - In case of partial list, fields not included in the list will be excluded from the view.
+         * - A `field_id` that does not exist on the table is rejected with `422` (`ERR_FIELD_NOT_FOUND`).
          */
         fields?: ViewFieldsV3Type;
-        /** Row colour configuration for the the view. */
+        /** Row colour configuration for the view. */
         row_coloring?: ViewRowColourV3Type;
       }
     | {
+        type?: any;
         options?: ViewOptionsKanbanV3Type;
         /** List of sorts to be applied to the view. */
         sorts?: SortCreateV3Type[];
@@ -1144,14 +4211,17 @@ export type ViewUpdateV3Type = ViewBaseInUpdateV3Type &
          * List of fields to be displayed in the view.
          *
          * - If not specified, all fields are displayed by default.
-         * - If an empty array is provided, only the display value field will be shown.
+         * - If an empty array is provided, only the display value field will be shown (form views hide it as well).
+         * - On every view type except form the display value field is pinned visible, so its position in the list is not applied.
          * - In case of partial list, fields not included in the list will be excluded from the view.
+         * - A `field_id` that does not exist on the table is rejected with `422` (`ERR_FIELD_NOT_FOUND`).
          */
         fields?: ViewFieldsV3Type;
-        /** Row colour configuration for the the view. */
+        /** Row colour configuration for the view. */
         row_coloring?: ViewRowColourV3Type;
       }
     | {
+        type?: any;
         options?: ViewOptionsCalendarV3Type;
         /** List of sorts to be applied to the view. */
         sorts?: SortCreateV3Type[];
@@ -1160,13 +4230,239 @@ export type ViewUpdateV3Type = ViewBaseInUpdateV3Type &
          * List of fields to be displayed in the view.
          *
          * - If not specified, all fields are displayed by default.
-         * - If an empty array is provided, only the display value field will be shown.
+         * - If an empty array is provided, only the display value field will be shown (form views hide it as well).
+         * - On every view type except form the display value field is pinned visible, so its position in the list is not applied.
          * - In case of partial list, fields not included in the list will be excluded from the view.
+         * - A `field_id` that does not exist on the table is rejected with `422` (`ERR_FIELD_NOT_FOUND`).
          */
         fields?: ViewFieldsV3Type;
-        /** Row colour configuration for the the view. */
+        /** Row colour configuration for the view. */
         row_coloring?: ViewRowColourV3Type;
       }
+    | {
+        type?: any;
+        /** Timeline view configuration. A timeline may have multiple date ranges (e.g. "planned" vs "actual"); each range has a required start field and an optional end field. */
+        options?: ViewOptionsTimelineV3Type;
+        /** List of sorts to be applied to the view. */
+        sorts?: SortCreateV3Type[];
+        filters?: FilterCreateUpdateV3Type;
+        /**
+         * List of fields to be displayed in the view.
+         *
+         * - If not specified, all fields are displayed by default.
+         * - If an empty array is provided, only the display value field will be shown (form views hide it as well).
+         * - On every view type except form the display value field is pinned visible, so its position in the list is not applied.
+         * - In case of partial list, fields not included in the list will be excluded from the view.
+         * - A `field_id` that does not exist on the table is rejected with `422` (`ERR_FIELD_NOT_FOUND`).
+         */
+        fields?: ViewFieldsV3Type;
+        /** Row colour configuration for the view. */
+        row_coloring?: ViewRowColourV3Type;
+      }
+    | {
+        type?: any;
+        /** Gantt view configuration. Bundles the per-view DateDependency rule with presentation settings stored on the view's meta JSON. */
+        options?: ViewOptionsGanttV3Type;
+        /** List of sorts to be applied to the view. */
+        sorts?: SortCreateV3Type[];
+        filters?: FilterCreateUpdateV3Type;
+        /**
+         * List of fields to be displayed in the view.
+         *
+         * - If not specified, all fields are displayed by default.
+         * - If an empty array is provided, only the display value field will be shown (form views hide it as well).
+         * - On every view type except form the display value field is pinned visible, so its position in the list is not applied.
+         * - In case of partial list, fields not included in the list will be excluded from the view.
+         * - A `field_id` that does not exist on the table is rejected with `422` (`ERR_FIELD_NOT_FOUND`).
+         */
+        fields?: ViewFieldsV3Type;
+        /** Row colour configuration for the view. */
+        row_coloring?: ViewRowColourV3Type;
+      }
+    | {
+        type?: any;
+        options?: ViewOptionsMapV3Type;
+        /** List of sorts to be applied to the view. */
+        sorts?: SortCreateV3Type[];
+        filters?: FilterCreateUpdateV3Type;
+        /**
+         * List of fields to be displayed in the view.
+         *
+         * - If not specified, all fields are displayed by default.
+         * - If an empty array is provided, only the display value field will be shown (form views hide it as well).
+         * - On every view type except form the display value field is pinned visible, so its position in the list is not applied.
+         * - In case of partial list, fields not included in the list will be excluded from the view.
+         * - A `field_id` that does not exist on the table is rejected with `422` (`ERR_FIELD_NOT_FOUND`).
+         */
+        fields?: ViewFieldsV3Type;
+        /** Row colour configuration for the view. */
+        row_coloring?: ViewRowColourV3Type;
+      }
+    | {
+        type?: any;
+        options?: ViewOptionsFormV3Type;
+        /**
+         * List of fields to be displayed in the view.
+         *
+         * - If not specified, all fields are displayed by default.
+         * - If an empty array is provided, only the display value field will be shown (form views hide it as well).
+         * - On every view type except form the display value field is pinned visible, so its position in the list is not applied.
+         * - In case of partial list, fields not included in the list will be excluded from the view.
+         * - A `field_id` that does not exist on the table is rejected with `422` (`ERR_FIELD_NOT_FOUND`).
+         */
+        fields?: ViewFieldsV3Type;
+      }
+    | {
+        type?: any;
+        /** List view configuration. Records are organised into a hierarchy of levels; each level is a table linked to its parent through a link field. */
+        options?: ViewOptionsListV3Type;
+      }
+    | ({
+        type?: any;
+        options?: ViewOptionsGridV3Type;
+        /** List of sorts to be applied to the view. */
+        sorts?: SortCreateV3Type[];
+        filters?: FilterCreateUpdateV3Type;
+        /**
+         * List of fields to be displayed in the view.
+         *
+         * - If not specified, all fields are displayed by default.
+         * - If an empty array is provided, only the display value field will be shown (form views hide it as well).
+         * - On every view type except form the display value field is pinned visible, so its position in the list is not applied.
+         * - In case of partial list, fields not included in the list will be excluded from the view.
+         * - A `field_id` that does not exist on the table is rejected with `422` (`ERR_FIELD_NOT_FOUND`).
+         */
+        fields?: ViewFieldsV3Type;
+        /** Row colour configuration for the view. */
+        row_coloring?: ViewRowColourV3Type;
+      } & {
+        type?: any;
+        options?: ViewOptionsGalleryV3Type;
+        /** List of sorts to be applied to the view. */
+        sorts?: SortCreateV3Type[];
+        filters?: FilterCreateUpdateV3Type;
+        /**
+         * List of fields to be displayed in the view.
+         *
+         * - If not specified, all fields are displayed by default.
+         * - If an empty array is provided, only the display value field will be shown (form views hide it as well).
+         * - On every view type except form the display value field is pinned visible, so its position in the list is not applied.
+         * - In case of partial list, fields not included in the list will be excluded from the view.
+         * - A `field_id` that does not exist on the table is rejected with `422` (`ERR_FIELD_NOT_FOUND`).
+         */
+        fields?: ViewFieldsV3Type;
+        /** Row colour configuration for the view. */
+        row_coloring?: ViewRowColourV3Type;
+      } & {
+        type?: any;
+        options?: ViewOptionsKanbanV3Type;
+        /** List of sorts to be applied to the view. */
+        sorts?: SortCreateV3Type[];
+        filters?: FilterCreateUpdateV3Type;
+        /**
+         * List of fields to be displayed in the view.
+         *
+         * - If not specified, all fields are displayed by default.
+         * - If an empty array is provided, only the display value field will be shown (form views hide it as well).
+         * - On every view type except form the display value field is pinned visible, so its position in the list is not applied.
+         * - In case of partial list, fields not included in the list will be excluded from the view.
+         * - A `field_id` that does not exist on the table is rejected with `422` (`ERR_FIELD_NOT_FOUND`).
+         */
+        fields?: ViewFieldsV3Type;
+        /** Row colour configuration for the view. */
+        row_coloring?: ViewRowColourV3Type;
+      } & {
+        type?: any;
+        options?: ViewOptionsCalendarV3Type;
+        /** List of sorts to be applied to the view. */
+        sorts?: SortCreateV3Type[];
+        filters?: FilterCreateUpdateV3Type;
+        /**
+         * List of fields to be displayed in the view.
+         *
+         * - If not specified, all fields are displayed by default.
+         * - If an empty array is provided, only the display value field will be shown (form views hide it as well).
+         * - On every view type except form the display value field is pinned visible, so its position in the list is not applied.
+         * - In case of partial list, fields not included in the list will be excluded from the view.
+         * - A `field_id` that does not exist on the table is rejected with `422` (`ERR_FIELD_NOT_FOUND`).
+         */
+        fields?: ViewFieldsV3Type;
+        /** Row colour configuration for the view. */
+        row_coloring?: ViewRowColourV3Type;
+      } & {
+        type?: any;
+        /** Timeline view configuration. A timeline may have multiple date ranges (e.g. "planned" vs "actual"); each range has a required start field and an optional end field. */
+        options?: ViewOptionsTimelineV3Type;
+        /** List of sorts to be applied to the view. */
+        sorts?: SortCreateV3Type[];
+        filters?: FilterCreateUpdateV3Type;
+        /**
+         * List of fields to be displayed in the view.
+         *
+         * - If not specified, all fields are displayed by default.
+         * - If an empty array is provided, only the display value field will be shown (form views hide it as well).
+         * - On every view type except form the display value field is pinned visible, so its position in the list is not applied.
+         * - In case of partial list, fields not included in the list will be excluded from the view.
+         * - A `field_id` that does not exist on the table is rejected with `422` (`ERR_FIELD_NOT_FOUND`).
+         */
+        fields?: ViewFieldsV3Type;
+        /** Row colour configuration for the view. */
+        row_coloring?: ViewRowColourV3Type;
+      } & {
+        type?: any;
+        /** Gantt view configuration. Bundles the per-view DateDependency rule with presentation settings stored on the view's meta JSON. */
+        options?: ViewOptionsGanttV3Type;
+        /** List of sorts to be applied to the view. */
+        sorts?: SortCreateV3Type[];
+        filters?: FilterCreateUpdateV3Type;
+        /**
+         * List of fields to be displayed in the view.
+         *
+         * - If not specified, all fields are displayed by default.
+         * - If an empty array is provided, only the display value field will be shown (form views hide it as well).
+         * - On every view type except form the display value field is pinned visible, so its position in the list is not applied.
+         * - In case of partial list, fields not included in the list will be excluded from the view.
+         * - A `field_id` that does not exist on the table is rejected with `422` (`ERR_FIELD_NOT_FOUND`).
+         */
+        fields?: ViewFieldsV3Type;
+        /** Row colour configuration for the view. */
+        row_coloring?: ViewRowColourV3Type;
+      } & {
+        type?: any;
+        options?: ViewOptionsMapV3Type;
+        /** List of sorts to be applied to the view. */
+        sorts?: SortCreateV3Type[];
+        filters?: FilterCreateUpdateV3Type;
+        /**
+         * List of fields to be displayed in the view.
+         *
+         * - If not specified, all fields are displayed by default.
+         * - If an empty array is provided, only the display value field will be shown (form views hide it as well).
+         * - On every view type except form the display value field is pinned visible, so its position in the list is not applied.
+         * - In case of partial list, fields not included in the list will be excluded from the view.
+         * - A `field_id` that does not exist on the table is rejected with `422` (`ERR_FIELD_NOT_FOUND`).
+         */
+        fields?: ViewFieldsV3Type;
+        /** Row colour configuration for the view. */
+        row_coloring?: ViewRowColourV3Type;
+      } & {
+        type?: any;
+        options?: ViewOptionsFormV3Type;
+        /**
+         * List of fields to be displayed in the view.
+         *
+         * - If not specified, all fields are displayed by default.
+         * - If an empty array is provided, only the display value field will be shown (form views hide it as well).
+         * - On every view type except form the display value field is pinned visible, so its position in the list is not applied.
+         * - In case of partial list, fields not included in the list will be excluded from the view.
+         * - A `field_id` that does not exist on the table is rejected with `422` (`ERR_FIELD_NOT_FOUND`).
+         */
+        fields?: ViewFieldsV3Type;
+      } & {
+        type?: any;
+        /** List view configuration. Records are organised into a hierarchy of levels; each level is a table linked to its parent through a link field. */
+        options?: ViewOptionsListV3Type;
+      })
   );
 
 export type ViewCreateV3Type = ViewBaseV3Type &
@@ -1181,11 +4477,13 @@ export type ViewCreateV3Type = ViewBaseV3Type &
          * List of fields to be displayed in the view.
          *
          * - If not specified, all fields are displayed by default.
-         * - If an empty array is provided, only the display value field will be shown.
+         * - If an empty array is provided, only the display value field will be shown (form views hide it as well).
+         * - On every view type except form the display value field is pinned visible, so its position in the list is not applied.
          * - In case of partial list, fields not included in the list will be excluded from the view.
+         * - A `field_id` that does not exist on the table is rejected with `422` (`ERR_FIELD_NOT_FOUND`).
          */
         fields?: ViewFieldsV3Type;
-        /** Row colour configuration for the the view. */
+        /** Row colour configuration for the view. */
         row_coloring?: ViewRowColourV3Type;
       }
     | {
@@ -1198,11 +4496,13 @@ export type ViewCreateV3Type = ViewBaseV3Type &
          * List of fields to be displayed in the view.
          *
          * - If not specified, all fields are displayed by default.
-         * - If an empty array is provided, only the display value field will be shown.
+         * - If an empty array is provided, only the display value field will be shown (form views hide it as well).
+         * - On every view type except form the display value field is pinned visible, so its position in the list is not applied.
          * - In case of partial list, fields not included in the list will be excluded from the view.
+         * - A `field_id` that does not exist on the table is rejected with `422` (`ERR_FIELD_NOT_FOUND`).
          */
         fields?: ViewFieldsV3Type;
-        /** Row colour configuration for the the view. */
+        /** Row colour configuration for the view. */
         row_coloring?: ViewRowColourV3Type;
       }
     | {
@@ -1215,11 +4515,13 @@ export type ViewCreateV3Type = ViewBaseV3Type &
          * List of fields to be displayed in the view.
          *
          * - If not specified, all fields are displayed by default.
-         * - If an empty array is provided, only the display value field will be shown.
+         * - If an empty array is provided, only the display value field will be shown (form views hide it as well).
+         * - On every view type except form the display value field is pinned visible, so its position in the list is not applied.
          * - In case of partial list, fields not included in the list will be excluded from the view.
+         * - A `field_id` that does not exist on the table is rejected with `422` (`ERR_FIELD_NOT_FOUND`).
          */
         fields?: ViewFieldsV3Type;
-        /** Row colour configuration for the the view. */
+        /** Row colour configuration for the view. */
         row_coloring?: ViewRowColourV3Type;
       }
     | {
@@ -1232,12 +4534,92 @@ export type ViewCreateV3Type = ViewBaseV3Type &
          * List of fields to be displayed in the view.
          *
          * - If not specified, all fields are displayed by default.
-         * - If an empty array is provided, only the display value field will be shown.
+         * - If an empty array is provided, only the display value field will be shown (form views hide it as well).
+         * - On every view type except form the display value field is pinned visible, so its position in the list is not applied.
          * - In case of partial list, fields not included in the list will be excluded from the view.
+         * - A `field_id` that does not exist on the table is rejected with `422` (`ERR_FIELD_NOT_FOUND`).
          */
         fields?: ViewFieldsV3Type;
-        /** Row colour configuration for the the view. */
+        /** Row colour configuration for the view. */
         row_coloring?: ViewRowColourV3Type;
+      }
+    | {
+        type?: 'timeline';
+        /** Timeline view configuration on create — same shape as ViewOptionsTimeline but requires date_ranges. Update (PATCH) uses the base schema so partial updates are allowed. */
+        options: ViewOptionsTimelineCreateV3Type;
+        /** List of sorts to be applied to the view. */
+        sorts?: SortCreateV3Type[];
+        filters?: FilterCreateUpdateV3Type;
+        /**
+         * List of fields to be displayed in the view.
+         *
+         * - If not specified, all fields are displayed by default.
+         * - If an empty array is provided, only the display value field will be shown (form views hide it as well).
+         * - On every view type except form the display value field is pinned visible, so its position in the list is not applied.
+         * - In case of partial list, fields not included in the list will be excluded from the view.
+         * - A `field_id` that does not exist on the table is rejected with `422` (`ERR_FIELD_NOT_FOUND`).
+         */
+        fields?: ViewFieldsV3Type;
+        /** Row colour configuration for the view. */
+        row_coloring?: ViewRowColourV3Type;
+      }
+    | {
+        type?: 'gantt';
+        /** Gantt view configuration on create — same shape as ViewOptionsGantt but requires date_dependency. Update (PATCH) uses the base schema so partial updates are allowed. */
+        options: ViewOptionsGanttCreateV3Type;
+        /** List of sorts to be applied to the view. */
+        sorts?: SortCreateV3Type[];
+        filters?: FilterCreateUpdateV3Type;
+        /**
+         * List of fields to be displayed in the view.
+         *
+         * - If not specified, all fields are displayed by default.
+         * - If an empty array is provided, only the display value field will be shown (form views hide it as well).
+         * - On every view type except form the display value field is pinned visible, so its position in the list is not applied.
+         * - In case of partial list, fields not included in the list will be excluded from the view.
+         * - A `field_id` that does not exist on the table is rejected with `422` (`ERR_FIELD_NOT_FOUND`).
+         */
+        fields?: ViewFieldsV3Type;
+        /** Row colour configuration for the view. */
+        row_coloring?: ViewRowColourV3Type;
+      }
+    | {
+        type?: 'map';
+        options?: ViewOptionsMapV3Type;
+        /** List of sorts to be applied to the view. */
+        sorts?: SortCreateV3Type[];
+        filters?: FilterCreateUpdateV3Type;
+        /**
+         * List of fields to be displayed in the view.
+         *
+         * - If not specified, all fields are displayed by default.
+         * - If an empty array is provided, only the display value field will be shown (form views hide it as well).
+         * - On every view type except form the display value field is pinned visible, so its position in the list is not applied.
+         * - In case of partial list, fields not included in the list will be excluded from the view.
+         * - A `field_id` that does not exist on the table is rejected with `422` (`ERR_FIELD_NOT_FOUND`).
+         */
+        fields?: ViewFieldsV3Type;
+        /** Row colour configuration for the view. */
+        row_coloring?: ViewRowColourV3Type;
+      }
+    | {
+        type?: 'form';
+        options?: ViewOptionsFormV3Type;
+        /**
+         * List of fields to be displayed in the view.
+         *
+         * - If not specified, all fields are displayed by default.
+         * - If an empty array is provided, only the display value field will be shown (form views hide it as well).
+         * - On every view type except form the display value field is pinned visible, so its position in the list is not applied.
+         * - In case of partial list, fields not included in the list will be excluded from the view.
+         * - A `field_id` that does not exist on the table is rejected with `422` (`ERR_FIELD_NOT_FOUND`).
+         */
+        fields?: ViewFieldsV3Type;
+      }
+    | {
+        type?: 'list';
+        /** List view configuration. Records are organised into a hierarchy of levels; each level is a table linked to its parent through a link field. */
+        options?: ViewOptionsListV3Type;
       }
   );
 
@@ -1254,23 +4636,19 @@ export interface ViewOptionsFormV3Type {
   show_submit_another_button?: boolean;
   /** Whether to show a blank form after submission. */
   reset_form_after_submit?: boolean;
+  /** Whether a shared form keeps unsubmitted answers in the visitor's browser across refreshes. Set false to reset fields to their defaults on refresh. */
+  save_draft_to_browser?: boolean;
   /** Whether to hide the banner on the form. */
   form_hide_banner?: boolean;
   /** Whether to hide branding on the form. */
   form_hide_branding?: boolean;
+  /** Banner image for the form. A bare URL string is accepted and normalized into an attachment object. */
+  banner?: string | FormImageV3Type | null;
+  /** Logo for the form. A bare URL string is accepted and normalized into an attachment object. */
+  logo?: string | FormImageV3Type | null;
   /**
-   * URL of the banner image for the form.
-   * @format uri
-   */
-  banner?: string;
-  /**
-   * URL of the logo for the form.
-   * @format uri
-   */
-  logo?: string;
-  /**
-   * Background color for the form.
-   * @pattern ^#[0-9A-Fa-f]{6}$
+   * Background color for the form. 3-, 6- and 8-digit (with alpha) forms are accepted.
+   * @pattern ^#([0-9A-Fa-f]{3}|[0-9A-Fa-f]{6}|[0-9A-Fa-f]{8})$
    */
   form_background_color?: string;
   /**
@@ -1278,59 +4656,145 @@ export interface ViewOptionsFormV3Type {
    * @format uri
    */
   redirect_url?: string;
+  /** Custom label for the submit button. */
+  submit_button_label?: string;
+  /** Email address to send form responses to. */
+  send_response_email_to?: string;
+  /** Per-field form configuration keyed by field_id. */
+  fields_by_id?: Record<string, FormFieldConfigV3Type>;
+}
+
+/**
+ * List view configuration. Records are organised into a hierarchy of levels; each level is a table linked to its parent through a link field.
+ */
+export interface ViewOptionsListV3Type {
+  /** Ordered levels of the list. Level 1 is the root table; deeper levels connect to their parent via link_field_id. */
+  levels?: {
+    /** 1-based depth of this level (1 = root). */
+    level: number;
+    /** Table shown at this level. */
+    table_id: string;
+    /** Link field connecting this level to its parent. Omitted/null for the root level. */
+    link_field_id?: string | null;
+    /** Filters applied at this level. */
+    filters?: FilterCreateV3Type;
+    /** Sorts applied at this level. */
+    sorts?: SortCreateV3Type[];
+    /** Field visibility/order at this level. Listed fields are shown in order; unlisted fields are hidden (same semantics as top-level fields). */
+    fields?: ViewFieldsV3Type;
+  }[];
+  /** Show parent rows that have no child records. */
+  show_empty_parents?: boolean;
+  /** Height of the rows in the list view. */
+  row_height?: 'short' | 'medium' | 'tall' | 'extra';
+}
+
+export interface ViewOptionsMapV3Type {
+  /** Field ID of the GeoData column plotted on the map. */
+  geo_data_field_id?: string;
 }
 
 export interface ViewOptionsGalleryV3Type {
-  /**
-   * Attachment field ID to be used as cover image in gallery view. Is optional, if not provided, the first attachment field will be used.
-   * @format uuid
-   */
+  /** Attachment field ID to be used as cover image in gallery view. Is optional, if not provided, the first attachment field will be used. */
   cover_field_id?: string;
+}
+
+/**
+ * Date dependency rule for a gantt view. Top-level properties are all optional; supplying a child object (`dates`, `dependency`) commits to providing every property inside it.
+ */
+export interface DateDependencyV3Type {
+  /** Date column pair. Atomic — supply both or omit the block entirely. */
+  dates?: {
+    /** Field ID of the start date column. */
+    start_field_id: string;
+    /** Field ID of the end date column. */
+    end_field_id: string;
+  };
+  /** Optional standalone duration field; independent of the `dates` block. */
+  duration_field_id?: string | null;
+  /** Predecessor/successor link configuration. Atomic — supply all five properties or omit the block entirely. */
+  dependency?: {
+    /** Link-to-another-record field that connects predecessor/successor records. */
+    linkrow_field_id: string;
+    linkrow_role: 'predecessors' | 'successors';
+    connection_type:
+      | 'end-to-start'
+      | 'end-to-end'
+      | 'start-to-end'
+      | 'start-to-start';
+    buffer_type: 'flexible' | 'fixed' | 'none';
+    /**
+     * Buffer in days. Meaningful when `buffer_type` is `fixed`; pass 0 when buffer_type is `flexible` or `none`.
+     * @min 0
+     */
+    buffer_days: number;
+  };
+  include_weekends?: boolean;
+  /** Soft-disable the rule without deleting it. */
+  is_active?: boolean;
+}
+
+/**
+ * Gantt view configuration on create — same shape as ViewOptionsGantt but requires date_dependency. Update (PATCH) uses the base schema so partial updates are allowed.
+ */
+export type ViewOptionsGanttCreateV3Type = ViewOptionsGanttV3Type;
+
+/**
+ * Gantt view configuration. Bundles the per-view DateDependency rule with presentation settings stored on the view's meta JSON.
+ */
+export interface ViewOptionsGanttV3Type {
+  /** The view-owned date dependency rule. When null, the gantt falls back to the table-level default rule (if any). PATCH replaces the entire object — no partial updates. */
+  date_dependency?: DateDependencyV3Type | null;
+}
+
+/**
+ * Timeline view configuration on create — same shape as ViewOptionsTimeline but requires date_ranges. Update (PATCH) uses the base schema so partial updates are allowed.
+ */
+export type ViewOptionsTimelineCreateV3Type = ViewOptionsTimelineV3Type;
+
+/**
+ * Timeline view configuration. A timeline may have multiple date ranges (e.g. "planned" vs "actual"); each range has a required start field and an optional end field.
+ */
+export interface ViewOptionsTimelineV3Type {
+  date_ranges?: {
+    /** Field ID of the start date column. */
+    start_date_field_id: string;
+    /** Field ID of the end date column. Null means the range is a single point in time. */
+    end_date_field_id?: string | null;
+  }[];
 }
 
 export interface ViewOptionsCalendarV3Type {
   date_ranges: {
-    /**
-     * Date field ID to be used as start date in calendar view.
-     * @format uuid
-     */
+    /** Date field ID to be used as start date in calendar view. */
     start_date_field_id: string;
-    /**
-     * Date field ID to be used as end date in calendar view.
-     * @format uuid
-     */
+    /** Date field ID to be used as end date in calendar view. */
     end_date_field_id?: string;
+    /** Optional label shown on this range's cards when the view has several date ranges. */
+    label?: string;
   }[];
 }
 
 export interface ViewOptionsKanbanV3Type {
   stack_by: {
-    /**
-     * Single select field ID to be used for stacking cards in kanban view.
-     * @format uuid
-     */
+    /** Single select field ID to be used for stacking cards in kanban view. */
     field_id: string;
     /**
      * Order of the stacks in kanban view. If not provided, the order will be determined by options listed in associated field.
      *
+     * Stacks are named by option title for a SingleSelect field, by user id or email for a User field, and by linked record id for a link field.
      * Example: ```stack_order: ['option1', 'option2', 'option3']```
      */
     stack_order?: string[];
   };
-  /**
-   * Attachment field ID to be used as cover image in kanban view. If not provided, cover field configuration is skipped.
-   * @format uuid
-   */
+  /** Attachment field ID to be used as cover image in kanban view. If not provided, cover field configuration is skipped. */
   cover_field_id?: string;
 }
 
 export interface ViewOptionsGridV3Type {
-  /** List of groups to be applied on the grid view. */
+  /** List of groups to be applied on the grid view. At most five grouping levels are supported. */
   groups?: {
-    /**
-     * Identifier for the field being sorted.
-     * @format uuid
-     */
+    /** Identifier for the field being sorted. */
     field_id: string;
     /** Direction of the group, either 'asc' (ascending) or 'desc' (descending). */
     direction?: 'asc' | 'desc';
@@ -1338,6 +4802,31 @@ export interface ViewOptionsGridV3Type {
   /** Height of the rows in the grid view. */
   row_height?: 'short' | 'medium' | 'tall' | 'extra';
 }
+
+/**
+ * Row colour configuration as returned by the API. Same shape as `ViewRowColour`, except that condition filters are `FilterGroupResponse`.
+ */
+export type ViewRowColourResponseV3Type =
+  | {
+      /** Mode of row coloring. In this mode, the color is selected based on conditions applied to the fields. */
+      mode: 'filter';
+      conditions: {
+        /** Unique identifier for the condition. */
+        id?: string;
+        apply_as_row_background?: boolean;
+        color?: string;
+        /** The condition's filters, nested under a root group. Values come back as strings, as in `FilterResponse`. */
+        filters?: FilterGroupResponseV3Type;
+      }[];
+    }
+  | {
+      /** Mode of row coloring. In this mode, the color is selected based on a single select field. */
+      mode: 'select';
+      /** Single select field ID to be used for colouring rows in the view. */
+      field_id: string;
+      /** Whether to additionally apply the color as row background. */
+      apply_as_row_background?: boolean;
+    };
 
 export type ViewRowColourV3Type =
   | {
@@ -1352,10 +4841,7 @@ export type ViewRowColourV3Type =
   | {
       /** Mode of row coloring. In this mode, the color is selected based on a single select field. */
       mode: 'select';
-      /**
-       * Single select field ID to be used for colouring rows in the view.
-       * @format uuid
-       */
+      /** Single select field ID to be used for colouring rows in the view. */
       field_id: string;
       /** Whether to additionally apply the color as row background. */
       apply_as_row_background?: boolean;
@@ -1365,21 +4851,20 @@ export type ViewRowColourV3Type =
 * List of fields to be displayed in the view. 
 
 - If not specified, all fields are displayed by default.
-- If an empty array is provided, only the display value field will be shown.
+- If an empty array is provided, only the display value field will be shown (form views hide it as well).
+- On every view type except form the display value field is pinned visible, so its position in the list is not applied.
 - In case of partial list, fields not included in the list will be excluded from the view.
+- A `field_id` that does not exist on the table is rejected with `422` (`ERR_FIELD_NOT_FOUND`).
 */
 export type ViewFieldsV3Type = {
-  /**
-   * Unique identifier for the field.
-   * @format uuid
-   */
+  /** Unique identifier for the field. */
   field_id: string;
   /** Indicates whether the field should be displayed in the view. */
   show: boolean;
   /**
    * Width of the field in pixels.
    *
-   *  **Applicable only for grid view.**
+   *  **Applicable to grid views, and to list views when sent per level under `options.levels[].fields`.** Accepted but not stored on other view types.
    */
   width?: number;
   /**
@@ -1398,7 +4883,7 @@ export interface ViewBaseInUpdateV3Type {
    *
    *  Note: Assigning view as personal using API is not supported currently
    */
-  lock_type?: 'collaborative' | 'locked';
+  lock_type?: 'collaborative' | 'locked' | 'personal';
   /** Description of the view. */
   description?: string;
 }
@@ -1406,12 +4891,17 @@ export interface ViewBaseInUpdateV3Type {
 export interface ViewBaseV3Type {
   /** Title of the view. */
   title: string;
-  /**
-   * Type of the view.
-   *
-   * Note: Form view via API is not supported currently
-   */
-  type: 'grid' | 'gallery' | 'kanban' | 'calendar';
+  /** Type of the view. */
+  type:
+    | 'grid'
+    | 'gallery'
+    | 'kanban'
+    | 'calendar'
+    | 'map'
+    | 'form'
+    | 'timeline'
+    | 'gantt'
+    | 'list';
   /**
    * Lock type of the view.
    *
@@ -1426,25 +4916,27 @@ export interface ViewListV3Type {
   list: {
     /** Unique identifier for the view. */
     id: string;
+    /** Id of table associated with the view. */
+    table_id?: string;
     /** Title of the view. */
     title: string;
     /** Description of the view. */
     description?: string | null;
     /** Type of the view. */
-    type: 'grid' | 'gallery' | 'kanban' | 'calendar' | 'form';
+    type:
+      | 'grid'
+      | 'gallery'
+      | 'kanban'
+      | 'calendar'
+      | 'form'
+      | 'map'
+      | 'timeline'
+      | 'gantt';
     /** View configuration edit state. */
     lock_type: 'collaborative' | 'locked' | 'personal';
-    /** Indicates if this is the default view. */
-    is_default?: boolean;
-    /**
-     * User ID of the creator.
-     * @format uuid
-     */
+    /** User ID of the creator. */
     created_by: string;
-    /**
-     * User ID of the owner. Applicable only for personal views.
-     * @format uuid
-     */
+    /** User ID of the owner. Applicable only for personal views. */
     owned_by?: string;
     /**
      * Timestamp of creation.
@@ -1487,27 +4979,226 @@ export enum ViewAggregationEnumV3Type {
 }
 
 export interface ViewSummaryV3Type {
-  /**
-   * Unique identifier for the view.
-   * @format uuid
-   */
+  /** Unique identifier for the view. */
   id?: string;
   /** Name of the view. */
   title?: string;
   /** Type of the view. */
-  view_type?: 'grid' | 'gallery' | 'kanban' | 'calendar' | 'form';
+  view_type?:
+    | 'grid'
+    | 'gallery'
+    | 'kanban'
+    | 'calendar'
+    | 'form'
+    | 'map'
+    | 'timeline'
+    | 'gantt';
+}
+
+export type HookNotificationV3V3Type =
+  | HookNotificationV3UrlV3Type
+  | HookNotificationV3EmailV3Type
+  | HookNotificationV3ScriptV3Type
+  | HookNotificationV3MessagingV3Type;
+
+/**
+ * Messaging notification via plugin adapter (Slack, Discord, Telegram, etc.).
+ */
+export interface HookNotificationV3MessagingV3Type {
+  /** Messaging platform type. */
+  type: 'Slack' | 'Discord' | 'Telegram' | 'Whatsapp' | 'Twilio';
+  /** Messaging configuration. */
+  payload: {
+    /** Message body. Supports Handlebars templates. */
+    body: string;
+  };
+  /** If true, the hook only fires when submitted via a specific form. */
+  trigger_form?: boolean;
+  /** Form view ID that triggers this hook. Only applicable when trigger_form is true. */
+  trigger_form_id?: string;
+  /** If true, includes the triggering user's info in the webhook payload. */
+  include_user?: boolean;
+}
+
+/**
+ * Script notification. Executes a saved script when triggered.
+ */
+export interface HookNotificationV3ScriptV3Type {
+  /** Notification channel type. */
+  type: 'Script';
+  /** Script execution configuration. */
+  payload: {
+    /** Identifier of the script to execute. */
+    scriptId: string;
+    /** HTTP method used to invoke the script endpoint. */
+    method?: string;
+    /** Script execution endpoint path. */
+    path?: string;
+  };
+  /** If true, the hook only fires when submitted via a specific form. */
+  trigger_form?: boolean;
+  /** Form view ID that triggers this hook. Only applicable when trigger_form is true. */
+  trigger_form_id?: string;
+  /** If true, includes the triggering user's info in the webhook payload. */
+  include_user?: boolean;
+}
+
+/**
+ * Email notification via configured email adapter.
+ */
+export interface HookNotificationV3EmailV3Type {
+  /** Notification channel type. */
+  type: 'Email';
+  /** Email configuration. */
+  payload: {
+    /** Recipient email address. Supports Handlebars templates. */
+    to: string;
+    /** Email subject line. Supports Handlebars templates. */
+    subject: string;
+    /** Email body (HTML). Supports Handlebars templates. */
+    body: string;
+  };
+  /** If true, the hook only fires when submitted via a specific form. */
+  trigger_form?: boolean;
+  /** Form view ID that triggers this hook. Only applicable when trigger_form is true. */
+  trigger_form_id?: string;
+  /** If true, includes the triggering user's info in the webhook payload. */
+  include_user?: boolean;
+}
+
+/**
+ * URL webhook notification. Sends an HTTP request when triggered.
+ */
+export interface HookNotificationV3UrlV3Type {
+  /** Notification channel type. */
+  type: 'URL';
+  /** HTTP request configuration. */
+  payload: {
+    /** HTTP method for the webhook request. */
+    method: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE';
+    /** URL to send the webhook to. Supports Handlebars templates. */
+    path: string;
+    /** Request body. Supports Handlebars templates. */
+    body?: string;
+    /** Custom HTTP headers to include in the request. */
+    headers?: {
+      /** Header name. */
+      name?: string;
+      /** Header value. Supports Handlebars templates. */
+      value?: string;
+      /** Whether this header is active. */
+      enabled?: boolean;
+    }[];
+    /** Query parameters to append to the URL. */
+    parameters?: {
+      /** Query parameter name. */
+      name?: string;
+      /** Query parameter value. Supports Handlebars templates. */
+      value?: string;
+      /** Whether this parameter is active. */
+      enabled?: boolean;
+    }[];
+    /** Authentication configuration. Supports Handlebars templates. */
+    auth?: string;
+  };
+  /** If true, the hook only fires when submitted via a specific form. */
+  trigger_form?: boolean;
+  /** Form view ID that triggers this hook. Only applicable when trigger_form is true. */
+  trigger_form_id?: string;
+  /** If true, includes the triggering user's info in the webhook payload. */
+  include_user?: boolean;
+}
+
+/**
+ * Request body for updating an existing hook.
+ */
+export interface HookV3UpdateV3Type {
+  /** Title of the hook. */
+  title?: string;
+  /** Description of the hook. */
+  description?: string;
+  /** Event trigger type. 'record' triggers after the operation completes. */
+  event?: 'record' | 'manual';
+  /** Operations that trigger the hook. */
+  operation?: ('insert' | 'update' | 'delete')[];
+  notification?: HookNotificationV3V3Type;
+  /** Indicates if the hook is active. */
+  active?: boolean;
+  /** Field IDs that trigger the hook when modified. */
+  trigger_fields?: string[];
+}
+
+/**
+ * Request body for creating a new hook.
+ */
+export interface HookV3CreateV3Type {
+  /** Title of the hook. */
+  title: string;
+  /** Description of the hook. */
+  description?: string;
+  /** Event trigger type. Defaults to 'record' (triggers after the operation completes). */
+  event?: 'record' | 'manual';
+  /** Operations that trigger the hook. */
+  operation: ('insert' | 'update' | 'delete')[];
+  notification: HookNotificationV3V3Type;
+  /** Indicates if the hook is active. */
+  active?: boolean;
+  /** Field IDs that trigger the hook when modified. */
+  trigger_fields?: string[];
+}
+
+/**
+ * List response containing hooks.
+ */
+export interface HookV3ListV3Type {
+  /** Array of hooks. */
+  list: HookV3V3Type[];
+}
+
+/**
+ * Hook configuration for table-level event triggers.
+ */
+export interface HookV3V3Type {
+  /** Unique identifier for the hook. */
+  id: string;
+  /** Unique identifier of the associated table. */
+  table_id: string;
+  /** Title of the hook. */
+  title: string;
+  /** Description of the hook. */
+  description?: string | null;
+  /** Event trigger type. 'record' triggers after the operation completes. */
+  event: 'record' | 'manual';
+  /** Operations that trigger the hook. */
+  operation: ('insert' | 'update' | 'delete')[];
+  notification?: HookNotificationV3V3Type;
+  /** Indicates if the hook is active. */
+  active?: boolean;
+  /** Field IDs that trigger the hook when modified. */
+  trigger_fields?: string[];
+  /**
+   * Timestamp when the hook was created.
+   * @format date-time
+   */
+  created_at?: string;
+  /**
+   * Timestamp when the hook was last updated.
+   * @format date-time
+   */
+  updated_at?: string;
 }
 
 export interface SortUpdateV3Type {
   /** Unique identifier for the sort. */
   id: string;
-  /**
-   * Identifier for the field being sorted.
-   * @format uuid
-   */
+  /** Identifier for the field being sorted. */
   field_id?: string;
   /** Sorting direction, either 'asc' (ascending) or 'desc' (descending). */
   direction?: 'asc' | 'desc';
+  /** How a SingleSelect field is ordered: 'alphabetical' (default, by option text) or 'option_order' (by the field's option order). Only SingleSelect fields support 'option_order'. */
+  order_by?: 'alphabetical' | 'option_order';
+  /** Whether this sort is enabled. Disabled sorts are skipped during evaluation. */
+  enabled?: boolean | null;
 }
 
 export interface SortCreateV3Type {
@@ -1515,25 +5206,28 @@ export interface SortCreateV3Type {
   field_id: string;
   /** Sorting direction, either 'asc' (ascending) or 'desc' (descending). */
   direction?: 'asc' | 'desc';
+  /** How a SingleSelect field is ordered: 'alphabetical' (default, by option text) or 'option_order' (by the field's option order). Only SingleSelect fields support 'option_order'. */
+  order_by?: 'alphabetical' | 'option_order';
 }
 
 export interface SortV3Type {
   /** Unique identifier for the sort. */
   id: string;
-  /**
-   * Identifier for the field being sorted.
-   * @format uuid
-   */
+  /** Identifier for the field being sorted. */
   field_id: string;
   /** Sorting direction, either 'asc' (ascending) or 'desc' (descending). */
   direction: 'asc' | 'desc';
+  /** How a SingleSelect field is ordered: 'alphabetical' (default, by option text) or 'option_order' (by the field's option order). Only SingleSelect fields support 'option_order'. */
+  order_by?: 'alphabetical' | 'option_order';
+  /** Whether this sort is enabled. Disabled sorts are skipped during evaluation. */
+  enabled?: boolean | null;
 }
 
 export type TableUpdateV3Type = {
   /** New title of the table. */
   title?: string;
-  /** Description of the table. */
-  description?: string;
+  /** Description of the table. Send `null` to clear it. */
+  description?: string | null;
   /** Unique identifier for the display field of the table. The type of the field should be one of the allowed types for display field. */
   display_field_id?: string;
   /** Icon prefix to the table name that needs to be displayed in-lieu of the default table icon. */
@@ -1556,21 +5250,19 @@ export type BaseMemberDeleteV3Type = {
 export type BaseMemberUpdateV3Type = {
   /** Unique user identifier for the member. */
   user_id: string;
-  /** Base roles for the user. */
+  /** Base roles for the user. These are the values accepted when granting a role. */
   base_role: BaseRolesV3Type;
 }[];
 
 /**
  * Array of members to be created.
  */
-export type BaseMemberCreateV3Type = (
+export type BaseMemberCreateV3Type = ((
   | {
       /** Unique identifier for the user (skip if email is provided) */
       user_id: string;
       /** Full name of the user. */
       user_name?: string;
-      /** Base roles for the user. */
-      base_role: BaseRolesV3Type;
     }
   | {
       /**
@@ -1580,13 +5272,14 @@ export type BaseMemberCreateV3Type = (
       email: string;
       /** Full name of the user. */
       user_name?: string;
-      /** Base roles for the user. */
-      base_role: BaseRolesV3Type;
     }
-)[];
+) & {
+  /** Base roles for the user. These are the values accepted when granting a role. */
+  base_role: BaseRolesV3Type;
+})[];
 
 export interface BaseMemberListV3Type {
-  list?: BaseMemberV3Type[];
+  list: BaseMemberV3Type[];
 }
 
 export type BaseUserDeleteRequestV3Type = any;
@@ -1600,11 +5293,21 @@ export interface BaseMemberWithWorkspaceRoleV3Type {
    */
   email: string;
   /** Display name of the user. */
-  user_name?: string;
-  /** Base roles for the user. */
-  base_role: BaseRolesV3Type;
+  display_name?: string;
+  /**
+   * Timestamp of when the user was added to the base.
+   * @format date-time
+   */
+  created_at: string;
+  /**
+   * Timestamp of when the membership was last updated.
+   * @format date-time
+   */
+  updated_at: string;
+  /** Base role as reported on a member read. A superset of `BaseRoles`: `inherit` means the role comes from the workspace rather than the base, and `app-user` is an external app-only collaborator with no ambient base access. Neither can be assigned — they are never valid in a request body. */
+  base_role: BaseRolesResponseV3Type;
   /** Role assigned to the user in the workspace */
-  workspace_role?: WorkspaceRolesV3Type;
+  workspace_role?: WorkspaceRolesResponseV3Type;
 }
 
 export interface BaseMemberV3Type {
@@ -1616,9 +5319,19 @@ export interface BaseMemberV3Type {
    */
   email: string;
   /** Display name of the user. */
-  user_name?: string;
-  /** Base roles for the user. */
-  base_role: BaseRolesV3Type;
+  display_name?: string;
+  /**
+   * Timestamp of when the user was added to the base.
+   * @format date-time
+   */
+  created_at: string;
+  /**
+   * Timestamp of when the membership was last updated.
+   * @format date-time
+   */
+  updated_at: string;
+  /** Base role as reported on a member read. A superset of `BaseRoles`: `inherit` means the role comes from the workspace rather than the base, and `app-user` is an external app-only collaborator with no ambient base access. Neither can be assigned — they are never valid in a request body. */
+  base_role: BaseRolesResponseV3Type;
 }
 
 export interface TableV3Type {
@@ -1637,10 +5350,15 @@ export interface TableV3Type {
   /** Unique identifier for the workspace to which this base belongs to. */
   workspace_id: string;
   /** List of fields associated with this table. */
-  fields: CreateFieldV3Type[];
+  fields: FieldV3Type[];
   /** List of views associated with this table. */
   views: ViewSummaryV3Type[];
 }
+
+/**
+ * A field declared inline while creating a table. Lookup, Rollup, Barcode and QrCode are not accepted here because each one points at another field by id, and those ids do not exist until the table has been created — add such a field afterwards with the create-field endpoint.
+ */
+export type TableCreateFieldV3Type = TableFieldBaseCreateV3Type;
 
 export type CreateFieldV3Type = FieldBaseCreateV3Type;
 
@@ -1652,9 +5370,7 @@ export interface TableCreateV3Type {
   /** Description of the table. */
   description?: string | null;
   meta?: TableMetaV3Type;
-  /** Unique identifier for the data source. Include this information only if the table being created is part of a data source. */
-  source_id?: string;
-  fields?: CreateFieldV3Type[];
+  fields?: TableCreateFieldV3Type[];
 }
 
 export interface TableMetaV3Type {
@@ -1786,6 +5502,106 @@ export interface BaseV3Type {
   }[];
 }
 
+export interface DataUpsertResponseV3Type {
+  records?: DataUpsertRecordResponseV3Type[];
+  /** Present when part of the write was not applied, e.g. computed fields named in the payload. */
+  warnings?: string[];
+  /** Titles of computed fields (Formula, Lookup, Rollup, ...) named in the payload. Their values are calculated, so they were not written. */
+  ignored_fields?: string[];
+}
+
+export interface DataUpsertRecordResponseV3Type {
+  /** Primary key value */
+  id?: string | number;
+  /** Composite PK values (when table has multi-column PK) */
+  id_fields?: object;
+  /** Full record fields after upsert */
+  fields?: object;
+  /** Whether this record was inserted or updated */
+  status?: 'inserted' | 'updated';
+}
+
+export interface DataUpsertRequestV3Type {
+  /** Field titles or IDs to match on (max 3). If a matching record exists it is updated; otherwise a new record is created. When multiple records match the same combination, the request is rejected. */
+  fieldsToMergeOn: string[];
+  /** Records to upsert — single object or array */
+  records: DataUpsertRecordRequestV3Type | DataUpsertRecordRequestV3Type[];
+}
+
+export interface DataUpsertRecordRequestV3Type {
+  /** Field title → value map */
+  fields: object;
+}
+
+export interface FeedbackResponseV3Type {
+  /** Receipt id for the report. */
+  feedbackId: string;
+  status: 'received';
+  /** Earlier report this one matched, when known. */
+  duplicateOf?: string;
+}
+
+export interface FeedbackSubmitV3Type {
+  source: {
+    /** `user_request`: the user asked to send it. `agent_observed`: the agent noticed it (requires `evidence`). */
+    origin: 'user_request' | 'agent_observed';
+    /** Informational only. */
+    agent?: {
+      name?: string;
+      model?: string;
+    };
+  };
+  /** `bug`: the call failed or errored wrongly. `silent_bug`: the call reported success but did the wrong thing. */
+  type:
+    | 'bug'
+    | 'silent_bug'
+    | 'missing_capability'
+    | 'confusing_behavior'
+    | 'docs_gap';
+  /** One line. */
+  summary: string;
+  /** What the caller was trying to accomplish. */
+  intent: string;
+  /** What happened vs what was expected. */
+  details?: string;
+  /** Proposed fix or API shape. */
+  suggestion?: string;
+  /** The failed call. Required when `source.origin` is `agent_observed`. */
+  evidence?: {
+    /** MCP tool name. */
+    toolName?: string;
+    /** REST method. */
+    method?: string;
+    /** REST path. */
+    path?: string;
+    /** `requestId` from the failed call's error response. */
+    requestId?: string;
+    errorMessage?: string;
+  };
+  /** The user's own words (`user_request` only). */
+  userQuote?: string;
+  /** The section the issue falls under: `account`, `records`, `schema`, `views`, `automation`, `interfaces`, `access`, `platform` or `other`. An unrecognised value is stored as `other`. */
+  area?: string;
+  /** The MCP tool family, e.g. `fields`, `filters`, `links`; `other` if none fits. An unrecognised value is stored as `other`. */
+  feature?: string;
+  /** The workspace the issue happened in. Kept only if you can access it. */
+  workspaceId?: string;
+  /** The base the issue happened in. Kept only if you can access it. */
+  baseId?: string;
+}
+
+export interface ErrorV3Type {
+  /**
+   * Stable machine-readable error code, for example `ERR_TABLE_NOT_FOUND`. Match on this rather than on the message. Absent on an unhandled server error.
+   * @example ERR_TABLE_NOT_FOUND
+   */
+  error?: string;
+  /** Human-readable description of what went wrong. Wording is not stable across releases. */
+  message?: string;
+  /** Extra context carried by some errors — the failing validation entries for an invalid request body, or the plan, limit and current count for a plan-limit refusal. Omitted when the error carries none. */
+  details?: any;
+}
+
 /**
  * Model for API Token
  */
@@ -1804,6 +5620,31 @@ export interface ApiTokenType {
    * @example DYh540o8hbWpUGdarekECKLdN5OhlgCUWutVJYX2
    */
   token?: string;
+}
+
+export interface AbuseReportReqType {
+  resource_type:
+    | 'shared_view'
+    | 'interface'
+    | 'dashboard'
+    | 'artifact'
+    | 'automation_email';
+  /** Public share id of the resource, or an email report token */
+  identifier: string;
+  reason:
+    | 'phishing'
+    | 'scam'
+    | 'impersonation'
+    | 'malware'
+    | 'illegal_content'
+    | 'spam'
+    | 'other';
+  name: string;
+  /** @format email */
+  email: string;
+  description: string;
+  /** Honeypot. Must be empty. */
+  website?: string;
 }
 
 /**
@@ -1834,6 +5675,8 @@ export interface ApiTokenListType {
  * Model for Attachment
  */
 export interface AttachmentType {
+  /** FileReference ID for the attachment */
+  id?: string;
   /** Data for uploading */
   data?: any;
   /** The mimetype of the attachment */
@@ -2079,6 +5922,7 @@ export interface SourceType {
   type?:
     | 'mysql'
     | 'mysql2'
+    | 'mssql'
     | 'oracledb'
     | 'pg'
     | 'snowflake'
@@ -2109,6 +5953,10 @@ export interface IntegrationType {
   base_id?: string;
   /** Model for Bool */
   is_private?: BoolType;
+  /** Credential sharing mode for AUTH integrations */
+  credential_mode?: 'shared' | 'per_user';
+  /** EE only. On per-user integrations: environment ids the REQUESTING user has connected (attached to list/read responses; empty when unconnected). */
+  connected_environment_ids?: string[];
   /** Model for Bool */
   is_default?: BoolType;
   /** Integration Type */
@@ -2123,6 +5971,13 @@ export interface IntegrationType {
    * @example mysql2
    */
   created_by?: string;
+  /** EE only. Per-environment config overrides for this integration. Each entry's `config` is decrypted only when the caller may also see the integration's own config (same gate); otherwise it is omitted. Absent/empty in CE. */
+  environments?: {
+    /** The environment this override belongs to */
+    fk_environment_id?: string;
+    /** The per-environment config (decrypted for authorized callers, omitted otherwise) */
+    config?: any;
+  }[];
 }
 
 /**
@@ -2168,6 +6023,7 @@ export interface BaseReqType {
   type?:
     | 'mysql'
     | 'mysql2'
+    | 'mssql'
     | 'oracledb'
     | 'pg'
     | 'snowflake'
@@ -2185,6 +6041,7 @@ export enum IntegrationsType {
   Auth = 'auth',
   Sync = 'sync',
   Communication = 'communication',
+  Channel = 'channel',
   SpreadSheet = 'spread-sheet',
   ProjectManagement = 'project-management',
   Crm = 'crm',
@@ -2195,6 +6052,8 @@ export enum IntegrationsType {
   Ticketing = 'ticketing',
   Storage = 'storage',
   Others = 'others',
+  WorkflowNode = 'workflow-node',
+  Actions = 'actions',
 }
 
 /**
@@ -2216,6 +6075,19 @@ export interface IntegrationReqType {
   sub_type?: string;
   /** ID of integration to be copied from. Used in Copy Integration. */
   copy_from_id?: StringOrNullType;
+  /** Whether the integration is restricted to specific bases */
+  is_restricted?: BoolType;
+  /** Whether the integration is visible only to its creator. Not combinable with credential_mode 'per_user'. */
+  is_private?: BoolType;
+  /** EE only. Credential sharing mode for AUTH integrations: 'shared' (default — one credential everyone uses) or 'per_user' (each user connects their own account). Ignored in CE. */
+  credential_mode?: 'shared' | 'per_user';
+  /** EE only. Per-environment config overrides to apply when creating the integration. Each entry's `config` is persisted as that environment's override (production is skipped — it uses the integration's own config). Ignored in CE. */
+  environments?: {
+    /** The environment this override belongs to */
+    fk_environment_id?: string;
+    /** The per-environment config override */
+    config?: any;
+  }[];
 }
 
 /**
@@ -2363,7 +6235,11 @@ export interface ColumnType {
     | 'CreatedBy'
     | 'LastModifiedBy'
     | 'AI'
-    | 'Order';
+    | 'Order'
+    | 'Meta'
+    | 'Colour'
+    | 'UUID'
+    | 'Deleted';
   /** Is Unsigned? */
   un?: BoolType;
   /** Is unique? */
@@ -2401,7 +6277,8 @@ export type ColumnReqType = (
       NormalColumnRequestType &
       RollupColumnReqType)
 ) & {
-  column_name?: string;
+  /** Model for StringOrNull */
+  column_name?: StringOrNullType;
   /** Model for TextOrNull */
   description?: TextOrNullType;
   /** Column order in a specific view */
@@ -2432,6 +6309,20 @@ export interface CommentReqType {
    * @example 3
    */
   row_id: string;
+  /** Files attached to the comment */
+  attachments?: AttachmentType[];
+  /** Meta info for the comment (e.g. image annotation anchor) */
+  meta?: MetaType;
+  /**
+   * Comment this one replies to. A reply to a reply joins the same thread.
+   * @example cmt043cx4r30343ff
+   */
+  parent_comment_id?: string;
+  /**
+   * Field the comment is about. Omit for a comment on the whole record; replies take their thread's field.
+   * @example cl_8iw2o4ejzvdyna
+   */
+  fk_column_id?: string | null;
 }
 
 /**
@@ -2448,6 +6339,10 @@ export interface CommentUpdateReqType {
    * @example md_ehn5izr99m7d45
    */
   fk_model_id?: string;
+  /** Files attached to the comment */
+  attachments?: AttachmentType[];
+  /** Meta info for the comment (e.g. image annotation anchor) */
+  meta?: MetaType;
 }
 
 /**
@@ -2470,6 +6365,7 @@ export interface FilterType {
     | 'ge'
     | 'gt'
     | 'gte'
+    | 'ieq'
     | 'in'
     | 'is'
     | 'isWithin'
@@ -2482,6 +6378,7 @@ export interface FilterType {
     | 'nanyof'
     | 'nbtw'
     | 'neq'
+    | 'nieq'
     | 'nlike'
     | 'not'
     | 'notblank'
@@ -2501,6 +6398,7 @@ export interface FilterType {
         | 'ge'
         | 'gt'
         | 'gte'
+        | 'ieq'
         | 'in'
         | 'is'
         | 'isWithin'
@@ -2513,6 +6411,7 @@ export interface FilterType {
         | 'nanyof'
         | 'nbtw'
         | 'neq'
+        | 'nieq'
         | 'nlike'
         | 'not'
         | 'notblank'
@@ -2525,6 +6424,14 @@ export interface FilterType {
   comparison_sub_op?:
     | 'daysAgo'
     | 'daysFromNow'
+    | 'hoursAgo'
+    | 'hoursFromNow'
+    | 'minutesAgo'
+    | 'minutesFromNow'
+    | 'nextNumberOfHours'
+    | 'nextNumberOfMinutes'
+    | 'pastNumberOfHours'
+    | 'pastNumberOfMinutes'
     | 'exactDate'
     | 'nextMonth'
     | 'nextNumberOfDays'
@@ -2537,6 +6444,16 @@ export interface FilterType {
     | 'pastMonth'
     | 'pastNumberOfDays'
     | 'pastWeek'
+    | 'thisCalendarWeek'
+    | 'thisCalendarMonth'
+    | 'thisCalendarYear'
+    | 'lastCalendarWeek'
+    | 'lastCalendarMonth'
+    | 'lastCalendarYear'
+    | 'nextCalendarWeek'
+    | 'nextCalendarMonth'
+    | 'nextCalendarYear'
+    | 'dateRange'
     | 'pastYear'
     | 'today'
     | 'tomorrow'
@@ -2545,6 +6462,14 @@ export interface FilterType {
     | (
         | 'daysAgo'
         | 'daysFromNow'
+        | 'hoursAgo'
+        | 'hoursFromNow'
+        | 'minutesAgo'
+        | 'minutesFromNow'
+        | 'nextNumberOfHours'
+        | 'nextNumberOfMinutes'
+        | 'pastNumberOfHours'
+        | 'pastNumberOfMinutes'
         | 'exactDate'
         | 'nextMonth'
         | 'nextNumberOfDays'
@@ -2557,6 +6482,16 @@ export interface FilterType {
         | 'pastMonth'
         | 'pastNumberOfDays'
         | 'pastWeek'
+        | 'thisCalendarWeek'
+        | 'thisCalendarMonth'
+        | 'thisCalendarYear'
+        | 'lastCalendarWeek'
+        | 'lastCalendarMonth'
+        | 'lastCalendarYear'
+        | 'nextCalendarWeek'
+        | 'nextCalendarMonth'
+        | 'nextCalendarYear'
+        | 'dateRange'
         | 'pastYear'
         | 'today'
         | 'tomorrow'
@@ -2578,6 +6513,10 @@ export interface FilterType {
   fk_value_col_id?: StringOrNullType;
   /** Foreign Key to Link Column */
   fk_link_col_id?: StringOrNullType;
+  /** Foreign Key to RLS Policy */
+  fk_rls_policy_id?: StringOrNullType;
+  /** Foreign Key to Button Column */
+  fk_button_col_id?: StringOrNullType;
   /** Unique ID */
   id?: IdType;
   /** Is this filter grouped? */
@@ -2593,6 +6532,10 @@ export interface FilterType {
    * @example 1
    */
   order?: number;
+  /** Whether this filter is enabled. Disabled filters are skipped during evaluation. */
+  enabled?: BoolType;
+  /** Foreign Key to List View Level */
+  fk_level_id?: StringOrNullType;
 }
 
 /**
@@ -2631,6 +6574,7 @@ export interface FilterReqType {
     | 'ge'
     | 'gt'
     | 'gte'
+    | 'ieq'
     | 'in'
     | 'is'
     | 'isWithin'
@@ -2643,6 +6587,7 @@ export interface FilterReqType {
     | 'nanyof'
     | 'nbtw'
     | 'neq'
+    | 'nieq'
     | 'nlike'
     | 'not'
     | 'notblank'
@@ -2662,6 +6607,7 @@ export interface FilterReqType {
         | 'ge'
         | 'gt'
         | 'gte'
+        | 'ieq'
         | 'in'
         | 'is'
         | 'isWithin'
@@ -2674,6 +6620,7 @@ export interface FilterReqType {
         | 'nanyof'
         | 'nbtw'
         | 'neq'
+        | 'nieq'
         | 'nlike'
         | 'not'
         | 'notblank'
@@ -2686,6 +6633,14 @@ export interface FilterReqType {
   comparison_sub_op?:
     | 'daysAgo'
     | 'daysFromNow'
+    | 'hoursAgo'
+    | 'hoursFromNow'
+    | 'minutesAgo'
+    | 'minutesFromNow'
+    | 'nextNumberOfHours'
+    | 'nextNumberOfMinutes'
+    | 'pastNumberOfHours'
+    | 'pastNumberOfMinutes'
     | 'exactDate'
     | 'nextMonth'
     | 'nextNumberOfDays'
@@ -2698,6 +6653,16 @@ export interface FilterReqType {
     | 'pastMonth'
     | 'pastNumberOfDays'
     | 'pastWeek'
+    | 'thisCalendarWeek'
+    | 'thisCalendarMonth'
+    | 'thisCalendarYear'
+    | 'lastCalendarWeek'
+    | 'lastCalendarMonth'
+    | 'lastCalendarYear'
+    | 'nextCalendarWeek'
+    | 'nextCalendarMonth'
+    | 'nextCalendarYear'
+    | 'dateRange'
     | 'pastYear'
     | 'today'
     | 'tomorrow'
@@ -2706,6 +6671,14 @@ export interface FilterReqType {
     | (
         | 'daysAgo'
         | 'daysFromNow'
+        | 'hoursAgo'
+        | 'hoursFromNow'
+        | 'minutesAgo'
+        | 'minutesFromNow'
+        | 'nextNumberOfHours'
+        | 'nextNumberOfMinutes'
+        | 'pastNumberOfHours'
+        | 'pastNumberOfMinutes'
         | 'exactDate'
         | 'nextMonth'
         | 'nextNumberOfDays'
@@ -2718,6 +6691,16 @@ export interface FilterReqType {
         | 'pastMonth'
         | 'pastNumberOfDays'
         | 'pastWeek'
+        | 'thisCalendarWeek'
+        | 'thisCalendarMonth'
+        | 'thisCalendarYear'
+        | 'lastCalendarWeek'
+        | 'lastCalendarMonth'
+        | 'lastCalendarYear'
+        | 'nextCalendarWeek'
+        | 'nextCalendarMonth'
+        | 'nextCalendarYear'
+        | 'dateRange'
         | 'pastYear'
         | 'today'
         | 'tomorrow'
@@ -2732,9 +6715,13 @@ export interface FilterReqType {
   /** Is this filter grouped? */
   is_group?: BoolType;
   /** Logical Operator */
-  logical_op?: 'and' | 'not' | 'or';
+  logical_op?: 'and' | 'not' | 'or' | null | ('and' | 'not' | ('or' & null));
   /** The filter value. Can be NULL for some operators. */
   value?: any;
+  /** Whether this filter is enabled. Disabled filters are skipped during evaluation. */
+  enabled?: BoolType;
+  /** Foreign Key to List View Level */
+  fk_level_id?: StringOrNullType;
 }
 
 export interface FollowerType {
@@ -2752,7 +6739,7 @@ export interface FormType {
   /** Form Columns */
   columns?: FormColumnType[];
   /** Email to sned after form is submitted */
-  email?: StringOrNullType;
+  email?: TextOrNullType;
   /**
    * Foreign Key to Model
    * @example md_rsu68aqjsbyqtl
@@ -2781,6 +6768,8 @@ export interface FormType {
   redirect_after_secs?: StringOrNullType;
   /** URL to redirect after submission */
   redirect_url?: TextOrNullType;
+  /** Auto-save in-progress form data to the visitor's browser localStorage. Restored on return; cleared on submit. */
+  save_draft_to_browser?: BoolType;
   /** Show `Blank Form` after 5 seconds */
   show_blank_form?: BoolType;
   /**
@@ -2797,6 +6786,10 @@ export interface FormType {
    * @example Form View 1
    */
   title?: string;
+  /** Form start date. Before this date, the form shows a countdown and does not accept submissions. */
+  starts_at?: StringOrNullType;
+  /** Form expiration date. After this date, the form will no longer accept submissions. */
+  expires_at?: StringOrNullType;
 }
 
 /**
@@ -2806,7 +6799,7 @@ export interface FormUpdateReqType {
   /** Banner Image URL */
   banner_image_url?: AttachmentReqType | null;
   /** Email to sned after form is submitted */
-  email?: StringOrNullType;
+  email?: TextOrNullType;
   /**
    * The heading of the form
    * @example My Form
@@ -2820,6 +6813,8 @@ export interface FormUpdateReqType {
   redirect_after_secs?: StringOrNullType;
   /** URL to redirect after submission */
   redirect_url?: TextOrNullType;
+  /** Auto-save in-progress form data to the visitor's browser localStorage. Restored on return; cleared on submit. */
+  save_draft_to_browser?: BoolType;
   /** Show `Blank Form` after 5 seconds */
   show_blank_form?: BoolType;
   /**
@@ -2831,6 +6826,10 @@ export interface FormUpdateReqType {
   submit_another_form?: BoolType;
   /** Custom message after the form is successfully submitted */
   success_msg?: TextOrNullType;
+  /** Form start date. Before this date, the form shows a countdown and does not accept submissions. */
+  starts_at?: StringOrNullType;
+  /** Form expiration date. After this date, the form will no longer accept submissions. */
+  expires_at?: StringOrNullType;
 }
 
 /**
@@ -2856,6 +6855,11 @@ export interface FormColumnType {
    * @example 1
    */
   order?: number;
+  /**
+   * Grid layout row grouping id. Columns sharing a row_id render on the same horizontal row (equal width). null means the field is solo / not grouped.
+   * @example fr_12ab34cd
+   */
+  row_id?: string | null;
   /** Is this form column required in submission? */
   required?: BoolType;
   /** Is this column shown in Form? */
@@ -2883,6 +6887,8 @@ export interface FormColumnReqType {
   meta?: MetaType;
   /** The order among all the columns in the form */
   order?: number;
+  /** Grid layout row grouping id. Columns sharing a row_id render on the same horizontal row (equal width). null means the field is solo / not grouped. */
+  row_id?: string | null;
   /** Is this form column required in submission? */
   required?: BoolType;
   /** Is this column shown in Form? */
@@ -2957,6 +6963,8 @@ export interface ButtonType {
   fk_webhook_id?: IdType;
   /** Script ID */
   fk_script_id?: IdType;
+  /** Workflow ID */
+  fk_workflow_id?: IdType;
   /** Foreign Key to Column */
   fk_column_id?: IdType;
   /** Comma separated column ids to be updated with the generated value */
@@ -2965,6 +6973,8 @@ export interface ButtonType {
   fk_integration_id?: string;
   /** AI model */
   model?: string;
+  /** Visibility condition filters for the button */
+  filters?: FilterType[];
 }
 
 /**
@@ -3172,6 +7182,8 @@ export interface GridColumnType {
    * @example asc
    */
   group_by_sort?: StringOrNullType;
+  /** Whether this group-by is enabled. Disabled group-bys retain their config but are not applied. */
+  group_by_enabled?: BoolType;
   /**
    * Aggregation Type
    * @example sum
@@ -3203,12 +7215,14 @@ export interface GridColumnReqType {
    * Group By Order
    * @example 1
    */
-  group_by_order?: number;
+  group_by_order?: any;
   /**
    * Group By Sort
    * @example asc
    */
   group_by_sort?: StringOrNullType;
+  /** Whether this group-by is enabled. Disabled group-bys retain their config but are not applied. */
+  group_by_enabled?: BoolType;
   /**
    * Aggregation
    * @example sum
@@ -3227,6 +7241,25 @@ export interface GridUpdateReqType {
   row_height?: number;
   /** Meta Info for grid view */
   meta?: MetaType;
+}
+
+/**
+ * Comment-source webhook filters (only used when event = 'comment'). Stored as JSON on the hook.
+ */
+export interface CommentHookConfigType {
+  /** Only fire for comments that @mention a user. */
+  mention?: {
+    enabled?: boolean;
+    /** anyone = any mention; specific = only mentions of user_ids */
+    scope?: 'anyone' | 'specific';
+    user_ids?: string[];
+  };
+  /** Include or exclude comments authored by specific users (e.g. exclude API/automation accounts to prevent loops). */
+  commenter?: {
+    enabled?: boolean;
+    mode?: 'include' | 'exclude';
+    user_ids?: string[];
+  };
 }
 
 /**
@@ -3251,7 +7284,7 @@ export interface HookType {
    * Event Type for the operation
    * @example after
    */
-  event?: 'after' | 'before' | 'manual';
+  event?: 'view' | 'field' | 'after' | 'before' | 'manual' | 'comment';
   /**
    * Foreign Key to Model
    * @example md_rsu68aqjsbyqtl
@@ -3265,7 +7298,17 @@ export interface HookType {
    * Hook Operation
    * @example insert
    */
-  operation?: ('insert' | 'update' | 'delete' | 'trigger')[];
+  operation?: (
+    | 'insert'
+    | 'update'
+    | 'delete'
+    | 'trigger'
+    | 'added'
+    | 'edited'
+    | 'deleted'
+    | 'resolved'
+    | 'reopened'
+  )[];
   /**
    * Retry Count
    * @example 10
@@ -3296,6 +7339,8 @@ export interface HookType {
   /** Is this hook only trigger when some fields are affected */
   trigger_field?: boolean;
   trigger_fields?: string[];
+  /** Comment-source filters (mention / commenter). Only used when event = 'comment'. */
+  comment_config?: CommentHookConfigType | null;
 }
 
 /**
@@ -3317,7 +7362,7 @@ export interface HookReqType {
    * Event Type for the operation
    * @example after
    */
-  event: 'after' | 'before' | 'manual';
+  event: 'view' | 'field' | 'after' | 'before' | 'manual' | 'comment';
   /**
    * Foreign Key to Model
    * @example md_rsu68aqjsbyqtl
@@ -3331,7 +7376,17 @@ export interface HookReqType {
    * Hook Operation
    * @example insert
    */
-  operation: ('insert' | 'update' | 'delete' | 'trigger')[];
+  operation: (
+    | 'insert'
+    | 'update'
+    | 'delete'
+    | 'trigger'
+    | 'added'
+    | 'edited'
+    | 'deleted'
+    | 'resolved'
+    | 'reopened'
+  )[];
   /**
    * Retry Count
    * @example 10
@@ -3359,6 +7414,10 @@ export interface HookReqType {
   /** Is this hook only trigger when some fields are affected */
   trigger_field?: boolean;
   trigger_fields?: string[];
+  /** Optional list of filter rows to attach to this hook in the same call. Useful for atomic save (one op = hook + filters) so undo restores both as one unit. */
+  filters?: FilterReqType[];
+  /** Comment-source filters (mention / commenter). Only used when event = 'comment'. */
+  comment_config?: CommentHookConfigType | null;
 }
 
 /**
@@ -3392,7 +7451,7 @@ export interface HookLogType {
    * Hook Event
    * @example after
    */
-  event?: 'after' | 'before' | 'manual';
+  event?: 'field' | 'view' | 'after' | 'before' | 'manual' | 'comment';
   /**
    * Execution Time in milliseconds
    * @example 98
@@ -3408,7 +7467,16 @@ export interface HookLogType {
    * Hook Operation
    * @example insert
    */
-  operation?: 'insert' | 'update' | 'delete' | 'trigger';
+  operation?:
+    | 'insert'
+    | 'update'
+    | 'delete'
+    | 'trigger'
+    | 'added'
+    | 'edited'
+    | 'deleted'
+    | 'resolved'
+    | 'reopened';
   /**
    * Hook Payload
    * @example {"method":"POST","body":"{{ json data }}","headers":[{}],"parameters":[{}],"auth":"","path":"https://webhook.site/6eb45ce5-b611-4be1-8b96-c2965755662b"}
@@ -3473,6 +7541,14 @@ export interface KanbanType {
   columns?: KanbanColumnType[];
   /** Meta Info for Kanban */
   meta?: MetaType;
+  /** Per-stack summary function (aggregation key) */
+  summary_fn?: StringOrNullType;
+  /** Per-stack summary calculation field */
+  fk_summary_col_id?: StringOrNullType;
+  /** Per-stack summary label ({ mode, text }) */
+  summary_label?: MetaType;
+  /** Per-stack summary colour rules ({ rules, default_color }) */
+  summary_colors?: MetaType;
   /**
    * Kanban Title
    * @example My Kanban
@@ -3518,6 +7594,14 @@ export interface KanbanUpdateReqType {
   fk_cover_image_col_id?: StringOrNullType;
   /** Meta Info */
   meta?: MetaType;
+  /** Per-stack summary function (aggregation key) */
+  summary_fn?: StringOrNullType;
+  /** Per-stack summary calculation field */
+  fk_summary_col_id?: StringOrNullType;
+  /** Per-stack summary label ({ mode, text }) */
+  summary_label?: MetaType;
+  /** Per-stack summary colour rules ({ rules, default_color }) */
+  summary_colors?: MetaType;
 }
 
 /**
@@ -3602,6 +7686,65 @@ export interface CalendarColumnType {
 }
 
 /**
+ * Model for Date Dependency
+ */
+export interface DateDependencyType {
+  /** Unique identifier */
+  id?: IdType;
+  /** Foreign Key to Model (Table) */
+  fk_model_id?: IdType;
+  /** Foreign Key to start date Column */
+  fk_start_date_field_id?: StringOrNullType;
+  /** Foreign Key to end date Column */
+  fk_end_date_field_id?: StringOrNullType;
+  /** Foreign Key to duration Column */
+  fk_duration_field_id?: StringOrNullType;
+  /** Foreign Key to link-row Column used for predecessor/successor dependency */
+  fk_dependency_linkrow_field_id?: StringOrNullType;
+  /** Whether the linkrow field links to predecessors or successors */
+  dependency_linkrow_role?: 'predecessors' | 'successors';
+  /** Which date from predecessor drives which date in successor */
+  dependency_connection_type?:
+    | 'end-to-start'
+    | 'end-to-end'
+    | 'start-to-end'
+    | 'start-to-start';
+  /** Type of buffer between predecessor end and successor start */
+  dependency_buffer_type?: 'flexible' | 'fixed' | 'none';
+  /** Buffer in days between predecessor and successor */
+  dependency_buffer_days?: number;
+  /** Whether to include weekends in date calculations */
+  include_weekends?: boolean;
+  /** Whether the date dependency rule is active */
+  is_active?: boolean;
+}
+
+/**
+ * Request model for creating/updating Date Dependency
+ */
+export interface DateDependencyReqType {
+  /** Foreign Key to start date Column */
+  fk_start_date_field_id?: StringOrNullType;
+  /** Foreign Key to end date Column */
+  fk_end_date_field_id?: StringOrNullType;
+  /** Foreign Key to duration Column */
+  fk_duration_field_id?: StringOrNullType;
+  /** Foreign Key to link-row Column */
+  fk_dependency_linkrow_field_id?: StringOrNullType;
+  dependency_linkrow_role?: 'predecessors' | 'successors';
+  dependency_connection_type?:
+    | 'end-to-start'
+    | 'end-to-end'
+    | 'start-to-end'
+    | 'start-to-start';
+  dependency_buffer_type?: 'flexible' | 'fixed' | 'none';
+  /** @min 0 */
+  dependency_buffer_days?: number;
+  include_weekends?: boolean;
+  is_active?: boolean;
+}
+
+/**
  * Model for Calendar Date Range
  */
 export interface CalendarRangeType {
@@ -3609,8 +7752,8 @@ export interface CalendarRangeType {
   fk_from_column_id?: IdType;
   /** Foreign Key to View */
   fk_view_id?: StringOrNullType;
-  /** Base ID */
-  label?: string;
+  /** Label shown on the range's cards */
+  label?: string | null;
 }
 
 /**
@@ -3654,7 +7797,7 @@ export interface LinkToAnotherColumnReqType {
   /** The title of the virtual column */
   title: string;
   /** The type of the relationship */
-  type: 'bt' | 'hm' | 'mm' | 'oo';
+  type: 'bt' | 'hm' | 'mm' | 'om' | 'mo' | 'oo';
   /** Abstract type of the relationship */
   uidt: 'LinkToAnotherRecord' | 'Links';
   /** Is this relationship virtual? */
@@ -3689,6 +7832,8 @@ export interface LinkToAnotherRecordType {
   base_id?: string;
   fk_related_source_id?: string;
   fk_mm_source_id?: string;
+  version?: number;
+  fk_display_value_column_id?: string | null;
 }
 
 /**
@@ -3708,6 +7853,8 @@ export interface LookupType {
    * @example 1
    */
   order?: number;
+  /** Error Message */
+  error?: string;
 }
 
 /**
@@ -3813,11 +7960,8 @@ export interface MapColumnType {
    * @example p_xm3thidrblw4n7
    */
   base_id?: string;
-  /**
-   * Whether to show this column or not
-   * @example 1
-   */
-  show?: number;
+  /** Whether to show this column or not */
+  show?: BoolType;
 }
 
 /**
@@ -3920,7 +8064,11 @@ export interface NormalColumnRequestType {
     | 'CreatedBy'
     | 'LastModifiedBy'
     | 'AI'
-    | 'Order';
+    | 'Order'
+    | 'Deleted'
+    | 'Meta'
+    | 'Colour'
+    | 'UUID';
   /** Is this column unique? */
   un?: BoolType;
   /** Is this column unique? */
@@ -3958,7 +8106,7 @@ export interface PaginatedType {
    */
   offset?: number;
   /**
-   * The number of pages
+   * The number of records per page
    * @example 10
    */
   pageSize?: number;
@@ -3967,6 +8115,20 @@ export interface PaginatedType {
    * @example 1
    */
   totalRows?: number;
+}
+
+/**
+ * Model for Paginated
+ */
+export interface PaginatedV3Type {
+  /** URL to access next page */
+  next?: string;
+  /** URL to access previous page */
+  prev?: string;
+  /** URL to access current page data with next set of nested fields data */
+  nestedNext?: string;
+  /** URL to access current page data with previous set of nested fields data */
+  nestedPrev?: string;
 }
 
 /**
@@ -3979,6 +8141,8 @@ export type PasswordType = string;
  * Model for Password Change Request
  */
 export interface PasswordChangeReqType {
+  /** Also revoke OAuth grants and the user's API, MCP and app tokens. Sessions are always ended. */
+  disconnectApps?: boolean;
   currentPassword: string;
   newPassword: string;
 }
@@ -3998,6 +8162,8 @@ export interface PasswordForgotReqType {
  * Model for Password Reset Request
  */
 export interface PasswordResetReqType {
+  /** Also revoke OAuth grants and the user's API, MCP and app tokens. Sessions are always ended. */
+  disconnectApps?: boolean;
   /**
    * New password
    * @example newpassword
@@ -4027,7 +8193,7 @@ export interface PluginType {
   description?: string;
   /** Documentation of plugin (Not in use) */
   docs?: string;
-  /** Plugin Icon (Not in use) */
+  /** Plugin Icon - IconMapKey. Takes priority over 'logo' if both are provided. */
   icon?: string;
   /** Unique ID */
   id?: IdType;
@@ -4157,11 +8323,15 @@ export interface BaseType {
     /** List of subjects (users or groups) for the permission */
     subjects?: {
       /** Type of the subject */
-      type: 'user' | 'group';
+      type: 'user' | 'team' | 'appTeam' | 'agent';
       /** ID of the subject */
       id: string;
     }[];
   }[];
+  /** Indicates if the base is an environment instance */
+  is_lane_instance?: BoolType;
+  /** Indicates if the base is a production base (has at least one environment instance derived from it) */
+  has_lane_instances?: BoolType;
 }
 
 /**
@@ -4201,10 +8371,10 @@ export interface ProjectReqType {
    */
   status?: StringOrNullType;
   type?: 'database' | 'documentation' | 'dashboard';
-  /** List of Linked Database Base IDs (only used for Dashboard Projects so far) */
-  linked_db_project_ids?: string[];
   /** Base Meta */
   meta?: MetaType;
+  /** Workspace ID */
+  fk_workspace_id?: string;
 }
 
 /**
@@ -4228,8 +8398,6 @@ export interface ProjectUpdateReqType {
    * @example locked
    */
   status?: StringOrNullType;
-  /** List of Linked Database Base IDs (only used for Dashboard Projects so far) */
-  linked_db_project_ids?: string[];
   /**
    * The order of the list of projects.
    * @min 0
@@ -4252,7 +8420,8 @@ export interface ProjectUserReqType {
     | 'guest'
     | 'owner'
     | 'viewer'
-    | 'creator';
+    | 'creator'
+    | 'inherit';
 }
 
 /**
@@ -4272,7 +8441,8 @@ export interface ProjectUserUpdateReqType {
     | 'guest'
     | 'owner'
     | 'viewer'
-    | 'creator';
+    | 'creator'
+    | 'inherit';
 }
 
 /**
@@ -4308,13 +8478,26 @@ export interface RollupType {
    */
   rollup_function?:
     | 'count'
+    | 'countAll'
     | 'min'
     | 'max'
     | 'avg'
     | 'sum'
     | 'countDistinct'
     | 'sumDistinct'
-    | 'avgDistinct';
+    | 'avgDistinct'
+    | 'formula';
+  /**
+   * Formula over `values` (the linked records' values) when rollup_function is `formula`
+   * @example SUM(values) * 1.1
+   */
+  rollup_formula?: string;
+  /** Typed parse tree of rollup_formula */
+  parsed_tree?: any;
+  /** Error Message */
+  error?: string;
+  /** Resolved result type, set when the rollup returns a date (min/max over a Date, DateTime, CreatedTime or LastModifiedTime field). Read-only, not persisted. */
+  result_uidt?: 'Date' | 'DateTime';
 }
 
 /**
@@ -4332,11 +8515,18 @@ export interface RollupColumnReqType {
     | 'avg'
     | 'avgDistinct'
     | 'count'
+    | 'countAll'
     | 'countDistinct'
     | 'max'
     | 'min'
     | 'sum'
-    | 'sumDistinct';
+    | 'sumDistinct'
+    | 'formula';
+  /**
+   * Formula over `values` (the linked records' values), required when rollup_function is `formula`
+   * @example SUM(values) * 1.1
+   */
+  rollup_formula?: string | null;
   /** UI DataType */
   uidt?: 'Rollup';
 }
@@ -4380,13 +8570,8 @@ export interface SelectOptionsType {
  */
 export interface SharedBaseReqType {
   /**
-   * Password to protect the base
-   * @example password123
-   */
-  password?: string;
-  /**
    * The role given the target user
-   * @example editor
+   * @example viewer
    */
   roles?: 'commenter' | 'editor' | 'viewer';
 }
@@ -4414,6 +8599,8 @@ export interface SharedViewReqType {
   meta?: MetaType;
   /** Password to restrict access */
   password?: StringOrNullType;
+  /** Custom URL path of the shared view; `null` removes it */
+  custom_url_path?: StringOrNullType;
 }
 
 /**
@@ -4481,6 +8668,14 @@ export interface SortType {
    * @example p_9sx43moxhqtjm3
    */
   base_id?: string;
+  /** Foreign Key to List View Level */
+  fk_level_id?: StringOrNullType;
+  /** When set, scopes this sort to a lookup column (it orders that lookup's relation sub-query) instead of a view */
+  fk_lookup_col_id?: StringOrNullType;
+  /** How a SingleSelect field is ordered: `alphabetical` (default, by option text) or `option_order` (by the field's option order). Only SingleSelect fields support `option_order`. */
+  order_by?: 'alphabetical' | 'option_order' | null;
+  /** Whether this sort is enabled. Disabled sorts are skipped during evaluation. */
+  enabled?: boolean | null;
 }
 
 /**
@@ -4501,6 +8696,14 @@ export interface SortReqType {
   fk_column_id?: IdType;
   /** Sort direction */
   direction?: 'asc' | 'desc';
+  /** Foreign Key to List View Level */
+  fk_level_id?: StringOrNullType;
+  /** Whether this sort is enabled. Disabled sorts are skipped during evaluation. */
+  enabled?: boolean | null;
+  /** How a SingleSelect field is ordered: `alphabetical` (default, by option text) or `option_order` (by the field's option order). Only SingleSelect fields support `option_order`. */
+  order_by?: 'alphabetical' | 'option_order' | null;
+  /** The order in which the sort is applied relative to other sorts on the view. */
+  order?: number | null;
 }
 
 /**
@@ -4539,6 +8742,10 @@ export type IdOrNullType = IdType | null;
 export interface TableType {
   /** Unique Source ID */
   source_id?: string;
+  /** ID of the base-level section this table is grouped under, if any */
+  fk_base_section_id?: string | null;
+  /** Date dependency rule for this table */
+  date_dependency?: DateDependencyType | null;
   /** The columns included in this table */
   columns?: ColumnType[];
   /** Column Models grouped by IDs */
@@ -4573,6 +8780,10 @@ export interface TableType {
   type?: string;
   /** Is this table synced? */
   synced?: BoolType;
+  /** Is record trash disabled for this table? */
+  trash_disabled?: BoolType;
+  /** Custom trash retention period in days. null = use default. */
+  trash_retention_days?: number | null;
 }
 
 /**
@@ -4642,6 +8853,10 @@ export interface UserType {
   is_new_user?: boolean;
   /** Access token version */
   token_version?: string;
+  /** Set to true when the user has been blocked by an administrator. */
+  blocked?: boolean;
+  /** Operator-facing reason a user was blocked. Never echoed to the blocked user. */
+  blocked_reason?: string;
   /** Meta data for user */
   meta?: MetaType;
 }
@@ -4707,8 +8922,6 @@ export interface ViewType {
   show: BoolType;
   /** Should show system fields in this view? */
   show_system_fields?: BoolType;
-  /** Is this view default view for the model? */
-  is_default?: BoolType;
   /** View Title */
   title: string;
   /** View Type */
@@ -4723,9 +8936,18 @@ export interface ViewType {
     | KanbanType
     | MapType
     | CalendarType
-    | (FormType & GalleryType & GridType & KanbanType & MapType & CalendarType);
+    | ListType
+    | (FormType &
+        GalleryType &
+        GridType &
+        KanbanType &
+        MapType &
+        CalendarType &
+        ListType);
   /** ID of view owner user */
   owned_by?: IdType;
+  /** Whether this view can be used as a source for internal sync. */
+  allow_sync?: BoolType;
   /** The row coloring mode whether it is select, condition or not set */
   row_coloring_mode?: 'filter' | 'select';
   /** ID of custom url */
@@ -4761,6 +8983,16 @@ export interface ViewCreateReqType {
   fk_geo_data_col_id?: StringOrNullType;
   /** Calendar Range or Null */
   calendar_range?: CalendarRangeOrNullType;
+  /**
+   * Description of the view.
+   * @example This is a grid view.
+   */
+  description?: TextOrNullType;
+  /**
+   * Lock type of View. Applied as the initial mode on create.
+   * @example collaborative
+   */
+  lock_type?: 'collaborative' | 'locked' | 'personal';
 }
 
 /**
@@ -4804,10 +9036,12 @@ export interface ViewUpdateReqType {
   show_system_fields?: BoolType;
   /** ID of view owner user */
   owned_by?: IdType;
+  /** Whether this view can be used as a source for internal sync. */
+  allow_sync?: BoolType;
 }
 
 /**
- * Model for View Column Update Request
+ * Model for View Column Update Request. Applies `show` and `order` (plus `underline`/`bold`/`italic` on calendar, timeline and gantt views, and `group_by`/`group_by_order`/`group_by_sort`/`group_by_enabled` on gallery views). On a grid, `width` and the `group_by*` properties are ignored; use the Grid Column Update endpoint (`PATCH /api/v1/db/meta/grid-columns/{columnId}`) for those.
  */
 export interface ViewColumnUpdateReqType {
   /** View Title */
@@ -4818,6 +9052,20 @@ export interface ViewColumnUpdateReqType {
    * @example 1
    */
   order?: number;
+  /** Gallery only: group by this column */
+  group_by?: BoolType;
+  /**
+   * Gallery only: position of this column among the group-bys
+   * @example 1
+   */
+  group_by_order?: number | null;
+  /**
+   * Gallery only: group order
+   * @example asc
+   */
+  group_by_sort?: 'asc' | 'desc' | 'count-asc' | 'count-desc' | null;
+  /** Gallery only: whether this group-by is applied. Disabled group-bys keep their config. */
+  group_by_enabled?: BoolType;
 }
 
 /**
@@ -4941,6 +9189,12 @@ export type NestedListCopyPasteOrDeleteAllReqType = {
   fk_related_model_id: string;
 }[];
 
+export type NestedBulkLinkByDisplayValueReqType = {
+  columnId: string;
+  rowId: string;
+  displayValues: string[];
+}[];
+
 /**
  * Model for Kanban Column Request
  */
@@ -4967,6 +9221,20 @@ export interface GalleryColumnReqType {
    * @example 1
    */
   order?: number;
+  /** Group By */
+  group_by?: BoolType;
+  /**
+   * Group By Order
+   * @example 1
+   */
+  group_by_order?: number | null;
+  /**
+   * Group By Sort
+   * @example asc
+   */
+  group_by_sort?: 'asc' | 'desc' | 'count-asc' | 'count-desc' | null;
+  /** Whether this group-by is enabled. Disabled group-bys retain their config but are not applied. */
+  group_by_enabled?: BoolType;
 }
 
 /**
@@ -5038,6 +9306,11 @@ export interface CommentType {
    */
   parent_comment_id?: IdType;
   /**
+   * Field the comment is about; null = the whole record
+   * @example cl_8iw2o4ejzvdyna
+   */
+  fk_column_id?: string | null;
+  /**
    * Source ID
    * @example src0Adp9PMG9o7uJy
    */
@@ -5064,6 +9337,10 @@ export interface CommentType {
   updated_at?: string;
   /** Whether the comment has been deleted by the user or not */
   is_deleted?: boolean;
+  /** Files attached to the comment */
+  attachments?: AttachmentType[];
+  /** Meta info for the comment (e.g. image annotation anchor) */
+  meta?: MetaType;
 }
 
 /**
@@ -5091,8 +9368,8 @@ export interface UserCommentNotificationPreferenceType {
    * @example mod0Adp9PMG9o7uJy
    */
   fk_model_id?: IdType;
-  /** Is Read */
-  preference?: 'ALL_COMMENTS' | 'ONLY_MENTIONS';
+  /** Comment notification preference for the record */
+  preferences?: 'all' | 'mentions';
   /** Created At */
   created_at?: string;
   /** Updated At */
@@ -5176,11 +9453,144 @@ export interface SnapshotType {
   created_by?: IdType;
   /** Status of the Snapshot */
   status?: string;
+  /** Whether the snapshot was created by a schedule */
+  is_auto?: BoolType;
+}
+
+/**
+ * Model for Snapshot Schedule
+ */
+export interface SnapshotScheduleType {
+  /** Unique ID */
+  id?: IdType;
+  /** Foreign Key to Base */
+  base_id?: IdType;
+  /** Foreign Key to Workspace */
+  fk_workspace_id?: IdType;
+  /** Whether the schedule is active */
+  enabled?: BoolType;
+  /** Schedule frequency preset or custom cron */
+  frequency?: 'daily' | 'weekly' | 'monthly' | 'cron';
+  /** Frequency-specific configuration */
+  config?: {
+    /** Time of day HH:mm (daily/weekly/monthly) */
+    time?: string;
+    /** Day of week 0-6, Sunday=0 (weekly) */
+    dayOfWeek?: number;
+    /** Day of month 1-31 (monthly) */
+    dayOfMonth?: number;
+    /** Custom cron expression (cron frequency) */
+    cron?: string;
+  };
+  /** IANA timezone the schedule is evaluated in */
+  timezone?: string;
+  /** Normalized cron expression (server-computed) */
+  cron_expression?: string;
+  /** Retention: number of automatic snapshots to keep */
+  keep_last?: number;
+  /** Retention: delete automatic snapshots older than this many days */
+  delete_after_days?: number;
+  /** Next scheduled run time (ISO, UTC) */
+  next_run_at?: string;
+  /** Last scheduled run time (ISO, UTC) */
+  last_run_at?: string;
+  /** User ID of the creator */
+  created_by?: IdType;
+  /**
+   * Date of creation
+   * @format date
+   */
+  created_at?: string;
+  /**
+   * Date of last update
+   * @format date
+   */
+  updated_at?: string;
+}
+
+/**
+ * Model for Script
+ */
+export interface ScriptType {
+  /** Unique ID */
+  id?: string;
+  /** Title of the Script */
+  title?: string;
+  /** Description of the Script */
+  description?: string;
+  /** Meta data for the Script */
+  meta?: object;
+  /** Config for the Script */
+  config?: object;
+  /** Order of the Script */
+  order?: number;
+  /** ID of the automation folder this script is grouped under, if any */
+  fk_automation_section_id?: string | null;
+  /** Base ID */
+  base_id?: IdType;
+  /** Workspace ID */
+  fk_workspace_id?: IdType;
+  /** User ID of the creator */
+  created_by?: IdType;
+  /** Code of the script */
+  script?: string;
+  /** Last updated time */
+  updated_at?: string;
+  /** Creation time */
+  created_at?: string;
+}
+
+/**
+ * Model for Workflow
+ */
+export interface WorkflowType {
+  /** Unique ID */
+  id?: string;
+  /** Title of the Workflow */
+  title?: string;
+  /** Description of the Workflow */
+  description?: string;
+  /** Base ID */
+  base_id?: IdType;
+  /** Workspace ID */
+  fk_workspace_id?: IdType;
+  /** Whether the workflow is enabled */
+  enabled?: boolean;
+  /** Nodes configuration for the workflow workflow */
+  nodes?: MetaType;
+  /** Edges configuration for the workflow workflow */
+  edges?: MetaType;
+  /** Meta data for the Workflow */
+  meta?: MetaType;
+  /** Draft data for the Workflow */
+  draft?: {
+    /** Nodes configuration for the draft workflow */
+    nodes?: MetaType;
+    /** Edges configuration for the draft workflow */
+    edges?: MetaType;
+  };
+  /** The order of the workflow in the list */
+  order?: number;
+  /** ID of the automation folder this workflow is grouped under, if any */
+  fk_automation_section_id?: string | null;
+  /** Latest run of the workflow (runs the trigger filtered out are ignored); list responses only */
+  last_run?: {
+    /** Run status */
+    status?: string;
+    /** When the run was created */
+    at?: string;
+  } | null;
+  /** Last updated time */
+  updated_at?: string;
+  /** Creation time */
+  created_at?: string;
+  /** User ID of the creator */
+  created_by?: IdType;
+  /** User ID of the last updated user */
+  updated_by?: IdType;
 }
 
 export interface ExtensionReqType {
-  /** Unique Base ID */
-  base_id?: IdType;
   /** Extension Title */
   title?: string;
   /** Extension ID */
@@ -5211,6 +9621,7 @@ export enum ButtonActionsType {
   Url = 'url',
   Ai = 'ai',
   Script = 'script',
+  Workflow = 'workflow',
 }
 
 /**
@@ -5233,6 +9644,206 @@ export interface CustomUrlType {
   original_path?: string;
   /** Custom url path */
   custom_path?: string;
+}
+
+/**
+ * Model for List View Level
+ */
+export interface ListViewLevelType {
+  /** Unique ID for Level */
+  id?: string;
+  /** Foreign Key to View */
+  fk_view_id?: string;
+  /** Level number (1, 2, or 3) */
+  level?: number;
+  /** Foreign Key to Model (table) for this level */
+  fk_model_id?: string;
+  /** Foreign Key to Link Column connecting levels */
+  fk_link_column_id?: string;
+  /** Enable nested records (Level 1 only) */
+  enable_nested_records?: BoolType;
+  /** Foreign Key to Self-Link Column */
+  fk_self_link_column_id?: string;
+  /** Wrap column headers in this level */
+  wrap_headers?: BoolType;
+  /** Meta data for this level */
+  meta?: MetaType;
+}
+
+/**
+ * Model for List View
+ */
+export interface ListType {
+  /** The ID of the source that this view belongs to */
+  source_id?: string;
+  /** Columns in this view */
+  columns?: ListColumnType[];
+  /** Foreign Key to View */
+  fk_view_id?: string;
+  /** Meta data for this view */
+  meta?: MetaType;
+  /** The order of the list */
+  order?: number;
+  /** The ID of the base that this view belongs to */
+  base_id?: string;
+  /** To show this view or not */
+  show?: boolean;
+  /** Title of List View */
+  title?: string;
+  /** Show empty parent sections */
+  show_empty_parents?: BoolType;
+  /** Row height for this list view */
+  row_height?: number;
+  /** Foreign Key to Prefix Column */
+  fk_prefix_column_id?: StringOrNullType;
+  /** Levels configuration for this list view */
+  levels?: ListViewLevelType[];
+}
+
+/**
+ * Model for List Column
+ */
+export interface ListColumnType {
+  /** The ID of the source */
+  source_id?: string;
+  /** Foreign Key to Column */
+  fk_column_id?: string;
+  /** Foreign Key to View */
+  fk_view_id?: string;
+  /** Foreign Key to Level */
+  fk_level_id?: string;
+  /** Unique ID of List Column */
+  id?: string;
+  /** The order in the list of columns */
+  order?: number;
+  /** The ID of the base */
+  base_id?: string;
+  /** Whether to show this column or not */
+  show?: number;
+  /** Column width */
+  width?: string;
+}
+
+/**
+ * Model for List View Update Request
+ */
+export interface ListUpdateReqType {
+  /** Meta data for this view */
+  meta?: MetaType;
+  /** Show empty parent sections */
+  show_empty_parents?: BoolType;
+  /** Row height for this list view */
+  row_height?: number;
+  /** Foreign Key to Prefix Column */
+  fk_prefix_column_id?: StringOrNullType;
+  /** Levels configuration for this list view */
+  levels?: ListViewLevelReqType[];
+}
+
+/**
+ * Model for List View Level Request
+ */
+export interface ListViewLevelReqType {
+  /** Level number (1, 2, or 3) */
+  level: number;
+  /** Foreign Key to Model (table) for this level */
+  fk_model_id: string;
+  /** Foreign Key to Link Column */
+  fk_link_column_id?: StringOrNullType;
+  /** Model for Bool */
+  enable_nested_records?: BoolType;
+  /** Foreign Key to Self-Link Column */
+  fk_self_link_column_id?: StringOrNullType;
+  /** Wrap column headers in this level */
+  wrap_headers?: BoolType;
+}
+
+export interface WorkspaceUserType {
+  /** @format email */
+  email?: string;
+  fk_user_id?: string;
+  invite_accepted?: boolean;
+  invite_token?: string;
+  roles?: string;
+}
+
+export interface WorkspaceUserInviteType {
+  /** @format email */
+  email?: string;
+  roles?: string;
+}
+
+export interface WorkspaceUserListType {
+  list?: WorkspaceUserType[];
+  /** Model for Paginated */
+  pageInfo?: PaginatedType;
+}
+
+/**
+ * Model for Integration List
+ */
+export interface IntegrationListType {
+  /** List of Integration Models */
+  list: IntegrationType[];
+  /** Pagination Info */
+  pageInfo: PaginatedType;
+}
+
+/**
+ * Model for Base Trash Entry
+ */
+export interface BaseTrashType {
+  /** Unique Trash Entry ID */
+  id?: IdType;
+  /** Workspace ID */
+  fk_workspace_id?: IdType;
+  /** Base ID */
+  base_id?: IdType;
+  /** Type of the trashed resource */
+  resource_type?:
+    | 'table'
+    | 'view'
+    | 'field'
+    | 'dashboard'
+    | 'widget'
+    | 'script'
+    | 'workflow'
+    | 'extension'
+    | 'record'
+    | 'hook'
+    | 'app'
+    | 'document';
+  /** ID of the trashed resource */
+  resource_id?: IdType;
+  /** Type of the parent entity */
+  parent_type?: string;
+  /** ID of the parent entity */
+  parent_id?: IdType;
+  /** Display name of the trashed resource */
+  name?: string;
+  /** Display name of the parent entity */
+  parent_name?: string;
+  /** ID of the user who deleted */
+  deleted_by?: IdType;
+  /**
+   * Timestamp of deletion
+   * @format date-time
+   */
+  deleted_at?: string;
+  /** JSON string tracking cascade effects */
+  related_items?: string;
+  /** Resource-specific metadata for UI rendering (e.g. view type, table icon, field uidt) */
+  meta?: object;
+}
+
+/**
+ * Model for Base Trash List
+ */
+export interface BaseTrashListType {
+  /** List of Base Trash Entries */
+  list: BaseTrashType[];
+  /** Pagination Info */
+  pageInfo: PaginatedType;
 }
 
 import type {
@@ -5780,6 +10391,8 @@ export class Api<
    * @example Password has been reset successfully
    *\
   msg?: string,
+  \** Whether apps and tokens were disconnected. False when disconnectApps was asked for but failed; the password is reset either way. *\
+  appsDisconnected?: boolean,
 
 }` OK
  * @response `400` `{
@@ -5800,6 +10413,8 @@ export class Api<
            * @example Password has been reset successfully
            */
           msg?: string;
+          /** Whether apps and tokens were disconnected. False when disconnectApps was asked for but failed; the password is reset either way. */
+          appsDisconnected?: boolean;
         },
         {
           /** @example BadRequest [Error]: <ERROR MESSAGE> */
@@ -6277,6 +10892,26 @@ export class Api<
    * @example true
    *\
   invite_only_signup?: boolean,
+  \**
+   * Restrict workspace creation to super admin only
+   * @example false
+   *\
+  restrict_workspace_creation?: boolean,
+  \**
+   * Show the email/password sign-in form alongside SSO (self-hosted only)
+   * @example false
+   *\
+  allow_email_signin_with_sso?: boolean,
+  \**
+   * Let visitors of public shares report them for abuse
+   * @example true
+   *\
+  allow_reporting_abuse?: boolean,
+  \**
+   * Email that receives abuse reports (self-hosted only). Empty means all super admins
+   * @example abuse@example.com
+   *\
+  abuse_contact_email?: string,
 
 }` OK
  * @response `400` `{
@@ -6293,6 +10928,26 @@ export class Api<
            * @example true
            */
           invite_only_signup?: boolean;
+          /**
+           * Restrict workspace creation to super admin only
+           * @example false
+           */
+          restrict_workspace_creation?: boolean;
+          /**
+           * Show the email/password sign-in form alongside SSO (self-hosted only)
+           * @example false
+           */
+          allow_email_signin_with_sso?: boolean;
+          /**
+           * Let visitors of public shares report them for abuse
+           * @example true
+           */
+          allow_reporting_abuse?: boolean;
+          /**
+           * Email that receives abuse reports (self-hosted only). Empty means all super admins
+           * @example abuse@example.com
+           */
+          abuse_contact_email?: string;
         },
         {
           /** @example BadRequest [Error]: <ERROR MESSAGE> */
@@ -6330,6 +10985,26 @@ export class Api<
          * @example true
          */
         invite_only_signup?: boolean;
+        /**
+         * Restrict workspace creation to super admin only
+         * @example false
+         */
+        restrict_workspace_creation?: boolean;
+        /**
+         * Show the email/password sign-in form alongside SSO (self-hosted only)
+         * @example false
+         */
+        allow_email_signin_with_sso?: boolean;
+        /**
+         * Let visitors of public shares report them for abuse
+         * @example true
+         */
+        allow_reporting_abuse?: boolean;
+        /**
+         * Email that receives abuse reports (self-hosted only). Empty means all super admins
+         * @example abuse@example.com
+         */
+        abuse_contact_email?: string;
       },
       params: RequestParams = {}
     ) =>
@@ -6395,6 +11070,8 @@ export class Api<
    * @example user@example.com
    *\
   email?: string,
+  \** True when an email plugin is configured but sending the invite failed; false when no email plugin is set up. Present only when invite_token is returned. *\
+  mail_failed?: boolean,
 
 }` OK
  * @response `400` `{
@@ -6413,6 +11090,8 @@ export class Api<
            * @example user@example.com
            */
           email?: string;
+          /** True when an email plugin is configured but sending the invite failed; false when no email plugin is set up. Present only when invite_token is returned. */
+          mail_failed?: boolean;
         },
         {
           /** @example BadRequest [Error]: <ERROR MESSAGE> */
@@ -7473,6 +12152,10 @@ export class Api<
           excludeViews?: boolean;
         };
         base?: object;
+        /** Origin of the instance hosting the shared base (e.g. https://app.nocodb.com). Provided when copying a template across domains/instances; the server pulls the shared base from this host. */
+        sourceUrl?: string;
+        /** When copying a template across instances, request the richer payload (documents, dashboards, workflows, interfaces) in addition to schema/views/data. */
+        full?: boolean;
       },
       params: RequestParams = {}
     ) =>
@@ -8316,39 +12999,6 @@ export class Api<
         ...params,
       }),
   };
-  dbLinks = {
-    /**
- * @description Read the table metadata by linked column ID and  table ID
- * 
- * @tags DB Links
- * @name TableRead
- * @summary Read Partial Linked Table
- * @request GET:/api/v1/db/internal/links/{linkColumnId}/tables/{tableId}
- * @response `200` `TableType` OK
- * @response `400` `{
-  \** @example BadRequest [Error]: <ERROR MESSAGE> *\
-  msg: string,
-
-}`
- */
-    tableRead: (
-      linkColumnId: IdType,
-      tableId: IdType,
-      params: RequestParams = {}
-    ) =>
-      this.request<
-        TableType,
-        {
-          /** @example BadRequest [Error]: <ERROR MESSAGE> */
-          msg: string;
-        }
-      >({
-        path: `/api/v1/db/internal/links/${linkColumnId}/tables/${tableId}`,
-        method: 'GET',
-        format: 'json',
-        ...params,
-      }),
-  };
   dbTableColumn = {
     /**
  * @description Create a new column in a given Table
@@ -8765,6 +13415,8 @@ export class Api<
           comparison_op:
             | 'eq'
             | 'neq'
+            | 'ieq'
+            | 'nieq'
             | 'gt'
             | 'gte'
             | 'lt'
@@ -9743,7 +14395,7 @@ export class Api<
       }),
 
     /**
- * @description Update a column in a View
+ * @description Update a column in a View. Applies `show` and `order` (plus `underline`/`bold`/`italic` on calendar, timeline and gantt views). Grid-only properties (`width`, `group_by`, `group_by_order`, `group_by_sort`) are ignored; set them via `PATCH /api/v1/db/meta/grid-columns/{columnId}`.
  * 
  * @tags DB View Column
  * @name Update
@@ -10534,6 +15186,8 @@ export class Api<
       query?: {
         /** To get Hidden Columns */
         getHiddenColumn?: boolean;
+        /** When 'true', backend auto-casts incoming values (e.g. creates missing select options) instead of rejecting them. */
+        typecast?: string;
       },
       params: RequestParams = {}
     ) =>
@@ -10645,6 +15299,10 @@ export class Api<
       baseName: string,
       tableName: string,
       data: object[],
+      query?: {
+        /** When 'true', backend auto-casts incoming values (e.g. creates missing select options) instead of rejecting them. */
+        typecast?: string;
+      },
       params: RequestParams = {}
     ) =>
       this.request<
@@ -10656,6 +15314,7 @@ export class Api<
       >({
         path: `/api/v1/db/data/bulk/${orgs}/${baseName}/${tableName}/upsert`,
         method: 'POST',
+        query: query,
         body: data,
         type: ContentType.Json,
         format: 'json',
@@ -10726,6 +15385,10 @@ export class Api<
       baseName: string,
       tableName: string,
       data: object[],
+      query?: {
+        /** When 'true', backend auto-casts incoming values (e.g. creates missing select options) instead of rejecting them. */
+        typecast?: string;
+      },
       params: RequestParams = {}
     ) =>
       this.request<
@@ -10737,6 +15400,7 @@ export class Api<
       >({
         path: `/api/v1/db/data/bulk/${orgs}/${baseName}/${tableName}`,
         method: 'PATCH',
+        query: query,
         body: data,
         type: ContentType.Json,
         format: 'json',
@@ -10801,6 +15465,10 @@ export class Api<
       query?: {
         where?: string;
         viewId?: string;
+        /** Comma separated list of pks */
+        skipPks?: string;
+        /** JSON array of filters scoping the rows to update, as accepted by the list endpoints */
+        filterArrJson?: string;
       },
       params: RequestParams = {}
     ) =>
@@ -10841,6 +15509,8 @@ export class Api<
       query?: {
         where?: string;
         viewId?: string;
+        /** Comma separated list of pks */
+        skipPks?: string;
       },
       params: RequestParams = {}
     ) =>
@@ -10877,7 +15547,7 @@ export class Api<
       baseName: string,
       tableName: string,
       rowId: any,
-      relationType: 'mm' | 'hm' | 'bt' | 'oo',
+      relationType: 'mm' | 'hm' | 'bt' | 'oo' | 'ln',
       columnName: string,
       query?: {
         /** @min 1 */
@@ -10925,7 +15595,7 @@ export class Api<
       baseName: string,
       tableName: string,
       rowId: any,
-      relationType: 'mm' | 'hm' | 'bt' | 'oo',
+      relationType: 'mm' | 'hm' | 'bt' | 'oo' | 'ln',
       columnName: string,
       refRowId: string,
       query?: {
@@ -10992,7 +15662,7 @@ export class Api<
       baseName: string,
       tableName: string,
       rowId: any,
-      relationType: 'mm' | 'hm' | 'bt' | 'oo',
+      relationType: 'mm' | 'hm' | 'bt' | 'oo' | 'ln',
       columnName: string,
       refRowId: string,
       params: RequestParams = {}
@@ -11032,7 +15702,7 @@ export class Api<
       baseName: string,
       tableName: string,
       rowId: any,
-      relationType: 'mm' | 'hm' | 'bt' | 'oo',
+      relationType: 'mm' | 'hm' | 'bt' | 'oo' | 'ln',
       columnName: string,
       query?: {
         /** @min 1 */
@@ -11268,6 +15938,8 @@ export class Api<
         limit?: number;
         /** @min 0 */
         offset?: number;
+        /** JSON array of filters applied on top of the view's own */
+        filterArrJson?: string;
       },
       params: RequestParams = {}
     ) =>
@@ -11421,6 +16093,10 @@ export class Api<
       viewName: string,
       rowId: any,
       data: object,
+      query?: {
+        /** When 'true', backend auto-casts incoming values (e.g. creates missing select options) instead of rejecting them. */
+        typecast?: string;
+      },
       params: RequestParams = {}
     ) =>
       this.request<
@@ -11432,6 +16108,7 @@ export class Api<
       >({
         path: `/api/v1/db/data/${orgs}/${baseName}/${tableName}/views/${viewName}/${rowId}`,
         method: 'PATCH',
+        query: query,
         body: data,
         type: ContentType.Json,
         format: 'json',
@@ -11636,6 +16313,8 @@ export class Api<
         next_date: string;
         sort?: any[];
         where?: string;
+        /** IANA time zone for date conditions in `where` and in view filters without a time zone of their own */
+        whereTz?: string;
         /** @min 1 */
         limit?: number;
         /** @min 0 */
@@ -11699,6 +16378,35 @@ export class Api<
         method: 'GET',
         query: query,
         format: 'json',
+        ...params,
+      }),
+
+    /**
+ * @description Reports a publicly shared view, form, interface, dashboard or artifact for abuse. Callable anonymously.
+ * 
+ * @tags Public
+ * @name AbuseReportCreate
+ * @summary Report a public share for abuse
+ * @request POST:/api/v2/public/abuse-reports
+ * @response `204` `void` Report received
+ * @response `400` `{
+  \** @example BadRequest [Error]: <ERROR MESSAGE> *\
+  msg: string,
+
+}`
+ */
+    abuseReportCreate: (data: AbuseReportReqType, params: RequestParams = {}) =>
+      this.request<
+        void,
+        {
+          /** @example BadRequest [Error]: <ERROR MESSAGE> */
+          msg: string;
+        }
+      >({
+        path: `/api/v2/public/abuse-reports`,
+        method: 'POST',
+        body: data,
+        type: ContentType.Json,
         ...params,
       }),
 
@@ -11776,45 +16484,6 @@ export class Api<
       }),
 
     /**
- * @description Read bulk group data from a given table with provided filters
- * 
- * @tags Public
- * @name DataTableBulkGroup
- * @summary Read Shared View Bulk Group Data
- * @request POST:/api/v2/public/shared-view/{sharedViewUuid}/bulk/group
- * @response `200` `object` OK
- * @response `400` `{
-  \** @example BadRequest [Error]: <ERROR MESSAGE> *\
-  msg: string,
-
-}`
- */
-    dataTableBulkGroup: (
-      sharedViewUuid: string,
-      data: object[],
-      query?: {
-        /** Extra filtering */
-        where?: string;
-      },
-      params: RequestParams = {}
-    ) =>
-      this.request<
-        object,
-        {
-          /** @example BadRequest [Error]: <ERROR MESSAGE> */
-          msg: string;
-        }
-      >({
-        path: `/api/v2/public/shared-view/${sharedViewUuid}/bulk/group`,
-        method: 'POST',
-        query: query,
-        body: data,
-        type: ContentType.Json,
-        format: 'json',
-        ...params,
-      }),
-
-    /**
  * @description Read aggregated data from a given table
  * 
  * @tags Public
@@ -11850,6 +16519,49 @@ export class Api<
         path: `/api/v2/public/shared-view/${sharedViewUuid}/aggregate`,
         method: 'GET',
         query: query,
+        format: 'json',
+        ...params,
+      }),
+
+    /**
+ * @description Read bulk aggregated data from a given table with provided filters
+ * 
+ * @tags Public
+ * @name DataTableBulkAggregate
+ * @summary Read Shared View Bulk Aggregated Data
+ * @request POST:/api/v2/public/shared-view/{sharedViewUuid}/bulk/aggregate
+ * @response `200` `object` OK
+ * @response `400` `{
+  \** @example BadRequest [Error]: <ERROR MESSAGE> *\
+  msg: string,
+
+}`
+ */
+    dataTableBulkAggregate: (
+      sharedViewUuid: string,
+      data: object[],
+      query?: {
+        /** Extra filtering */
+        where?: string;
+        /** Used for multiple filter queries */
+        filterArrJson?: string;
+        /** List of fields to be aggregated */
+        aggregation?: object[];
+      },
+      params: RequestParams = {}
+    ) =>
+      this.request<
+        object,
+        {
+          /** @example BadRequest [Error]: <ERROR MESSAGE> */
+          msg: string;
+        }
+      >({
+        path: `/api/v2/public/shared-view/${sharedViewUuid}/bulk/aggregate`,
+        method: 'POST',
+        query: query,
+        body: data,
+        type: ContentType.Json,
         format: 'json',
         ...params,
       }),
@@ -12191,7 +16903,7 @@ export class Api<
     dataNestedList: (
       sharedViewUuid: string,
       rowId: any,
-      relationType: 'mm' | 'hm' | 'bt' | 'oo',
+      relationType: 'mm' | 'hm' | 'bt' | 'oo' | 'ln',
       columnName: string,
       query?: {
         /** Which fields to be shown */
@@ -12301,6 +17013,8 @@ export class Api<
  * @response `200` `{
   \** Base ID *\
   base_id?: string,
+  \** Base Title *\
+  base_title?: string,
 
 }` OK
  * @response `400` `{
@@ -12314,6 +17028,8 @@ export class Api<
         {
           /** Base ID */
           base_id?: string;
+          /** Base Title */
+          base_title?: string;
         },
         {
           /** @example BadRequest [Error]: <ERROR MESSAGE> */
@@ -12462,14 +17178,234 @@ export class Api<
         ...params,
       }),
   };
-  dbDataTableBulkGroupList = {
+  oAuth = {
     /**
- * @description Read bulk group data from a given table with given filters
+ * @description Retrieve public information about an OAuth client for authorization display
  * 
- * @tags DB Data Table Bulk Group List
- * @name DbDataTableBulkGroupList
- * @summary Read Bulk Group Data
- * @request POST:/api/v2/tables/{tableId}/bulk/group
+ * @tags OAuth
+ * @name V2PublicOauthClientDetail
+ * @summary Get OAuth Client Information
+ * @request GET:/api/v2/public/oauth/client/{clientId}
+ * @response `200` `{
+  \** OAuth client identifier *\
+  client_id: string,
+  \** Application name *\
+  client_name: string,
+  \**
+   * Application homepage URL
+   * @format uri
+   *\
+  client_uri?: string,
+  \** Application logo URL or file metadata *\
+  logo_uri?: (string | {
+  path?: string,
+  title?: string,
+  mimetype?: string,
+  size?: number,
+
+}),
+  \** Application description *\
+  client_description?: string,
+  \** Registered redirect URIs *\
+  redirect_uris: (string)[],
+  \** OAuth client type *\
+  client_type: "public" | "confidential",
+  \** Registered by an instance admin. Unverified clients are shown with a warning and without a logo. *\
+  verified: boolean,
+
+}` OAuth client information
+ * @response `400` `{
+  \** @example invalid_client_id *\
+  error?: string,
+  \** @example The client ID format is invalid *\
+  error_description?: string,
+
+}` Invalid client ID format
+ * @response `404` `{
+  \** @example client_not_found *\
+  error?: string,
+  \** @example The requested OAuth client does not exist *\
+  error_description?: string,
+
+}` OAuth client not found
+ */
+    v2PublicOauthClientDetail: (clientId: string, params: RequestParams = {}) =>
+      this.request<
+        {
+          /** OAuth client identifier */
+          client_id: string;
+          /** Application name */
+          client_name: string;
+          /**
+           * Application homepage URL
+           * @format uri
+           */
+          client_uri?: string;
+          /** Application logo URL or file metadata */
+          logo_uri?:
+            | string
+            | {
+                path?: string;
+                title?: string;
+                mimetype?: string;
+                size?: number;
+              };
+          /** Application description */
+          client_description?: string;
+          /** Registered redirect URIs */
+          redirect_uris: string[];
+          /** OAuth client type */
+          client_type: 'public' | 'confidential';
+          /** Registered by an instance admin. Unverified clients are shown with a warning and without a logo. */
+          verified: boolean;
+        },
+        | {
+            /** @example invalid_client_id */
+            error?: string;
+            /** @example The client ID format is invalid */
+            error_description?: string;
+          }
+        | {
+            /** @example client_not_found */
+            error?: string;
+            /** @example The requested OAuth client does not exist */
+            error_description?: string;
+          }
+      >({
+        path: `/api/v2/public/oauth/client/${clientId}`,
+        method: 'GET',
+        format: 'json',
+        ...params,
+      }),
+
+    /**
+ * @description Handle OAuth authorization request with user approval/denial
+ * 
+ * @tags OAuth
+ * @name Authorize
+ * @summary OAuth Authorization
+ * @request POST:/api/v2/oauth/authorize
+ * @response `200` `{
+  \**
+   * URL to redirect the user to
+   * @format uri
+   *\
+  redirect_url?: string,
+
+}` Authorization processed successfully
+ * @response `400` `{
+  \** @example Missing required parameters: client_id, redirect_uri *\
+  message?: string,
+
+}` Missing required parameters
+ */
+    authorize: (
+      data: {
+        /**
+         * The client identifier
+         * @example your-client-id
+         */
+        client_id: string;
+        /**
+         * The client redirection URI
+         * @format uri
+         * @example https://your-app.com/callback
+         */
+        redirect_uri: string;
+        /**
+         * Opaque value used to maintain state between request and callback
+         * @example xyz123
+         */
+        state?: string;
+        /**
+         * Whether the user approved the authorization request
+         * @example true
+         */
+        approved?: boolean;
+        /**
+         * PKCE code challenge
+         * @example dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk
+         */
+        code_challenge?: string;
+        /**
+         * PKCE code challenge method
+         * @example S256
+         */
+        code_challenge_method?: 'S256' | 'plain';
+        /**
+         * Space-delimited capability scopes the client is requesting, each '<category>:<level>' with level read, write or delete (e.g. records:read). When present the consent is locked to exactly these permissions and records no tools. EE only.
+         * @example records:read tables:read
+         */
+        scope?: string;
+        /**
+         * Workspace the consent is limited to. EE only.
+         * @example w1a2b3c4
+         */
+        workspace_id?: string;
+        /**
+         * Base the consent is pinned to, granting the user's full authority over it. Mutually exclusive with scopes.
+         * @example p1a2b3c4d5e6f7g
+         */
+        base_id?: string;
+        /**
+         * RFC 8707 resource indicator, echoed back on the issued token.
+         * @example https://app.nocodb.com/mcp
+         */
+        resource?: string;
+        /** Resources this authorization may reach. Mutually exclusive with base_id. EE only; ignored on CE, where no scope model exists. */
+        scopes?: {
+          /** Kind of resource this scope names */
+          resource_type: 'base' | 'workspace' | 'all';
+          /**
+           * Id of the resource, or '*' for an 'all' scope
+           * @example p1a2b3c4d5e6f7g
+           */
+          resource_id: string;
+          /** Permission categories granted on this resource. Omitted means every category the resource type allows. */
+          permissions?: Record<string, any>;
+        }[];
+        /**
+         * MCP tool allowlist for this authorization. Every name must exist in the server's tool catalog. Only meaningful alongside scopes. Opt-in tools (deleteBase, executeWorkflow, testHook) are refused here: they are switched on through opt_in_tools.
+         * @example ["listTables","listRecords"]
+         */
+        tools?: string[];
+        /**
+         * Opt-in MCP tools the user switched on for this authorization on the consent screen; all are off unless named here. Nothing in the client's authorization request sets them. Refused (invalid_scope) without scopes. A name that is not an opt-in tool, or, on a consent locked by scope, a tool the requested scope cannot reach (e.g. deleteBase without base:delete), is refused with a 400. EE only.
+         * @example ["deleteBase"]
+         */
+        opt_in_tools?: string[];
+      },
+      params: RequestParams = {}
+    ) =>
+      this.request<
+        {
+          /**
+           * URL to redirect the user to
+           * @format uri
+           */
+          redirect_url?: string;
+        },
+        {
+          /** @example Missing required parameters: client_id, redirect_uri */
+          message?: string;
+        }
+      >({
+        path: `/api/v2/oauth/authorize`,
+        method: 'POST',
+        body: data,
+        type: ContentType.Json,
+        format: 'json',
+        ...params,
+      }),
+  };
+  dbDataTableBulkAggregate = {
+    /**
+ * @description Read bulk aggregated data from a given table with given filters
+ * 
+ * @tags DB Data Table Bulk Aggregate
+ * @name DbDataTableBulkAggregate
+ * @summary Read Bulk Aggregated Data
+ * @request POST:/api/v2/tables/{tableId}/bulk/aggregate
  * @response `200` `object` OK
  * @response `400` `{
   \** @example BadRequest [Error]: <ERROR MESSAGE> *\
@@ -12477,11 +17413,17 @@ export class Api<
 
 }`
  */
-    dbDataTableBulkGroupList: (
+    dbDataTableBulkAggregate: (
       tableId: string,
       query: {
         /** View ID is required */
         viewId: string;
+        /** List of fields to be aggregated */
+        aggregation?: object[];
+        /** Extra filtering */
+        where?: string;
+        /** Used for multiple filter queries */
+        filterArrJson?: string;
       },
       data: object[],
       params: RequestParams = {}
@@ -12493,7 +17435,7 @@ export class Api<
           msg: string;
         }
       >({
-        path: `/api/v2/tables/${tableId}/bulk/group`,
+        path: `/api/v2/tables/${tableId}/bulk/aggregate`,
         method: 'POST',
         query: query,
         body: data,
@@ -12651,7 +17593,7 @@ export class Api<
     commentCount: (
       query: {
         /** Comment IDs */
-        ids: any;
+        ids: string[];
         /** Foreign Key to Model */
         fk_model_id: IdType;
       },
@@ -12710,7 +17652,6 @@ export class Api<
         client?:
           | 'mysql'
           | 'mysql2'
-          | 'oracledb'
           | 'pg'
           | 'snowflake'
           | 'sqlite3'
@@ -12757,7 +17698,7 @@ export class Api<
    * DB Type
    * @example mysql2
    *\
-  client?: "mysql" | "mysql2" | "oracledb" | "pg" | "snowflake" | "sqlite3" | "databricks",
+  client?: "mysql" | "mysql2" | "mssql" | "oracledb" | "pg" | "snowflake" | "sqlite3" | "databricks",
   \** Connection Config *\
   connection?: {
   \** DB User *\
@@ -12799,6 +17740,7 @@ export class Api<
           client?:
             | 'mysql'
             | 'mysql2'
+            | 'mssql'
             | 'oracledb'
             | 'pg'
             | 'snowflake'
@@ -13046,6 +17988,45 @@ export class Api<
       }),
 
     /**
+ * @description Checks the meta database and, when configured, the jobs and cache Redis. The throttler Redis is not checked: rate limiting fails open without it. Returns 503 when any check fails. Use it as a readiness probe; `/api/v1/health` is the liveness probe and checks only that the process is up.
+ * 
+ * @tags Utils
+ * @name AppReadiness
+ * @summary Get Application Readiness Status
+ * @request GET:/api/v1/health/ready
+ * @response `200` `{
+  status?: "ok" | "error",
+  \** One entry per dependency checked: `meta_db` always, `redis_job` and `redis_cache` when that Redis is configured. Roles that share a Redis URL share one check. *\
+  checks?: Record<string, "ok" | "error">,
+
+}` OK
+ * @response `503` `{
+  status?: "ok" | "error",
+  \** One entry per dependency checked: `meta_db` always, `redis_job` and `redis_cache` when that Redis is configured. Roles that share a Redis URL share one check. *\
+  checks?: Record<string, "ok" | "error">,
+
+}` A dependency is unreachable
+ */
+    appReadiness: (params: RequestParams = {}) =>
+      this.request<
+        {
+          status?: 'ok' | 'error';
+          /** One entry per dependency checked: `meta_db` always, `redis_job` and `redis_cache` when that Redis is configured. Roles that share a Redis URL share one check. */
+          checks?: Record<string, 'ok' | 'error'>;
+        },
+        {
+          status?: 'ok' | 'error';
+          /** One entry per dependency checked: `meta_db` always, `redis_job` and `redis_cache` when that Redis is configured. Roles that share a Redis URL share one check. */
+          checks?: Record<string, 'ok' | 'error'>;
+        }
+      >({
+        path: `/api/v1/health/ready`,
+        method: 'GET',
+        format: 'json',
+        ...params,
+      }),
+
+    /**
  * No description
  * 
  * @tags Utils
@@ -13189,11 +18170,11 @@ export class Api<
   filterCount?: number,
   \** Sort Count *\
   sortCount?: number,
-  \** Row Count *\
+  \** Row Count. Always null: counting rows would connect to every data source. *\
   rowCount?: ({
   TotalRecords?: string,
 
-})[],
+})[] | null,
   \** Total base user Count *\
   userCount?: number,
 
@@ -13257,10 +18238,12 @@ export class Api<
             filterCount?: number;
             /** Sort Count */
             sortCount?: number;
-            /** Row Count */
-            rowCount?: {
-              TotalRecords?: string;
-            }[];
+            /** Row Count. Always null: counting rows would connect to every data source. */
+            rowCount?:
+              | {
+                  TotalRecords?: string;
+                }[]
+              | null;
             /** Total base user Count */
             userCount?: number;
           }[];
@@ -13448,7 +18431,7 @@ export class Api<
  * @tags DB Table Webhook
  * @name SamplePayloadGet
  * @summary Get Sample Hook Payload
- * @request GET:/api/v1/db/meta/tables/{tableId}/hooks/samplePayload/{operation}/{version}
+ * @request GET:/api/v1/db/meta/tables/{tableId}/hooks/samplePayload/{event}/{operation}/{version}
  * @response `200` `{
   \** Sample Payload Data *\
   data?: object,
@@ -13462,6 +18445,7 @@ export class Api<
  */
     samplePayloadGet: (
       tableId: IdType,
+      event: 'field' | 'view' | 'after' | 'before' | 'manual' | 'comment',
       operation:
         | 'insert'
         | 'update'
@@ -13482,7 +18466,7 @@ export class Api<
           msg: string;
         }
       >({
-        path: `/api/v1/db/meta/tables/${tableId}/hooks/samplePayload/${operation}/${version}`,
+        path: `/api/v1/db/meta/tables/${tableId}/hooks/samplePayload/${event}/${operation}/${version}`,
         method: 'GET',
         format: 'json',
         ...params,
@@ -14974,54 +19958,6 @@ export class Api<
   };
   integration = {
     /**
-     * @description List integrations
-     *
-     * @tags Integration
-     * @name List
-     * @summary List integrations
-     * @request GET:/api/v2/meta/integrations
-     * @response `200` `BaseUserDeleteRequestV3Type` OK
-     */
-    list: (
-      query?: {
-        /** Integration Type */
-        type?: IntegrationsType;
-        includeDatabaseInfo?: boolean;
-        limit?: number;
-        offset?: number;
-        baseId?: string;
-        query?: string;
-      },
-      params: RequestParams = {}
-    ) =>
-      this.request<BaseUserDeleteRequestV3Type, any>({
-        path: `/api/v2/meta/integrations`,
-        method: 'GET',
-        query: query,
-        format: 'json',
-        ...params,
-      }),
-
-    /**
-     * @description Create integration
-     *
-     * @tags Integration
-     * @name Create
-     * @summary Create integration
-     * @request POST:/api/v2/meta/integrations
-     * @response `200` `IntegrationType` OK
-     */
-    create: (data: IntegrationReqType, params: RequestParams = {}) =>
-      this.request<IntegrationType, any>({
-        path: `/api/v2/meta/integrations`,
-        method: 'POST',
-        body: data,
-        type: ContentType.Json,
-        format: 'json',
-        ...params,
-      }),
-
-    /**
      * @description Read integration
      *
      * @tags Integration
@@ -15131,6 +20067,59 @@ export class Api<
         method: 'POST',
         body: data,
         type: ContentType.Json,
+        ...params,
+      }),
+
+    /**
+     * @description List integrations
+     *
+     * @tags Integration
+     * @name List
+     * @summary List integrations
+     * @request GET:/api/v2/meta/workspaces/{workspaceId}/integrations
+     * @response `200` `IntegrationListType` OK
+     */
+    list: (
+      workspaceId: string,
+      query?: {
+        /** Integration Type */
+        type?: IntegrationsType;
+        includeDatabaseInfo?: boolean;
+        limit?: number;
+        offset?: number;
+        baseId?: string;
+        query?: string;
+      },
+      params: RequestParams = {}
+    ) =>
+      this.request<IntegrationListType, any>({
+        path: `/api/v2/meta/workspaces/${workspaceId}/integrations`,
+        method: 'GET',
+        query: query,
+        format: 'json',
+        ...params,
+      }),
+
+    /**
+     * @description Create integration
+     *
+     * @tags Integration
+     * @name Create
+     * @summary Create integration
+     * @request POST:/api/v2/meta/workspaces/{workspaceId}/integrations
+     * @response `200` `IntegrationType` OK
+     */
+    create: (
+      workspaceId: string,
+      data: IntegrationReqType,
+      params: RequestParams = {}
+    ) =>
+      this.request<IntegrationType, any>({
+        path: `/api/v2/meta/workspaces/${workspaceId}/integrations`,
+        method: 'POST',
+        body: data,
+        type: ContentType.Json,
+        format: 'json',
         ...params,
       }),
   };
@@ -15247,8 +20236,104 @@ export class Api<
         fk_model_id?: string;
         /** Row ID */
         row_id?: string;
+        /** Workflow ID */
+        workflowId?: string;
         /** Cursor */
         cursor?: string;
+        /** Table Id */
+        tableId?: string;
+        /** MCP Token Id */
+        mcpTokenId?: string;
+        /** Base Id to narrow an account-scoped listing to */
+        scopeBaseId?: string;
+        /** View Id */
+        viewId?: string;
+        /** Form View Id */
+        formViewId?: string;
+        /** Grid View Id */
+        gridViewId?: string;
+        /** Kanban View Id */
+        kanbanViewId?: string;
+        /** Gallery View Id */
+        galleryViewId?: string;
+        /** Calendar View Id */
+        calendarViewId?: string;
+        /** Public Data UUID */
+        publicDataUuid?: string;
+        /** Shared View UUID */
+        sharedViewUuid?: string;
+        /** Shared Base UUID */
+        sharedBaseUuid?: string;
+        /** Shared Dashboard UUID */
+        sharedDashboardUuid?: string;
+        /** Hook Id */
+        hookId?: string;
+        /** Row Color Condition Id */
+        rowColorConditionId?: string;
+        /** Grid View Column Id */
+        gridViewColumnId?: string;
+        /** Form View Column Id */
+        formViewColumnId?: string;
+        /** Gallery View Column Id */
+        galleryViewColumnId?: string;
+        /** Column Id */
+        columnId?: string;
+        /** Filter Id */
+        filterId?: string;
+        /** Filter Parent Id */
+        filterParentId?: string;
+        /** Widget ID */
+        widgetId?: string;
+        /** Sort Id */
+        sortId?: string;
+        /** Sync Id */
+        syncId?: string;
+        /** Extension Id */
+        extensionId?: string;
+        /** Team ID */
+        teamId?: string;
+        /** User ID */
+        userId?: string;
+        /** Client ID */
+        clientId?: string;
+        /** Token ID */
+        tokenId?: string;
+        /** Dashboard ID */
+        dashboardId?: string;
+        /** Entity ID */
+        id?: string;
+        /** Model ID */
+        modelId?: string;
+        /** Row ID */
+        rowId?: string;
+        /** URL or Path of the attachment */
+        urlOrPath?: string;
+        /** Document ID */
+        docId?: string;
+        /** Document Revision ID */
+        revisionId?: string;
+        /** App ID */
+        appId?: string;
+        /** App Team ID */
+        appTeamId?: string;
+        /** App Page ID */
+        pageId?: string;
+        /** App Routine ID */
+        routineId?: string;
+        /** App Chat Thread ID */
+        threadId?: string;
+        /** App Team handle to preview the app as */
+        persona?: string;
+        /** Abuse report Id */
+        reportId?: string;
+        /** Status to filter by */
+        status?: string;
+        /** Page number, from 1 */
+        page?: number;
+        /** Rows per page */
+        pageSize?: number;
+        /** Text to search for */
+        search?: string;
       },
       data: Record<string, any>,
       params: RequestParams = {}
@@ -15282,8 +20367,104 @@ export class Api<
         fk_model_id?: string;
         /** Row ID */
         row_id?: string;
+        /** Workflow ID */
+        workflowId?: string;
         /** Cursor */
         cursor?: string;
+        /** Table Id */
+        tableId?: string;
+        /** MCP Token Id */
+        mcpTokenId?: string;
+        /** Base Id to narrow an account-scoped listing to */
+        scopeBaseId?: string;
+        /** View Id */
+        viewId?: string;
+        /** Form View Id */
+        formViewId?: string;
+        /** Grid View Id */
+        gridViewId?: string;
+        /** Kanban View Id */
+        kanbanViewId?: string;
+        /** Gallery View Id */
+        galleryViewId?: string;
+        /** Calendar View Id */
+        calendarViewId?: string;
+        /** Public Data UUID */
+        publicDataUuid?: string;
+        /** Shared View UUID */
+        sharedViewUuid?: string;
+        /** Shared Base UUID */
+        sharedBaseUuid?: string;
+        /** Shared Dashboard UUID */
+        sharedDashboardUuid?: string;
+        /** Hook Id */
+        hookId?: string;
+        /** Row Color Condition Id */
+        rowColorConditionId?: string;
+        /** Grid View Column Id */
+        gridViewColumnId?: string;
+        /** Form View Column Id */
+        formViewColumnId?: string;
+        /** Gallery View Column Id */
+        galleryViewColumnId?: string;
+        /** Column Id */
+        columnId?: string;
+        /** Filter Id */
+        filterId?: string;
+        /** Filter Parent Id */
+        filterParentId?: string;
+        /** Widget ID */
+        widgetId?: string;
+        /** Sort Id */
+        sortId?: string;
+        /** Sync Id */
+        syncId?: string;
+        /** Extension Id */
+        extensionId?: string;
+        /** Team ID */
+        teamId?: string;
+        /** User ID */
+        userId?: string;
+        /** Client ID */
+        clientId?: string;
+        /** Token ID */
+        tokenId?: string;
+        /** Dashboard ID */
+        dashboardId?: string;
+        /** Entity ID */
+        id?: string;
+        /** Model ID */
+        modelId?: string;
+        /** Row ID */
+        rowId?: string;
+        /** URL or Path of the attachment */
+        urlOrPath?: string;
+        /** Document ID */
+        docId?: string;
+        /** Document Revision ID */
+        revisionId?: string;
+        /** App ID */
+        appId?: string;
+        /** App Team ID */
+        appTeamId?: string;
+        /** App Page ID */
+        pageId?: string;
+        /** App Routine ID */
+        routineId?: string;
+        /** App Chat Thread ID */
+        threadId?: string;
+        /** App Team handle to preview the app as */
+        persona?: string;
+        /** Abuse report Id */
+        reportId?: string;
+        /** Status to filter by */
+        status?: string;
+        /** Page number, from 1 */
+        page?: number;
+        /** Rows per page */
+        pageSize?: number;
+        /** Text to search for */
+        search?: string;
       },
       params: RequestParams = {}
     ) =>
@@ -15291,6 +20472,112 @@ export class Api<
         path: `/api/v2/internal/${workspaceId}/${baseId}`,
         method: 'GET',
         query: query,
+        format: 'json',
+        ...params,
+      }),
+  };
+  workspaceUser = {
+    /**
+     * @description Workspace users list
+     *
+     * @tags Workspace user
+     * @name List
+     * @summary Workspace users list
+     * @request GET:/api/v1/workspaces/{workspaceId}/users
+     * @response `200` `WorkspaceUserListType` OK
+     */
+    list: (
+      workspaceId: string,
+      query?: {
+        includeDeleted?: boolean;
+      },
+      params: RequestParams = {}
+    ) =>
+      this.request<WorkspaceUserListType, any>({
+        path: `/api/v1/workspaces/${workspaceId}/users`,
+        method: 'GET',
+        query: query,
+        format: 'json',
+        ...params,
+      }),
+
+    /**
+     * @description Workspace user read
+     *
+     * @tags Workspace user
+     * @name Read
+     * @summary Workspace user read
+     * @request GET:/api/v1/workspaces/{workspaceId}/users/{userId}
+     * @response `200` `WorkspaceUserType` OK
+     */
+    read: (workspaceId: string, userId: string, params: RequestParams = {}) =>
+      this.request<WorkspaceUserType, any>({
+        path: `/api/v1/workspaces/${workspaceId}/users/${userId}`,
+        method: 'GET',
+        format: 'json',
+        ...params,
+      }),
+
+    /**
+     * @description Update workspace user
+     *
+     * @tags Workspace user
+     * @name Update
+     * @summary Update workspace user
+     * @request PATCH:/api/v1/workspaces/{workspaceId}/users/{userId}
+     * @response `200` `void` OK
+     */
+    update: (
+      workspaceId: string,
+      userId: string,
+      data: {
+        roles?: string;
+      },
+      params: RequestParams = {}
+    ) =>
+      this.request<void, any>({
+        path: `/api/v1/workspaces/${workspaceId}/users/${userId}`,
+        method: 'PATCH',
+        body: data,
+        type: ContentType.Json,
+        ...params,
+      }),
+
+    /**
+     * @description Delete workspace user
+     *
+     * @tags Workspace User
+     * @name Delete
+     * @summary Delete workspace user
+     * @request DELETE:/api/v1/workspaces/{workspaceId}/users/{userId}
+     * @response `200` `void` OK
+     */
+    delete: (workspaceId: string, userId: string, params: RequestParams = {}) =>
+      this.request<void, any>({
+        path: `/api/v1/workspaces/${workspaceId}/users/${userId}`,
+        method: 'DELETE',
+        ...params,
+      }),
+
+    /**
+     * @description Workspace user invite
+     *
+     * @tags Workspace user
+     * @name Invite
+     * @summary Workspace user invite
+     * @request POST:/api/v1/workspaces/{workspaceId}/invitations
+     * @response `200` `BaseUserDeleteRequestV3Type` OK
+     */
+    invite: (
+      workspaceId: string,
+      data: WorkspaceUserInviteType,
+      params: RequestParams = {}
+    ) =>
+      this.request<BaseUserDeleteRequestV3Type, any>({
+        path: `/api/v1/workspaces/${workspaceId}/invitations`,
+        method: 'POST',
+        body: data,
+        type: ContentType.Json,
         format: 'json',
         ...params,
       }),

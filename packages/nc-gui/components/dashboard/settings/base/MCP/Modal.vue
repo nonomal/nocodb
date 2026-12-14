@@ -1,44 +1,31 @@
 <script setup lang="ts">
 interface Props {
-  value: boolean
+  visible: boolean
   token: MCPTokenExtendedType
+  showRegenerateButton?: boolean
+  showWorkspaceBaseInfo?: boolean
+  isAccountLevel?: boolean
 }
 
-const props = defineProps<Props>()
+const props = withDefaults(defineProps<Props>(), {
+  showRegenerateButton: true,
+  showWorkspaceBaseInfo: false,
+  isAccountLevel: false,
+})
 
-const emits = defineEmits(['close', 'update:value', 'update:token'])
+const emits = defineEmits(['close', 'update:visible', 'update:token'])
 
-const modalVisible = useVModel(props, 'value')
-
-const { appInfo } = useGlobal()
-
-const { openedProject } = storeToRefs(useBases())
+const modalVisible = useVModel(props, 'visible')
 
 const token = useVModel(props, 'token')
 
-const supportedDocs = [
-  {
-    title: 'Getting with MCP Server',
-    href: 'https://docs.nocodb.com/automation/webhook/create-webhook/',
-  },
-  {
-    title: 'Setting up MCP Server with Claude',
-    href: 'https://docs.nocodb.com/automation/webhook/webhook-overview',
-  },
-  {
-    title: 'Setting up MCP Server with Cursor',
-    href: 'https://docs.nocodb.com/automation/webhook/create-webhook#webhook-with-custom-payload-',
-  },
-  {
-    title: 'Setting up MCP Server with Windsurf',
-    href: 'https://docs.nocodb.com/automation/webhook/create-webhook#webhook-with-conditions',
-  },
-]
+/** A connection whose authority is its scopes names no base, so it is named after itself. */
+const isScopedConnection = computed(() => !token.value.base)
 
 const { updateMcpToken } = useMcpSettings()
 
 const regenerateToken = async () => {
-  const newToken = await updateMcpToken(token.value)
+  const newToken = await updateMcpToken(token.value, props.isAccountLevel)
   if (newToken) {
     token.value = newToken
   }
@@ -48,35 +35,21 @@ const closeModal = () => {
   emits('close')
   modalVisible.value = false
 }
-
-const activeTab = ref<'claude' | 'cursor' | 'windsurf'>('claude')
-
-const code = computed(
-  () => `
-{
-  "mcpServers": {
-    "NocoDB Base - ${openedProject.value?.title}": {
-      "command": "npx",
-      "args": [
-        "mcp-remote",
-        "${appInfo.value.ncSiteUrl}/mcp/${token.value.id}",
-        "--header",
-        "xc-mcp-token: ${token.value?.token ?? 'xxxxxxxxxxxxxxxxxxxxxxxxxxx'}"
-      ]
-    }
-  }
-}
-`,
-)
 </script>
 
 <template>
-  <NcModal v-model:visible="modalVisible" :show-separator="true" size="large" wrap-class-name="nc-modal-mcp-token-create-edit">
+  <NcModal
+    v-model:visible="modalVisible"
+    :show-separator="true"
+    size="feature"
+    nc-modal-class-name="!p-0"
+    wrap-class-name="nc-modal-mcp-token-create-edit"
+  >
     <template #header>
       <div class="flex w-full items-center p-2 justify-between">
         <div class="flex items-center gap-3 pl-1 flex-1">
-          <GeneralIcon class="text-gray-900 h-5 w-5" icon="mcp" />
-          <span class="text-gray-900 truncate font-semibold text-xl">
+          <GeneralIcon class="text-nc-content-gray-emphasis h-5 w-5" icon="mcp" />
+          <span class="text-nc-content-gray-emphasis truncate font-semibold text-xl">
             {{ token.title }}
           </span>
         </div>
@@ -88,7 +61,7 @@ const code = computed(
         </div>
       </div>
     </template>
-    <div class="flex bg-white rounded-b-2xl h-[calc(100%_-_66px)]">
+    <div class="flex flex-1 min-h-0 bg-nc-bg-default rounded-b-2xl">
       <div
         ref="containerElem"
         class="h-full flex-1 flex flex-col overflow-y-auto scroll-smooth nc-scrollbar-thin px-24 py-6 mx-auto"
@@ -98,124 +71,44 @@ const code = computed(
             {{ $t('labels.mcpSetup') }}
           </div>
 
-          <NcTabs v-model:active-key="activeTab">
-            <a-tab-pane key="claude" class="!h-full">
-              <template #tab>
-                <span
-                  :class="{
-                    'text-brand-500 font-medium': activeTab === 'claude',
-                    'text-gray-700': activeTab !== 'claude',
-                  }"
-                  class="text-sm"
-                >
-                  Claude
-                </span>
-              </template>
-              <div class="relative flex flex-col leading-6 text-nc-content-gray-subtle2 gap-3 my-3">
-                Get started with the NocoDB MCP with Claude Desktop in 3 simple steps
-
-                <ol class="list-decimal pl-5">
-                  <li>Navigate to Claude Desktop settings from the navigation bar.</li>
-                  <li>Go to the Develop Tab, and click on “Edit Config”.</li>
-                  <li>Add the JSON configuration that’s provided after creating a token in claude_desktop_config.json</li>
-                </ol>
-
-                <NcButton type="secondary" class="w-39" size="small" :loading="token.loading" @click="regenerateToken(token)">
-                  {{ $t('labels.regenerateToken') }}
-                </NcButton>
-
-                <DashboardSettingsBaseMCPCode :key="code" :code="code" />
-              </div>
-            </a-tab-pane>
-            <a-tab-pane key="cursor" class="!h-full">
-              <template #tab>
-                <span
-                  :class="{
-                    'text-brand-500 font-medium': activeTab === 'cursor',
-                    'text-gray-700': activeTab !== 'cursor',
-                  }"
-                  class="text-sm"
-                >
-                  Cursor
-                </span>
-              </template>
-              <div class="relative flex flex-col leading-6 text-nc-content-gray-subtle2 gap-3 my-3">
-                Get started with the NocoDB MCP with Cursor in 3 simple steps
-
-                <ol class="list-decimal pl-5">
-                  <li>Open Cursor Settings (press Shift+Cmd+J)</li>
-                  <li>Select the "MCP" tab and click "Add MCP Server" .</li>
-                  <li>Add the JSON configuration that’s provided after creating a token.</li>
-                </ol>
-
-                <NcButton type="secondary" class="w-44" size="small" :loading="token.loading" @click="regenerateToken(token)">
-                  {{ $t('labels.regenerateToken') }}
-                </NcButton>
-                <DashboardSettingsBaseMCPCode :key="code" :code="code" />
-              </div>
-            </a-tab-pane>
-            <a-tab-pane key="windsurf" class="!h-full">
-              <template #tab>
-                <span
-                  :class="{
-                    'text-brand-500 font-medium': activeTab === 'windsurf',
-                    'text-gray-700': activeTab !== 'windsurf',
-                  }"
-                  class="text-sm"
-                >
-                  Windsurf
-                </span>
-              </template>
-              <div class="relative flex flex-col leading-6 text-nc-content-gray-subtle2 gap-3 my-3">
-                Get started with the NocoDB MCP with Windsurf in 4 simple steps
-
-                <ol class="list-decimal pl-5">
-                  <li>Access Windsurf settings and Select Cascade Tab in the left sidebar</li>
-                  <li>Click on Add Server.</li>
-                  <li>Now click on Add Custom Server in the modal.</li>
-                  <li>Paste the JSON configuration that’s provided after creating a token in the opened file</li>
-                </ol>
-
-                <NcButton type="secondary" class="w-44" size="small" :loading="token.loading" @click="regenerateToken(token)">
-                  {{ $t('labels.regenerateToken') }}
-                </NcButton>
-
-                <DashboardSettingsBaseMCPCode :code="code" />
-              </div>
-            </a-tab-pane>
-          </NcTabs>
-        </div>
-
-        <NcAlert type="info" class="mt-3 max-w-[640px] w-full mx-auto">
-          <template #message>
-            {{ $t('labels.mcpTokenVisibilityInfo') }}
-          </template>
-          <template #description>
-            {{ $t('labels.mcpTokenVisibilityInfoDescription') }} <br />
-            {{ $t('labels.mcpTokenVisibilityInfoDescription2') }}
-          </template>
-        </NcAlert>
-      </div>
-      <div class="h-full bg-gray-50 border-l-1 w-80 p-5 rounded-br-2xl border-gray-200">
-        <div class="w-full flex flex-col gap-3">
-          <h2 class="text-sm text-gray-700 font-semibold !my-0">{{ $t('labels.supportDocs') }}</h2>
-          <div>
-            <div v-for="(doc, idx) of supportedDocs" :key="idx" class="flex items-center gap-1">
-              <div class="h-7 w-7 flex items-center justify-center">
-                <GeneralIcon icon="bookOpen" class="flex-none w-4 h-4 text-gray-500" />
-              </div>
-              <NuxtLink
-                :href="doc.href"
-                target="_blank"
-                rel="noopener noreferrer"
-                class="!text-gray-500 text-sm !no-underline !hover:underline"
-              >
-                {{ doc.title }}
-              </NuxtLink>
+          <!-- Workspace/Base Info (for account-level view) -->
+          <div
+            v-if="showWorkspaceBaseInfo && !isScopedConnection"
+            class="flex flex-col gap-2 p-4 bg-nc-bg-gray-extralight rounded-lg"
+          >
+            <div v-if="isEeUI" class="flex items-center gap-2">
+              <span class="text-sm font-semibold text-nc-content-gray-subtle">{{ $t('objects.workspace') }}:</span>
+              <span class="text-sm text-nc-content-gray-subtle2">{{ token.workspace?.title || '-' }}</span>
+            </div>
+            <div class="flex items-center gap-2">
+              <span class="text-sm font-semibold text-nc-content-gray-subtle">{{ $t('objects.project') }}:</span>
+              <span class="text-sm text-nc-content-gray-subtle2">{{ token.base?.title || '-' }}</span>
             </div>
           </div>
+
+          <NcAlert type="info" class="mt-3 max-w-[640px] w-full mx-auto">
+            <template #message>
+              {{ $t('labels.mcpTokenVisibilityInfo') }}
+            </template>
+            <template #description>
+              {{ $t('labels.mcpTokenVisibilityInfoDescription') }} <br />
+              {{ $t('labels.mcpTokenVisibilityInfoDescription2') }}
+            </template>
+          </NcAlert>
+
+          <DashboardSettingsBaseMCPSetup
+            :token="token"
+            :show-workspace-base-info="showWorkspaceBaseInfo"
+            :show-regenerate-button="showRegenerateButton"
+            :loading="token.loading"
+            @regenerate="regenerateToken"
+          />
         </div>
       </div>
+
+      <NcModalSupportedDocsSidebar>
+        <NcModalSupportedDocs :docs="MCP_SUPPORT_DOCS" />
+      </NcModalSupportedDocsSidebar>
     </div>
   </NcModal>
 </template>
@@ -224,24 +117,10 @@ const code = computed(
 .nc-modal-mcp-token-create-edit {
   z-index: 1050;
   a {
-    @apply !no-underline !text-gray-700 !hover:text-primary;
+    @apply !no-underline !text-nc-content-gray-subtle !hover:text-primary;
   }
-  .nc-modal {
-    @apply !p-0;
-    height: min(calc(100vh - 100px), 1024px);
-    max-height: min(calc(100vh - 100px), 1024px) !important;
-  }
-
   .nc-modal-header {
     @apply !mb-0 !pb-0;
-  }
-
-  .ant-tabs-nav {
-    @apply !pl-0;
-  }
-
-  .ant-tabs-tab {
-    @apply pt-1 pb-1.5;
   }
 }
 </style>

@@ -1,18 +1,19 @@
 <script lang="ts" setup>
 import type { UploadChangeParam, UploadFile } from 'ant-design-vue'
 import { Upload } from 'ant-design-vue'
-import { EmojiIndex, Picker } from 'emoji-mart-vue-fast/src'
-import data from 'emoji-mart-vue-fast/data/apple.json'
+import { Picker } from 'emoji-mart-vue-fast/src'
 import 'emoji-mart-vue-fast/css/emoji-mart.css'
 import { IconType } from 'nocodb-sdk'
 
 interface Props {
   icon: string | Record<string, any>
   iconType: IconType | string
-  imageCropperData: Omit<ImageCropperProps, 'showCropper'>
+  imageCropperData?: Omit<ImageCropperProps, 'showCropper'>
   tabOrder?: IconType[]
+  hiddenTabs?: IconType[]
   defaultActiveTab?: IconType
   onBeforeTabChange?: (iconsType: IconType) => boolean
+  defaultSlotWrapperClass?: string
 }
 
 interface TabItemType {
@@ -23,8 +24,10 @@ interface TabItemType {
 
 const props = withDefaults(defineProps<Props>(), {
   tabOrder: () => [IconType.ICON, IconType.IMAGE, IconType.EMOJI],
+  hiddenTabs: () => [],
   defaultActiveTab: IconType.ICON,
   onBeforeTabChange: () => true,
+  defaultSlotWrapperClass: '',
 })
 
 const emits = defineEmits(['update:icon', 'update:iconType', 'update:imageCropperData', 'submit'])
@@ -33,13 +36,19 @@ const vIcon = useVModel(props, 'icon', emits)
 
 const vIconType = useVModel(props, 'iconType', emits)
 
-const imageCropperData = useVModel(props, 'imageCropperData', emits)
+const imageCropperData = useVModel(props, 'imageCropperData', emits, {
+  defaultValue: {} as Omit<ImageCropperProps, 'showCropper'>,
+})
 
 const { t } = useI18n()
+
+const { isMobileMode } = useGlobal()
 
 const { getPossibleAttachmentSrc } = useAttachment()
 
 const isOpen = ref<boolean>(false)
+
+const triggerRef = ref<HTMLElement | null>(null)
 
 const isLoading = ref<boolean>(false)
 
@@ -47,7 +56,9 @@ const inputRef = ref<HTMLInputElement>()
 
 const searchQuery = ref<string>('')
 
-const activeTabLocal = ref<IconType>(props.defaultActiveTab)
+const activeTabLocal = ref<IconType>(
+  isMobileMode.value && props.defaultActiveTab === IconType.IMAGE ? IconType.ICON : props.defaultActiveTab,
+)
 
 const activeTab = computed({
   get: () => activeTabLocal.value,
@@ -88,16 +99,6 @@ const handleRemoveIcon = (closeDropdown = true) => {
     isOpen.value = false
   }
 }
-
-const emojiIndex = new EmojiIndex(data, {
-  emojisToShowFilter: (emoji: any) => {
-    if (Number(emoji.added_in) >= 14) {
-      return false
-    }
-
-    return true
-  },
-})
 
 function selectEmoji(_emoji: any) {
   vIcon.value = _emoji.native
@@ -149,17 +150,19 @@ const handleChange = (info: UploadChangeParam) => {
 
   if (status === 'done' && info.file.originFileObj instanceof File) {
     // 1. Revoke the object URL, to allow the garbage collector to destroy the uploaded before file
-    if (imageCropperData.value.imageConfig.src) {
+    if (imageCropperData.value?.imageConfig?.src) {
       URL.revokeObjectURL(imageCropperData.value.imageConfig.src)
     }
     // 2. Create the blob link to the file to optimize performance:
     const blob = URL.createObjectURL(info.file.originFileObj)
 
     // 3. Update the image. The type will be derived from the extension
-    imageCropperData.value.imageConfig = {
-      src: blob,
-      type: info.file.originFileObj.type,
-      name: info.file.originFileObj.name,
+    if (imageCropperData.value) {
+      imageCropperData.value.imageConfig = {
+        src: blob,
+        type: info.file.originFileObj.type,
+        name: info.file.originFileObj.name,
+      }
     }
 
     isUploadingImage.value = false
@@ -226,21 +229,27 @@ function focusInput() {
 const tabs = computed(() => {
   return [
     {
-      title: 'Icon',
+      title: t('labels.icon'),
       value: IconType.ICON,
       icon: 'ncPlaceholderIcon',
     },
-    {
-      title: 'Upload',
-      value: IconType.IMAGE,
-      icon: 'ncUpload',
-    },
+    ...(!isMobileMode.value
+      ? [
+          {
+            title: t('general.upload'),
+            value: IconType.IMAGE,
+            icon: 'ncUpload',
+          },
+        ]
+      : []),
     {
       title: 'Emoji',
       value: IconType.EMOJI,
       icon: 'ncSmile',
     },
-  ].sort((a, b) => props.tabOrder.indexOf(a.value) - props.tabOrder.indexOf(b.value)) as TabItemType[]
+  ]
+    .filter((tab) => !props.hiddenTabs.includes(tab.value))
+    .sort((a, b) => props.tabOrder.indexOf(a.value) - props.tabOrder.indexOf(b.value)) as TabItemType[]
 })
 
 watch(showImageCropper, (newValue) => {
@@ -258,6 +267,10 @@ watch(isOpen, (newValue) => {
     nextTick(() => {
       focusInput()
     })
+  } else {
+    nextTick(() => {
+      triggerRef.value?.focus()
+    })
   }
 })
 </script>
@@ -267,11 +280,20 @@ watch(isOpen, (newValue) => {
     <NcDropdown
       v-bind="$attrs"
       v-model:visible="isOpen"
-      overlay-class-name="w-[432px]"
+      overlay-class-name="w-[calc(100%_-_16px)] md:w-[432px]"
       class="nc-icon-selector"
       @visible-change="onVisibilityChange"
     >
-      <slot name="default" :is-open="isOpen" :icon="vIcon" :icon-type="vIconType"> </slot>
+      <div :class="defaultSlotWrapperClass">
+        <button
+          ref="triggerRef"
+          type="button"
+          tabindex="-1"
+          class="sr-only outline-none ring-0 shadow-none focus:(outline-none shadow-none)"
+        ></button>
+
+        <slot name="default" :is-open="isOpen" :icon="vIcon" :icon-type="vIconType"> </slot>
+      </div>
       <template #overlay>
         <div class="pt-2 h-[320px]">
           <NcTabs v-model:active-key="activeTab" class="nc-icon-selector-dropdown-tabs h-full">
@@ -280,7 +302,9 @@ watch(isOpen, (newValue) => {
             </template>
             <template #rightExtra>
               <div>
-                <NcButton size="xs" type="text" :disabled="!vIcon" @click.stop="handleRemoveIcon"> Remove </NcButton>
+                <NcButton size="xs" type="text" :disabled="!vIcon" @click.stop="handleRemoveIcon">
+                  {{ $t('general.remove') }}
+                </NcButton>
               </div>
             </template>
             <a-tab-pane v-for="tabItem of tabs" :key="tabItem.value" class="w-full" :disabled="isLoading">
@@ -291,7 +315,7 @@ watch(isOpen, (newValue) => {
                 </div>
               </template>
 
-              <div v-if="tabItem.value === IconType.ICON" class="h-full overflow-auto nc-scrollbar-thin flex flex-col">
+              <div v-if="tabItem.value === IconType.ICON" class="h-full overflow-y-auto nc-scrollbar-visible flex flex-col">
                 <div class="!sticky top-0 flex gap-2 bg-nc-bg-default px-2 py-2">
                   <a-input
                     ref="inputRef"
@@ -367,8 +391,9 @@ watch(isOpen, (newValue) => {
                     </div>
 
                     <div class="ant-upload-text !text-nc-content-gray-muted !text-sm">
-                      Drop your icon here or <span class="text-nc-content-brand hover:underline">browse file</span>
-                      <div class="mt-1">Supported: image/*</div>
+                      Drop your icon here or
+                      <span class="text-nc-content-brand hover:underline">{{ $t('labels.csvImport.browseFile') }}</span>
+                      <div class="mt-1">{{ $t('labels.supportedImageFormats') }}</div>
                     </div>
                   </a-upload-dragger>
                 </div>
@@ -376,7 +401,7 @@ watch(isOpen, (newValue) => {
 
               <div v-if="tabItem.value === IconType.EMOJI" class="h-full">
                 <Picker
-                  :data="emojiIndex"
+                  :data="getEmojiIndex()"
                   :native="true"
                   :show-preview="false"
                   color="#40444D"
@@ -397,6 +422,7 @@ watch(isOpen, (newValue) => {
     </NcDropdown>
 
     <GeneralImageCropper
+      v-if="tabs.some((t) => t.value === IconType.IMAGE) && imageCropperData"
       v-model:show-cropper="showImageCropper"
       :cropper-config="imageCropperData.cropperConfig"
       :image-config="imageCropperData.imageConfig"
@@ -469,7 +495,12 @@ watch(isOpen, (newValue) => {
 }
 
 .nc-icon-selector-emoji-picker.emoji-mart {
-  @apply !w-107.5 !h-full !border-none bg-transparent rounded-t-none rounded-b-lg;
+  @apply !w-full md:!w-107.5 !h-full !border-none bg-transparent rounded-t-none rounded-b-lg;
+
+  .emoji-mart-category .emoji-mart-emoji:hover:before,
+  .emoji-mart-emoji-selected:before {
+    @apply bg-nc-bg-gray-medium;
+  }
 
   span.emoji-type-native {
     @apply cursor-pointer;
@@ -494,16 +525,35 @@ watch(isOpen, (newValue) => {
   }
 
   .emoji-mart-scroll {
-    @apply mt-1 px-1 overflow-x-hidden;
+    /* Replaces the library's `overflow: overlay`, which keeps the bar hidden until the user
+       scrolls. Spelled out rather than `@apply nc-scrollbar-visible` because the utility's
+       ::-webkit-scrollbar rules cannot be inlined into a declaration list — keep in sync with
+       ncScrollbarPreset. */
+    @apply mt-1 px-1 overflow-x-hidden overflow-y-auto;
+
+    scrollbar-gutter: stable;
+
+    &::-webkit-scrollbar {
+      width: 6px;
+      height: 6px;
+    }
+
+    &::-webkit-scrollbar-track {
+      background: transparent;
+    }
+
+    &::-webkit-scrollbar-thumb {
+      border-radius: 9999px;
+      background-color: rgba(156, 163, 175, 0.7);
+    }
+
+    &::-webkit-scrollbar-thumb:hover {
+      background-color: rgba(107, 114, 128, 0.9);
+    }
 
     h3.emoji-mart-category-label {
       @apply text-xs text-nc-content-gray-muted mb-0 bg-nc-bg-default;
     }
-  }
-
-  .emoji-mart-scroll {
-    @apply nc-scrollbar-thin;
-    overflow-y: overlay;
   }
 
   .emoji-mart-emoji {

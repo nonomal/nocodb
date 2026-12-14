@@ -6,7 +6,7 @@ const props = defineProps<{
   records: Row[]
 }>()
 
-const emit = defineEmits(['expandRecord', 'newRecord'])
+const emit = defineEmits(['expandRecord', 'newRecord', 'recordContextMenu'])
 
 const container = ref<null | HTMLElement>(null)
 
@@ -15,6 +15,12 @@ const { width: containerWidth } = useElementSize(container)
 const meta = inject(MetaInj, ref())
 
 const { isUIAllowed } = useRoles()
+
+// Interface pages provide ReadonlyInj when the viz's edit_inline opt-in is
+// OFF — spanning-event drag/resize must honor it like the sibling field views.
+const isCalendarCellReadonly = inject(ReadonlyInj, ref(false))
+
+const canEditCalendarData = computed(() => isUIAllowed('dataEdit') && !isCalendarCellReadonly.value)
 
 const records = toRef(props, 'records')
 
@@ -45,11 +51,21 @@ const {
   activeCalendarView,
   updateFormat,
   timezoneDayjs,
+  isDayAnchoredMode,
+  dayAnchoredSpan,
+  jumpToRecordEdge,
 } = useCalendarViewStoreOrThrow()
 
 const maxVisibleDays = computed(() => {
-  return activeCalendarView.value === 'week' ? (viewMetaProperties.value?.hide_weekend ? 5 : 7) : 1
+  if (activeCalendarView.value === 'week') return viewMetaProperties.value?.hide_weekend ? 5 : 7
+  // Day-anchored modes ('3day', custom + day-unit) render exactly N day columns.
+  if (isDayAnchoredMode.value) return dayAnchoredSpan.value
+  return 1
 })
+
+// True only when weekends are actually hidden (week mode + hide_weekend); a day-anchored
+// 5-day custom window also yields maxVisibleDays === 5 but is NOT weekend-hidden.
+const isWeekendHidden = computed(() => !isDayAnchoredMode.value && maxVisibleDays.value === 5)
 
 // This function is used to find the first suitable row for a record
 // It takes the recordsInDay object, the start day index and the span of the record in days
@@ -90,10 +106,9 @@ const isInRange = (date: dayjs.Dayjs) => {
   if (activeCalendarView.value === 'day') {
     return date.isSame(selectedDate.value, 'day')
   } else {
-    const rangeEndDate =
-      maxVisibleDays.value === 5
-        ? timezoneDayjs.dayjsTz(selectedDateRange.value.end).subtract(2, 'day')
-        : timezoneDayjs.dayjsTz(selectedDateRange.value.end)
+    const rangeEndDate = isWeekendHidden.value
+      ? timezoneDayjs.dayjsTz(selectedDateRange.value.end).subtract(2, 'day')
+      : timezoneDayjs.dayjsTz(selectedDateRange.value.end)
 
     return (
       date &&
@@ -115,54 +130,60 @@ const calendarData = computed(() => {
   const perDayWidth = containerWidth.value / maxVisibleDays.value
 
   const recordsInRange = [] as Row[]
-  calendarRange.value.forEach(({ fk_from_col, fk_to_col }) => {
-    if (!fk_from_col || !fk_to_col) return
-    for (const record of records.value) {
-      const id = record.rowMeta.id ?? generateRandomNumber()
+  // Records arrive already split per range, each carrying its own range
+  for (const record of records.value) {
+    const range = record.rowMeta.range
+    const { fk_from_col, fk_to_col } = range ?? {}
+    if (!range || !fk_from_col || !fk_to_col) continue
+    const id = record.rowMeta.id ?? generateRandomNumber()
 
-      const startDate = timezoneDayjs.timezonize(record.row[fk_from_col.title!])
-      const endDate = record.row[fk_to_col.title!]
-        ? timezoneDayjs.timezonize(record.row[fk_to_col.title!])
-        : startDate.endOf('day')
+    // Use whichever date is available; fall back to the other if one is missing
+    const startDate = record.row[fk_from_col.title!]
+      ? timezoneDayjs.timezonize(record.row[fk_from_col.title!])
+      : record.row[fk_to_col.title!]
+      ? timezoneDayjs.timezonize(record.row[fk_to_col.title!])
+      : null
+    if (!startDate) continue
 
-      const startDayIndex = Math.max(startDate.diff(viewStartDate.value, 'day'), 0)
-      const endDayIndex = Math.min(endDate.diff(viewStartDate.value, 'day'), maxVisibleDays.value - 1)
+    const endDate = record.row[fk_to_col.title!] ? timezoneDayjs.timezonize(record.row[fk_to_col.title!]) : startDate.endOf('day')
 
-      const spanDays = endDayIndex - startDayIndex + 1
+    const startDayIndex = Math.max(startDate.diff(viewStartDate.value, 'day'), 0)
+    const endDayIndex = Math.min(endDate.diff(viewStartDate.value, 'day'), maxVisibleDays.value - 1)
 
-      const row = findFirstSuitableRow(recordsInDay, startDayIndex, spanDays)
+    const spanDays = endDayIndex - startDayIndex + 1
 
-      for (let i = 0; i < spanDays; i++) {
-        const dayIndex = startDayIndex + i
-        recordsInDay[dayIndex][row] = true
-      }
+    const row = findFirstSuitableRow(recordsInDay, startDayIndex, spanDays)
 
-      const isStartInRange = isInRange(startDate)
-      const isEndInRange = isInRange(endDate)
-
-      let position = 'none'
-      if (isStartInRange && isEndInRange) position = 'rounded'
-      else if (isStartInRange) position = 'leftRounded'
-      else if (isEndInRange) position = 'rightRounded'
-
-      const style: Partial<CSSStyleDeclaration> = {
-        top: `${row * 28 + row * 8 + 8}px`,
-        left: `${startDayIndex * perDayWidth}px`,
-        width: `${spanDays * perDayWidth}px`,
-      }
-
-      recordsInRange.push({
-        ...record,
-        rowMeta: {
-          ...record.rowMeta,
-          style,
-          position,
-          range: { fk_from_col, fk_to_col },
-          id,
-        },
-      })
+    for (let i = 0; i < spanDays; i++) {
+      const dayIndex = startDayIndex + i
+      recordsInDay[dayIndex][row] = true
     }
-  })
+
+    const isStartInRange = isInRange(startDate)
+    const isEndInRange = isInRange(endDate)
+
+    let position = 'none'
+    if (isStartInRange && isEndInRange) position = 'rounded'
+    else if (isStartInRange) position = 'leftRounded'
+    else if (isEndInRange) position = 'rightRounded'
+
+    const style: Partial<CSSStyleDeclaration> = {
+      top: `${row * 28 + row * 8 + 8}px`,
+      left: `${startDayIndex * perDayWidth}px`,
+      width: `${spanDays * perDayWidth}px`,
+    }
+
+    recordsInRange.push({
+      ...record,
+      rowMeta: {
+        ...record.rowMeta,
+        style,
+        position,
+        range,
+        id,
+      },
+    })
+  }
 
   return recordsInRange
 })
@@ -215,8 +236,6 @@ const calculateNewRow = (event: MouseEvent, updateSideBarData?: boolean) => {
   const newStartDate = timezoneDayjs.dayjsTz(selectedDateRange.value.start).add(day, 'day')
   if (!newStartDate) return { updatedProperty: [], newRow: null }
 
-  let endDate
-
   const newRow = {
     ...dragRecord.value,
     row: {
@@ -228,25 +247,18 @@ const calculateNewRow = (event: MouseEvent, updateSideBarData?: boolean) => {
   const updateProperty = [fromCol.title!]
 
   if (toCol) {
-    const fromDate = dragRecord.value.row[fromCol.title!] ? timezoneDayjs.timezonize(dragRecord.value.row[fromCol.title!]) : null
-    const toDate = dragRecord.value.row[toCol.title!] ? timezoneDayjs.timezonize(dragRecord.value.row[toCol.title!]) : null
-
-    // Calculate the new end date based on the day index by adding the day index to the start date of the selected date range
-    // If the record has an end date, we need to calculate the new end date based on the difference between the start and end date
-    // If the record doesn't have an end date, we need to calculate the new end date based on the start date
-    // If the record has an end date and no start Date, we set the end date to the start date
-    if (fromDate && toDate) {
-      endDate = timezoneDayjs.dayjsTz(newStartDate).add(toDate.diff(fromDate, 'day'), 'day')
-    } else if (fromDate && !toDate) {
-      endDate = timezoneDayjs.dayjsTz(newStartDate).endOf('day')
-    } else if (!fromDate && toDate) {
-      endDate = timezoneDayjs.dayjsTz(newStartDate).endOf('day')
-    } else {
-      endDate = newStartDate.clone()
+    const endDate = getCalendarMoveEnd(
+      {
+        start: dragRecord.value.row[fromCol.title!] ? timezoneDayjs.timezonize(dragRecord.value.row[fromCol.title!]) : null,
+        end: dragRecord.value.row[toCol.title!] ? timezoneDayjs.timezonize(dragRecord.value.row[toCol.title!]) : null,
+        newStart: timezoneDayjs.dayjsTz(newStartDate),
+      },
+      { unit: 'day', endOfWithoutStart: 'day' },
+    )
+    if (endDate) {
+      newRow.row[toCol.title!] = timezoneDayjs.dayjsTz(endDate).format(updateFormat.value)
+      updateProperty.push(toCol.title!)
     }
-
-    newRow.row[toCol.title!] = timezoneDayjs.dayjsTz(endDate).format(updateFormat.value)
-    updateProperty.push(toCol.title!)
   }
 
   const newPk = extractPkFromRow(newRow.row, meta.value!.columns!)
@@ -275,7 +287,7 @@ const useDebouncedRowUpdate = useDebounceFn((row: Row, updateProperty: string[],
 
 // This function is used to calculate the new start and end date of a record when resizing
 const onResize = (event: MouseEvent) => {
-  if (!isUIAllowed('dataEdit') || !container.value || !resizeRecord.value) return
+  if (!canEditCalendarData.value || !container.value || !resizeRecord.value) return
 
   const { width, left } = container.value.getBoundingClientRect()
 
@@ -361,7 +373,8 @@ const onResizeEnd = () => {
 }
 
 const onResizeStart = (direction: 'right' | 'left', event: MouseEvent, record: Row) => {
-  if (!isUIAllowed('dataEdit')) return
+  if (event.button !== 0) return
+  if (!canEditCalendarData.value) return
   resizeInProgress.value = true
   resizeDirection.value = direction
   resizeRecord.value = record
@@ -370,7 +383,7 @@ const onResizeStart = (direction: 'right' | 'left', event: MouseEvent, record: R
 }
 
 const onDrag = (event: MouseEvent) => {
-  if (!isUIAllowed('dataEdit')) return
+  if (!canEditCalendarData.value) return
   if (!container.value || !dragRecord.value) return
   calculateNewRow(event, false)
 }
@@ -379,7 +392,7 @@ const stopDrag = (event: MouseEvent) => {
   event.preventDefault()
   clearTimeout(dragTimeout.value!)
 
-  if (!isUIAllowed('dataEdit')) return
+  if (!canEditCalendarData.value) return
   if (!isDragging.value || !container.value || !dragRecord.value) return
 
   const { updateProperty, newRow } = calculateNewRow(event)
@@ -406,6 +419,8 @@ const stopDrag = (event: MouseEvent) => {
 }
 
 const dragStart = (event: MouseEvent, record: Row) => {
+  // Right/middle-click never drags — it opens the record context menu (or the browser's).
+  if (event.button !== 0) return
   if (resizeInProgress.value) return
   let target = event.target as HTMLElement
 
@@ -417,7 +432,7 @@ const dragStart = (event: MouseEvent, record: Row) => {
   isDragging.value = false
 
   dragTimeout.value = setTimeout(() => {
-    if (!isUIAllowed('dataEdit')) return
+    if (!canEditCalendarData.value) return
     isDragging.value = true
     while (!target.classList.contains('draggable-record')) {
       target = target.parentElement as HTMLElement
@@ -478,7 +493,7 @@ defineExpose({
       }"
       class="text-xs top-0 text-right z-50 !sticky h-full left-0 text-nc-content-gray"
     >
-      All day
+      {{ $t('labels.allDay') }}
 
       <NcButton size="xsmall" class="mt-2" type="text" @click="isExpanded = !isExpanded">
         <GeneralIcon v-if="!isExpanded" class="w-4 h-4 text-nc-content-gray" icon="maximize" />
@@ -509,7 +524,7 @@ defineExpose({
         <template v-for="(record, id) in calendarData" :key="id">
           <div
             v-if="record.rowMeta.style?.display !== 'none'"
-            :data-testid="`nc-calendar-week-record-${record.row[displayField!.title!]}`"
+            :data-testid="`nc-calendar-week-record-${record.row[displayField?.title!]}`"
             :data-unique-id="record.rowMeta.id"
             :style="{
               ...record.rowMeta.style,
@@ -518,6 +533,7 @@ defineExpose({
             @mouseleave="hoverRecord = null"
             @mouseover="hoverRecord = record.rowMeta.id"
             @mousedown.stop="dragStart($event, record)"
+            @contextmenu="emit('recordContextMenu', $event, record)"
           >
             <LazySmartsheetRow :row="record">
               <LazySmartsheetCalendarRecordCard
@@ -528,6 +544,8 @@ defineExpose({
                 :resize="activeCalendarView === 'week'"
                 @dblclick.stop="emit('expandRecord', record)"
                 @resize-start="onResizeStart"
+                @jump-start="jumpToRecordEdge(record, 'start')"
+                @jump-end="jumpToRecordEdge(record, 'end')"
               >
                 <template v-for="(field, index) in fields" :key="index">
                   <LazySmartsheetPlainCell
@@ -539,6 +557,9 @@ defineExpose({
                     :italic="!!fieldStyles[field.id]?.italic"
                     :underline="!!fieldStyles[field.id]?.underline"
                   />
+                </template>
+                <template #tooltip>
+                  <SmartsheetRecordFieldsTooltip :record="record" :fields="fields" />
                 </template>
               </LazySmartsheetCalendarRecordCard>
             </LazySmartsheetRow>

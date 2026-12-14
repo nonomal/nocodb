@@ -1,3 +1,5 @@
+import dayjs from 'dayjs';
+import utc from 'dayjs/plugin/utc';
 import type {
   AttachmentResType,
   BoolType,
@@ -9,11 +11,21 @@ import { PresignedUrl } from '~/models';
 import FormViewColumn from '~/models/FormViewColumn';
 import View from '~/models/View';
 import { extractProps } from '~/helpers/extractProps';
+import { isSafeRedirectUrl } from '~/helpers/isSafeRedirectUrl';
+import { NcError } from '~/helpers/catchError';
+import { isEE } from '~/utils';
 import NocoCache from '~/cache/NocoCache';
 import Noco from '~/Noco';
 import { deserializeJSON, serializeJSON } from '~/utils/serialize';
 import { CacheGetType, CacheScope, MetaTable } from '~/utils/globals';
 import { prepareForDb, prepareForResponse } from '~/utils/modelUtils';
+import {
+  getModelContext,
+  setModelContext,
+  throwMissingContext,
+} from '~/helpers/modelContext';
+
+dayjs.extend(utc);
 
 type FormViewType = Omit<FormType, 'banner_image_url' | 'logo_url'> & {
   banner_image_url?: AttachmentResType | string;
@@ -22,7 +34,6 @@ type FormViewType = Omit<FormType, 'banner_image_url' | 'logo_url'> & {
 
 export default class FormView implements FormViewType {
   show: BoolType;
-  is_default: BoolType;
   order: number;
   title?: string;
   heading?: string;
@@ -35,6 +46,8 @@ export default class FormView implements FormViewType {
   logo_url?: AttachmentResType | string;
   submit_another_form?: BoolType;
   show_blank_form?: BoolType;
+  starts_at?: string;
+  expires_at?: string;
 
   fk_view_id: string;
   columns?: FormViewColumn[];
@@ -47,6 +60,18 @@ export default class FormView implements FormViewType {
     Object.assign(this, data);
   }
 
+  get context(): NcContext {
+    const ctx = getModelContext(this);
+    if (ctx) return ctx;
+    if (this.fk_workspace_id && this.base_id) {
+      return {
+        workspace_id: this.fk_workspace_id,
+        base_id: this.base_id,
+      } as NcContext;
+    }
+    throwMissingContext('FormView');
+  }
+
   public static async get(
     context: NcContext,
     viewId: string,
@@ -55,6 +80,7 @@ export default class FormView implements FormViewType {
     let view =
       viewId &&
       (await NocoCache.get(
+        context,
         `${CacheScope.FORM_VIEW}:${viewId}`,
         CacheGetType.TYPE_OBJECT,
       ));
@@ -70,7 +96,7 @@ export default class FormView implements FormViewType {
 
       if (view) {
         view.meta = deserializeJSON(view.meta);
-        await NocoCache.set(`${CacheScope.FORM_VIEW}:${viewId}`, view);
+        await NocoCache.set(context, `${CacheScope.FORM_VIEW}:${viewId}`, view);
       } else {
         return null;
       }
@@ -87,7 +113,9 @@ export default class FormView implements FormViewType {
     view.banner_image_url = convertedAttachment.banner_image_url || null;
     view.logo_url = convertedAttachment.logo_url || null;
 
-    return view && new FormView(view);
+    const instance = view && new FormView(view);
+    if (instance) setModelContext(instance, context);
+    return instance;
   }
 
   static async insert(
@@ -109,8 +137,24 @@ export default class FormView implements FormViewType {
       'logo_url',
       'submit_another_form',
       'show_blank_form',
+      'save_draft_to_browser',
+      'starts_at',
+      'expires_at',
       'meta',
     ]);
+
+    // Reject unsafe redirect targets at the write path — defense-in-depth for
+    // the shared-form redirect XSS. See isSafeRedirectUrl.
+    if (
+      typeof insertObj.redirect_url === 'string' &&
+      insertObj.redirect_url.trim() &&
+      !isSafeRedirectUrl(insertObj.redirect_url)
+    ) {
+      NcError.get(context).badRequest(
+        'Invalid redirect_url: only http(s) or relative URLs are allowed',
+      );
+    }
+
     if (insertObj.meta) {
       insertObj.meta = serializeJSON(insertObj.meta);
     }
@@ -125,7 +169,7 @@ export default class FormView implements FormViewType {
       );
     }
 
-    const viewRef = await View.get(context, view.fk_view_id, ncMeta);
+    const viewRef = await View.get(context, view.fk_view_id, false, ncMeta);
 
     if (!view.source_id) {
       insertObj.source_id = viewRef.source_id;
@@ -158,8 +202,23 @@ export default class FormView implements FormViewType {
       'logo_url',
       'submit_another_form',
       'show_blank_form',
+      'save_draft_to_browser',
+      'starts_at',
+      'expires_at',
       'meta',
     ]);
+
+    // Reject unsafe redirect targets at the write path — defense-in-depth for
+    // the shared-form redirect XSS. See isSafeRedirectUrl.
+    if (
+      typeof updateObj.redirect_url === 'string' &&
+      updateObj.redirect_url.trim() &&
+      !isSafeRedirectUrl(updateObj.redirect_url)
+    ) {
+      NcError.get(context).badRequest(
+        'Invalid redirect_url: only http(s) or relative URLs are allowed',
+      );
+    }
 
     if (updateObj?.logo_url) {
       updateObj.logo_url = this.serializeAttachmentJSON(updateObj.logo_url);
@@ -183,6 +242,7 @@ export default class FormView implements FormViewType {
     );
 
     await NocoCache.update(
+      context,
       `${CacheScope.FORM_VIEW}:${formId}`,
       prepareForResponse(updateObj),
     );
@@ -190,9 +250,9 @@ export default class FormView implements FormViewType {
     return res;
   }
 
-  async getColumns(context: NcContext, ncMeta = Noco.ncMeta) {
+  async getColumns(ncMeta = Noco.ncMeta) {
     return (this.columns = await FormViewColumn.list(
-      context,
+      this.context,
       this.fk_view_id,
       ncMeta,
     ));
@@ -204,7 +264,7 @@ export default class FormView implements FormViewType {
     ncMeta = Noco.ncMeta,
   ) {
     const form = await this.get(context, formViewId, ncMeta);
-    await form.getColumns(context, ncMeta);
+    await form.getColumns(ncMeta);
     return form;
   }
 
@@ -253,5 +313,34 @@ export default class FormView implements FormViewType {
       }
     } catch {}
     return formAttachments;
+  }
+
+  static async validateFormScheduling(
+    context: NcContext,
+    viewId: string,
+    ncMeta = Noco.ncMeta,
+  ) {
+    if (!isEE) return;
+
+    const formView = await this.get(context, viewId, ncMeta);
+    if (!formView) return;
+
+    const now = dayjs.utc();
+
+    if (formView.starts_at) {
+      if (dayjs.utc(formView.starts_at).isAfter(now)) {
+        NcError.get(context).badRequest(
+          'This form is not yet accepting responses',
+        );
+      }
+    }
+
+    if (formView.expires_at) {
+      if (dayjs.utc(formView.expires_at).isBefore(now)) {
+        NcError.get(context).badRequest(
+          'This form is no longer accepting responses',
+        );
+      }
+    }
   }
 }

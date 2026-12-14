@@ -1,9 +1,9 @@
-import { roundUpToPrecision } from 'nocodb-sdk'
+import { formatCurrencyValue, roundUpToPrecision } from 'nocodb-sdk'
 import { renderSingleLineText, renderTagLabel } from '../utils/canvas'
 
 export const CurrencyRenderer: CellRenderer = {
   render: (ctx, props) => {
-    const { column, value, x, y, width, height, pv, padding, textColor = '#4a5268' } = props
+    const { column, value, x, y, width, height, pv, padding, textColor = themeV4Colors.gray['600'], getColor } = props
 
     if (!isValidValue(value) || isNaN(value)) {
       return {
@@ -24,12 +24,7 @@ export const CurrencyRenderer: CellRenderer = {
       // Round the value to the specified precision
       const roundedValue = roundUpToPrecision(Number(value), currencyMeta.precision ?? 2)
 
-      formattedValue = new Intl.NumberFormat(currencyMeta.currency_locale || 'en-US', {
-        style: 'currency',
-        currency: currencyMeta.currency_code || 'USD',
-        minimumFractionDigits: currencyMeta.precision ?? 2,
-        maximumFractionDigits: currencyMeta.precision ?? 2,
-      }).format(roundedValue)
+      formattedValue = formatCurrencyValue(Number(roundedValue), currencyMeta)
     } catch (e) {
       formattedValue = value.toString()
     }
@@ -51,7 +46,7 @@ export const CurrencyRenderer: CellRenderer = {
         text: formattedValue,
         maxWidth: width - padding * 2,
         fontFamily: `${pv ? 600 : 500} 13px Inter`,
-        fillStyle: pv ? '#3366FF' : textColor,
+        fillStyle: pv ? getColor(themeV4Colors.brand['500']) : getColor(textColor),
         height,
       })
 

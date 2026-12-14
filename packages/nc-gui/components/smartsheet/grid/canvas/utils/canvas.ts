@@ -1,28 +1,75 @@
 import { LRUCache } from 'lru-cache'
 import JsBarcode from 'jsbarcode'
+import DOMPurify from 'isomorphic-dompurify'
 import type { ColumnType, UserType } from 'nocodb-sdk'
 import type { SpriteLoader } from '../loaders/SpriteLoader'
+import { type MarkdownLoader, markdownTextCache } from '../loaders/markdownLoader'
 import type { RenderMultiLineTextProps, RenderSingleLineTextProps, RenderTagProps } from './types'
-import { type Block, getFontForToken, parseMarkdown } from './markdownUtils'
-import { NcMarkdownParser } from '~/helpers/tiptap'
+import { type Block, getFontForToken } from './markdownUtils'
+import { getSafe2DContext } from './safeCanvas'
 
 const singleLineTextCache: LRUCache<string, { text: string; width: number; isTruncated: boolean }> = new LRUCache({
   max: 1000,
 })
 
-const multiLineTextCache: LRUCache<string, { lines: string[]; width: number }> = new LRUCache({
+const multiLineTextCache: LRUCache<string, { lines: string[]; width: number; lastLineWidth?: number }> = new LRUCache({
   max: 1000,
 })
 
-const markdownTextCache: LRUCache<string, { blocks: Block[]; width: number }> = new LRUCache({
-  max: 1000,
-})
+/** All-fields search term to mark in the text of the cell being drawn; set only around a matching cell's render. */
+let searchMark: { term: string; fill: string } | null = null
+
+export function setCanvasSearchMark(mark: { term: string; fill: string } | null) {
+  searchMark = mark
+}
+
+/** Paints a box behind each occurrence of the search term in one drawn line of text. */
+function paintSearchMarks(
+  ctx: CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D,
+  line: string,
+  x: number,
+  y: number,
+  textAlign: CanvasTextAlign,
+  verticalAlign: CanvasTextBaseline,
+  fontSize: number,
+) {
+  if (!searchMark || !line) return
+  const { term, fill } = searchMark
+  const lower = line.toLowerCase()
+  // Lower-casing can change the length of some characters, which would misplace the box.
+  if (lower.length !== line.length) return
+
+  let index = lower.indexOf(term)
+  if (index === -1) return
+
+  const lineWidth = ctx.measureText(line).width
+  const left = textAlign === 'right' || textAlign === 'end' ? x - lineWidth : textAlign === 'center' ? x - lineWidth / 2 : x
+  const boxHeight = fontSize + 4
+  const top =
+    verticalAlign === 'middle'
+      ? y - boxHeight / 2
+      : verticalAlign === 'top' || verticalAlign === 'hanging'
+      ? y - 2
+      : y - fontSize - 1
+
+  ctx.save()
+  ctx.fillStyle = fill
+  while (index !== -1) {
+    const start = ctx.measureText(line.slice(0, index)).width
+    const width = ctx.measureText(line.slice(index, index + term.length)).width
+    ctx.beginPath()
+    ctx.roundRect(left + start - 1, top, width + 2, boxHeight, 3)
+    ctx.fill()
+    index = lower.indexOf(term, index + term.length)
+  }
+  ctx.restore()
+}
 
 const abstractTypeCache: LRUCache<string, string> = new LRUCache({
   max: 1000,
 })
 
-const barcodeCache: LRUCache<string, any> = new LRUCache({
+export const barcodeCache: LRUCache<string, any> = new LRUCache({
   max: 1000,
 })
 
@@ -34,11 +81,15 @@ export const formulaTextSegmentsCache: LRUCache<string, Array<{ text: string; ur
   max: 1000,
 })
 
-export const rowColouringCache: LRUCache<string, RowColouringEvaluatedResultType> = new LRUCache({
+export const aggregationCache: LRUCache<string, any> = new LRUCache({
   max: 1000,
 })
 
-export const aggregationCache: LRUCache<string, any> = new LRUCache({
+export const selectOptionBgColorCache: LRUCache<string, string> = new LRUCache({
+  max: 1000,
+})
+
+export const selectOptionTextColorCache: LRUCache<string, string> = new LRUCache({
   max: 1000,
 })
 
@@ -53,12 +104,18 @@ export const clearTextCache = () => {
   barcodeCache.clear()
   replaceUrlsWithLinkCache.clear()
   formulaTextSegmentsCache.clear()
-  rowColouringCache.clear()
   aggregationCache.clear()
 }
 
-export const clearRowColouringCache = () => {
-  rowColouringCache.clear()
+const STRONG_RTL_CHAR = /[\u0590-\u08FF\uFB1D-\uFDFF\uFE70-\uFEFF]/
+const STRONG_LTR_CHAR = /(?![\u0590-\u08FF\uFB1D-\uFDFF\uFE70-\uFEFF])\p{L}/u
+
+// RLMs keep the ellipsis inside an all-RTL line, so it sits at that line's visual end.
+function appendEllipsis(text: string, ellipsis = '...') {
+  if (!ellipsis) return text
+
+  if (STRONG_RTL_CHAR.test(text) && !STRONG_LTR_CHAR.test(text)) return `${text}\u200F${ellipsis}\u200F`
+  return `${text}${ellipsis}`
 }
 
 interface TruncateTextWithInfoType {
@@ -123,7 +180,7 @@ export function truncateText(
 
   while (start < end) {
     const mid = Math.floor((start + end) / 2)
-    const testText = ctx.direction === 'rtl' ? `${ellipsis}${text.slice(0, mid)}` : `${text.slice(0, mid)}${ellipsis}`
+    const testText = ctx.direction === 'rtl' ? `${ellipsis}${text.slice(0, mid)}` : appendEllipsis(text.slice(0, mid), ellipsis)
     testWidth = ctx.measureText(testText).width
 
     if (testWidth <= maxWidth) {
@@ -166,6 +223,43 @@ export function roundedRect(
     borders?: { top?: boolean; right?: boolean; bottom?: boolean; left?: boolean }
   } = {},
 ): void {
+  // Fast path: radius=0 (used by all cell background renders).
+  // Avoids path construction + arcTo calls — uses fillRect + batched line strokes instead.
+  // With row coloring active this saves ~8000 canvas API calls per frame.
+  const isZeroRadius =
+    radius === 0 ||
+    (typeof radius === 'object' && !radius.topLeft && !radius.topRight && !radius.bottomLeft && !radius.bottomRight)
+  if (isZeroRadius) {
+    if (backgroundColor) {
+      ctx.fillStyle = backgroundColor
+      ctx.fillRect(x, y, width, height)
+    }
+    if (borderColor) {
+      const { top = true, right = true, bottom = true, left = true } = borders
+      ctx.strokeStyle = borderColor
+      ctx.lineWidth = borderWidth
+      ctx.beginPath()
+      if (top) {
+        ctx.moveTo(x, y)
+        ctx.lineTo(x + width, y)
+      }
+      if (right) {
+        ctx.moveTo(x + width, y)
+        ctx.lineTo(x + width, y + height)
+      }
+      if (bottom) {
+        ctx.moveTo(x + width, y + height)
+        ctx.lineTo(x, y + height)
+      }
+      if (left) {
+        ctx.moveTo(x, y + height)
+        ctx.lineTo(x, y)
+      }
+      ctx.stroke()
+    }
+    return
+  }
+
   const {
     topLeft = 0,
     topRight = 0,
@@ -257,6 +351,7 @@ export const renderCheckbox = (
   isDisabled: boolean,
   spriteLoader: SpriteLoader,
   strokeColor = '#E5E7EB',
+  getColor: GetColorType,
 ) => {
   const size = 16
   const radius = 4
@@ -265,7 +360,7 @@ export const renderCheckbox = (
   ctx.roundRect(x, y, size, size, radius)
 
   if (isDisabled) {
-    ctx.fillStyle = '#F5F5F5'
+    ctx.fillStyle = getColor('#F5F5F5', 'var(--nc-bg-gray-medium)')
     ctx.fill()
 
     if (isChecked) {
@@ -274,15 +369,15 @@ export const renderCheckbox = (
         size: 12,
         x: x + 2,
         y: y + 2,
-        color: '#B8B8B8',
+        color: getColor('#B8B8B8', 'var(--nc-bg-gray-extra-dark)'),
       })
     }
 
-    ctx.strokeStyle = strokeColor ?? '#D9D9D9'
+    ctx.strokeStyle = strokeColor ?? getColor('#D9D9D9', 'var(--nc-bg-gray-dark)')
     ctx.lineWidth = 1
     ctx.stroke()
   } else if (isChecked) {
-    ctx.fillStyle = '#3366FF'
+    ctx.fillStyle = getColor('--rgb-color-brand-500')
     ctx.fill()
 
     const checkX = x + 3.5
@@ -298,10 +393,10 @@ export const renderCheckbox = (
     ctx.lineTo(checkX + checkSize + 2, checkY)
     ctx.stroke()
   } else {
-    ctx.fillStyle = '#FFFFFF'
+    ctx.fillStyle = getColor('#FFFFFF', themeV4Colors.base.white)
     ctx.fill()
 
-    ctx.strokeStyle = strokeColor ?? '#D1D5DB'
+    ctx.strokeStyle = strokeColor ?? getColor('#D1D5DB', themeV4Colors.gray['200'])
     ctx.lineWidth = 1
     ctx.stroke()
   }
@@ -372,6 +467,29 @@ export const drawStraightLine = (
   ctx.stroke()
 }
 
+export const renderCellError = (
+  ctx: CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D,
+  params: {
+    x: number
+    y: number
+    width: number
+    height: number
+    padding: number
+    getColor: GetColorType
+  },
+) => {
+  const { x, y, width, height, padding, getColor } = params
+  renderMultiLineText(ctx, {
+    x: x + padding,
+    y,
+    text: 'ERR!',
+    maxWidth: width - padding * 2,
+    fontFamily: '500 13px Inter',
+    fillStyle: getColor(themeV4Colors.orange['700']),
+    height,
+  })
+}
+
 export const renderSingleLineText = (
   ctx: CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D,
   params: RenderSingleLineTextProps,
@@ -397,6 +515,7 @@ export const renderSingleLineText = (
     strikethrough,
     py = 10,
     isTagLabel = false,
+    noSearchMark = false,
   } = params
   let { maxWidth = Infinity } = params
 
@@ -443,6 +562,8 @@ export const renderSingleLineText = (
       ctx.strokeStyle = fillStyle
     }
 
+    if (!noSearchMark) paintSearchMarks(ctx, truncatedText, x, y + yOffset, textAlign, verticalAlign, fontSize)
+
     ctx.fillText(truncatedText, x, y + yOffset)
 
     if (underline) {
@@ -470,68 +591,94 @@ export const wrapTextToLines = (
     maxWidth,
     maxLines,
     firstLineMaxWidth,
-  }: { text: string; maxWidth: number; maxLines: number; firstLineMaxWidth?: number },
+    renderAsPreTag,
+  }: { text: string; maxWidth: number; maxLines: number; firstLineMaxWidth?: number; renderAsPreTag?: boolean },
 ): string[] => {
   if (maxLines === 0) return [] // If maxLines is 0, return an empty array
 
   const lines: string[] = [] // Stores the wrapped lines
-  let remainingText = text // Keep track of unprocessed text
+
+  // First, split the text by explicit newlines (\n)
+  const textSegments = renderAsPreTag ? text.split('\n') : [text]
 
   // Determine the max width for the first line
   let currentMaxWidth = firstLineMaxWidth ?? maxWidth
 
-  while (remainingText.length > 0 && lines.length < maxLines) {
-    let start = 0
-    let end = remainingText.length
-    let line = ''
-    let width = 0
+  for (let segmentIndex = 0; segmentIndex < textSegments.length && lines.length < maxLines; segmentIndex++) {
+    const segment = textSegments[segmentIndex] || ''
 
-    // Binary search to find the max substring that fits within currentMaxWidth
-    while (start < end) {
-      const mid = Math.floor((start + end) / 2)
-      const testText = remainingText.slice(0, mid + 1)
-      const testWidth = ctx.measureText(testText).width
-
-      if (testWidth <= currentMaxWidth) {
-        line = testText // Store the longest valid substring
-        width = testWidth
-        start = mid + 1 // Try a longer substring
+    // If the segment is empty (from consecutive \n\n), add a blank line
+    if (segment === '') {
+      // If this would be the last line, show ellipsis instead of blank line
+      if (lines.length >= maxLines - 1) {
+        lines.push('...')
       } else {
-        end = mid // Reduce the search space
+        lines.push('')
       }
+      continue
     }
 
-    // Handle word breaking: Prevent splitting words mid-way
-    const lastSpaceIndex = line.lastIndexOf(' ')
-    if (
-      lastSpaceIndex !== -1 && // There is at least one space in the line
-      remainingText[line.length] !== ' ' && // The line ends mid-word
-      remainingText.length > line.length && // There is more text left
-      lines.length < maxLines - 1 // We are not on the last line
-    ) {
-      // If the line ends mid-word, break at the last space
-      line = line.slice(0, lastSpaceIndex)
-      width = ctx.measureText(line).width
-    }
+    let remainingText = segment // Current text segment to process
 
-    // Handle truncation with ellipsis for the last line
-    if (lines.length === maxLines - 1 && remainingText.length > line.length) {
-      const ellipsis = '...'
-      const ellipsisWidth = ctx.measureText(ellipsis).width
+    while (remainingText.length > 0 && lines.length < maxLines) {
+      let start = 0
+      let end = remainingText.length
+      let line = ''
+      let width = 0
 
-      if (width + ellipsisWidth > currentMaxWidth && line.length > 0) {
-        line = truncateText(ctx, line, currentMaxWidth - ellipsisWidth, false, false) // Truncate the line to fit within maxWidth
+      // Binary search to find the max substring that fits within currentMaxWidth
+      while (start < end) {
+        const mid = Math.floor((start + end) / 2)
+        const testText = remainingText.slice(0, mid + 1)
+        const testWidth = ctx.measureText(testText).width
+
+        if (testWidth <= currentMaxWidth) {
+          line = testText // Store the longest valid substring
+          width = testWidth
+          start = mid + 1 // Try a longer substring
+        } else {
+          end = mid // Reduce the search space
+        }
+      }
+
+      // Handle word breaking: Prevent splitting words mid-way
+      const lastSpaceIndex = line.lastIndexOf(' ')
+      if (
+        lastSpaceIndex !== -1 && // There is at least one space in the line
+        remainingText[line.length] !== ' ' && // The line ends mid-word
+        remainingText.length > line.length && // There is more text left
+        lines.length < maxLines - 1 // We are not on the last line
+      ) {
+        // If the line ends mid-word, break at the last space
+        line = line.slice(0, lastSpaceIndex)
         width = ctx.measureText(line).width
       }
 
-      line += ellipsis // Add ellipsis to indicate truncation
+      // Handle truncation with ellipsis for the last line
+      if (lines.length === maxLines - 1 && remainingText.length > line.length) {
+        const ellipsis = '...'
+        const ellipsisWidth = ctx.measureText(ellipsis).width
+
+        if (width + ellipsisWidth > currentMaxWidth && line.length > 0) {
+          line = truncateText(ctx, line, currentMaxWidth - ellipsisWidth, false, false) // Truncate the line to fit within maxWidth
+          width = ctx.measureText(line).width
+        }
+
+        line = appendEllipsis(line, ellipsis) // Add ellipsis to indicate truncation
+      }
+
+      lines.push(line) // Store the current line
+      remainingText = remainingText.slice(line.length).trimStart() // Remove the rendered part and trim leading spaces
+
+      // After the first line, all lines use maxWidth for consistency
+      currentMaxWidth = maxWidth
+
+      // If this is not the last segment and we haven't reached maxLines yet,
+      // move to the next segment to represent the explicit newline
+      if (segmentIndex < textSegments.length - 1 && lines.length < maxLines && remainingText.length === 0) {
+        break // Exit the inner while loop to process the next segment
+      }
     }
-
-    lines.push(line) // Store the current line
-    remainingText = remainingText.slice(line.length).trimStart() // Remove the rendered part and trim leading spaces
-
-    // After the first line, all lines use maxWidth for consistency
-    currentMaxWidth = maxWidth
   }
 
   return lines
@@ -544,8 +691,8 @@ const renderLines = (
     x,
     y,
     startX, // Optional startX for the first line
-    textAlign: _,
-    verticalAlign: _1,
+    textAlign,
+    verticalAlign,
     lineHeight,
     fontSize,
     fillStyle: _2,
@@ -568,6 +715,7 @@ const renderLines = (
   lines.forEach((line, index) => {
     const lineX = index === 0 && startX !== undefined ? startX : x // First line uses startX, others use x
     const lineY = y + index * lineHeight
+    paintSearchMarks(ctx, line, lineX, lineY, textAlign, verticalAlign, fontSize)
     ctx.fillText(line, lineX, lineY)
 
     if (underline) {
@@ -597,6 +745,7 @@ export const renderMarkdownBlocks = (
     fontFamily,
     height,
     selected = false,
+    getColor,
   }: {
     blocks: Block[]
     x: number
@@ -612,12 +761,15 @@ export const renderMarkdownBlocks = (
     mousePosition?: { x: number; y: number }
     height?: number
     selected?: boolean
+    getColor: GetColorType
   },
 ) => {
   if (fillStyle) {
     ctx.fillStyle = fillStyle
     ctx.strokeStyle = fillStyle
   }
+
+  const defaultTextBaseline = ctx.textBaseline
 
   ctx.textAlign = textAlign
   ctx.textBaseline = verticalAlign
@@ -670,7 +822,7 @@ export const renderMarkdownBlocks = (
 
       const tokenWidth = ctx.measureText(tokenText)?.width
 
-      let mentionTextColor = '#3366FF'
+      let mentionTextColor = getColor(themeV4Colors.brand['500'])
 
       // Handle mentions with background color and rounded rectangle
       if (isMention && token.mentionData) {
@@ -695,11 +847,11 @@ export const renderMarkdownBlocks = (
 
         let bgColor
         if (token.mentionData.isSameUser) {
-          mentionTextColor = '#17803D' // Current user text color
-          bgColor = '#D4F7E0' // Current user background
+          mentionTextColor = getColor('#17803D', themeV4Colors.green['500']) // Current user text color
+          bgColor = getColor('#D4F7E0', 'var(--nc-bg-brand-inverted)') // Current user background
         } else {
-          mentionTextColor = '#3366FF' // Other user text color
-          bgColor = '#EBF0FF' // Other user background
+          mentionTextColor = getColor(themeV4Colors.brand['500']) // Other user text color
+          bgColor = getColor('#EBF0FF', 'var(--nc-bg-brand-inverted)') // Other user background
         }
 
         // Draw rounded rectangle background
@@ -724,7 +876,8 @@ export const renderMarkdownBlocks = (
         text: tokenText,
         maxWidth,
         height,
-        fillStyle: isUrl && selected ? '#3366FF' : isMention ? mentionTextColor : (defaultFillStyle as string),
+        fillStyle:
+          isUrl && selected ? getColor(themeV4Colors.brand['500']) : isMention ? mentionTextColor : (defaultFillStyle as string),
         fontFamily: ctx.font,
         maxLines: isMention ? 1 : maxLinesToRender,
         underline: token.styles.includes('underline') || isUrl,
@@ -755,9 +908,9 @@ export const renderMarkdownBlocks = (
         const isHovered = isBoxHovered(linkBox, mousePosition)
 
         if (isHovered && selected) {
-          multilineTextFnProps.fillStyle = '#000'
-          ctx.fillStyle = '#000'
-          ctx.strokeStyle = '#000'
+          multilineTextFnProps.fillStyle = getColor(themeV4Colors.base.black)
+          ctx.fillStyle = getColor(themeV4Colors.base.black)
+          ctx.strokeStyle = getColor(themeV4Colors.base.black)
         }
 
         links.push({
@@ -822,6 +975,7 @@ export const renderMarkdownBlocks = (
   ctx.font = defaultFont
   ctx.fillStyle = defaultFillStyle
   ctx.strokeStyle = defaultStrokeStyle
+  ctx.textBaseline = defaultTextBaseline
 }
 
 export function renderMultiLineText(
@@ -854,10 +1008,15 @@ export function renderMultiLineText(
     py = 10,
     firstLineMaxWidth, // Allows different width for the first line
   } = params
-  let { maxWidth = Infinity, maxLines } = params
+
+  let { maxWidth = Infinity, maxLines, renderAsPreTag = false } = params
 
   if (maxWidth < 0) {
     maxWidth = 0
+  }
+
+  if (rowHeightInPx['1'] === height) {
+    renderAsPreTag = false
   }
 
   if (ncIsUndefined(maxLines)) {
@@ -872,24 +1031,29 @@ export function renderMultiLineText(
 
   let lines: string[] = []
   let width = 0
+  let lastLineWidthCached = 0
   const originalFontFamily = ctx.font
 
   if (fontFamily) {
     ctx.font = fontFamily
   }
 
-  // Include `firstLineMaxWidth` in the cache key to avoid incorrect caching
-  const cacheKey = `${text}-${fontFamily}-${maxWidth}-${maxLines}-${firstLineMaxWidth ?? 'default'}`
+  // Include `firstLineMaxWidth` and `renderAsPreTag` in the cache key to avoid incorrect caching
+  const cacheKey = `${text}-${fontFamily}-${maxWidth}-${maxLines}-${firstLineMaxWidth ?? 'default'}-${
+    renderAsPreTag ? 'pre' : 'plain'
+  }`
   const cachedText = multiLineTextCache.get(cacheKey)
 
   if (cachedText) {
     lines = cachedText.lines
     width = cachedText.width
+    lastLineWidthCached = cachedText.lastLineWidth ?? 0
   } else {
-    lines = wrapTextToLines(ctx, { text, maxWidth, maxLines, firstLineMaxWidth })
+    lines = wrapTextToLines(ctx, { text, maxWidth, maxLines, firstLineMaxWidth, renderAsPreTag })
     width = Math.min(Math.max(...lines.map((line) => ctx.measureText(line).width)), maxWidth)
+    lastLineWidthCached = lines.length ? Math.min(ctx.measureText(lines[lines.length - 1] ?? '').width, maxWidth) : 0
 
-    multiLineTextCache.set(cacheKey, { lines, width })
+    multiLineTextCache.set(cacheKey, { lines, width, lastLineWidth: lastLineWidthCached })
   }
 
   const yOffset =
@@ -931,7 +1095,7 @@ export function renderMultiLineText(
 
   const lastLineStartX = lines.length === 1 && !ncIsUndefined(firstLineMaxWidth) ? x + (maxWidth - firstLineMaxWidth) : x
 
-  const lastLineWidth = lines.length ? Math.min(ctx.measureText(lines[lines.length - 1] ?? '').width, maxWidth) : 0
+  const lastLineWidth = lastLineWidthCached
 
   const newY = y + yOffset + (lines.length - 1) * lineHeight
 
@@ -949,6 +1113,9 @@ export function renderBarcode(
     value,
     renderAsTag = false,
     spriteLoader,
+    isDark = false,
+    getColor,
+    textAlign,
   }: {
     x: number
     y: number
@@ -958,6 +1125,10 @@ export function renderBarcode(
     value: string
     renderAsTag?: boolean
     spriteLoader: SpriteLoader
+    isDark?: boolean
+    getColor: GetColorType
+    /** 'left' is an opt-in left anchor (interface list pages); default centers. */
+    textAlign?: string
   },
 ) {
   if (!value) return
@@ -995,9 +1166,9 @@ export function renderBarcode(
         // height: height - padding * 2,
         displayValue: false,
         lineColor: '#000000',
-        margin: 0,
         fontSize: 12,
         font: 'Inter',
+        ...(isDark ? { marginTop: 4, marginBottom: 4, marginLeft: 8, marginRight: 8 } : { margin: 0 }),
       })
     }
 
@@ -1015,8 +1186,10 @@ export function renderBarcode(
 
     // Calculate the final height to maintain the aspect ratio
     const finalHeight = renderAsTag ? height - padding * 2 : finalWidth / aspectRatio // Adjust the height to maintain the aspect ratio
-    // Determine the xPos for centering the barcode (if not rendering as a tag)
-    const xPos = renderAsTag ? x + padding : x + (width - finalWidth) / 2
+    // Determine the xPos for centering the barcode (if not rendering as a tag).
+    // The 'left' opt-in anchors at the standard 10px cell padding (not this
+    // renderer's internal 4px) so the code lines up with the header/text cells.
+    const xPos = renderAsTag ? x + padding : textAlign === 'left' ? x + 10 : x + (width - finalWidth) / 2
 
     ctx.drawImage(tempCanvas, xPos, y + height / 2 - finalHeight / 2, finalWidth, finalHeight)
 
@@ -1034,7 +1207,7 @@ export function renderBarcode(
     ctx.font = `500 13px Inter`
     ctx.textBaseline = 'middle'
     ctx.textAlign = 'left'
-    ctx.fillStyle = '#4a5268'
+    ctx.fillStyle = getColor(themeV4Colors.gray['600'])
 
     const { text, width: textWidth } = truncateText(ctx, value.toString(), width - padding * 2, true)
 
@@ -1046,7 +1219,7 @@ export function renderBarcode(
       height,
       fontSize: 13,
       fontFamily: '500 13px Inter',
-      fillStyle: '#4a5268',
+      fillStyle: getColor(themeV4Colors.gray['600']),
       textAlign: 'left',
     })
 
@@ -1064,11 +1237,55 @@ export function renderBarcode(
   }
 }
 
+const renderMarkdownSkeleton = (
+  ctx: CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D,
+  {
+    x,
+    y,
+    width,
+    lineHeight,
+    maxLines,
+    getColor,
+  }: {
+    x: number
+    y: number // ← text baseline reference
+    width: number
+    lineHeight: number
+    maxLines: number
+    getColor: GetColorType
+  },
+) => {
+  ctx.save()
+
+  const lines = Math.min(maxLines, 3)
+
+  const barHeight = Math.max(10, Math.floor(lineHeight * 0.6))
+  const radius = Math.min(6, barHeight / 2)
+
+  // ⬇️ Convert baseline Y → top-aligned Y
+  const startY = y - lineHeight / 2
+
+  for (let i = 0; i < lines; i++) {
+    const lineWidth = lines > 1 && i === lines - 1 ? width * 0.55 : width
+
+    const lineY = startY + i * lineHeight + (lineHeight - barHeight) / 2
+
+    ctx.beginPath()
+    ctx.roundRect(x, lineY, lineWidth, barHeight, radius)
+    ctx.fillStyle = getColor(themeV4Colors.gray['200'])
+    ctx.fill()
+  }
+
+  ctx.restore()
+}
+
 export const renderMarkdown = (
   ctx: CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D,
   params: RenderMultiLineTextProps & {
     baseUsers?: (Partial<UserType> | Partial<User>)[]
     user?: Partial<UserType> | Partial<User>
+    getColor: GetColorType
+    markdownLoader: MarkdownLoader
   },
 ): {
   width: number
@@ -1095,6 +1312,8 @@ export const renderMarkdown = (
     selected = false,
     baseUsers,
     user,
+    getColor,
+    markdownLoader,
   } = params
   let { maxWidth = Infinity, maxLines } = params
 
@@ -1112,33 +1331,12 @@ export const renderMarkdown = (
     }
   }
 
-  let blocks
+  let blocks: Block[] = []
   let width = 0
   const originalFontFamily = ctx.font
 
   if (fontFamily) {
     ctx.font = fontFamily
-  }
-
-  const cacheKey = `${text}-${fontFamily}-${maxWidth}-${maxLines}`
-  const cachedText = markdownTextCache.get(cacheKey)
-
-  if (cachedText) {
-    width = cachedText.width
-    blocks = cachedText.blocks
-  } else {
-    // Render 2000 characters of the text in the canvas
-    const processText = text.length > 2000 ? text.slice(0, 2000) : text
-
-    const renderText = NcMarkdownParser.preprocessMarkdown(processText, true)
-
-    width = maxWidth
-    blocks = parseMarkdown(renderText, {
-      users: baseUsers,
-      currentUser: user,
-    })
-
-    markdownTextCache.set(cacheKey, { blocks, width })
   }
 
   const yOffset =
@@ -1148,31 +1346,58 @@ export const renderMarkdown = (
         : fontSize / 2 + (py ?? 0)
       : py ?? 0
 
-  if (render) {
-    ctx.textAlign = textAlign
-    ctx.textBaseline = verticalAlign
+  // Render 2000 characters of the text in the canvas
+  const processText = text.length > 2000 ? text.slice(0, 2000) : text
 
-    if (fillStyle) {
-      ctx.fillStyle = fillStyle
-      ctx.strokeStyle = fillStyle
+  const cacheKey = `${processText}-${fontFamily}-${maxWidth}-${maxLines}`
+
+  const cachedText = markdownLoader.loadOrGetMarkdown(cacheKey, { text: processText, maxWidth, baseUsers, user })
+
+  if (cachedText) {
+    width = cachedText.width
+    blocks = cachedText.blocks
+  } else {
+    width = maxWidth
+    blocks = []
+  }
+
+  if (render) {
+    if (markdownLoader.isLoading(cacheKey)) {
+      renderMarkdownSkeleton(ctx, {
+        x,
+        y: y + yOffset,
+        width,
+        lineHeight,
+        maxLines,
+        getColor,
+      })
+    } else {
+      ctx.textAlign = textAlign
+      ctx.textBaseline = verticalAlign
+
+      if (fillStyle) {
+        ctx.fillStyle = fillStyle
+        ctx.strokeStyle = fillStyle
+      }
+      // Render the text lines
+      renderMarkdownBlocks(ctx, {
+        blocks,
+        x,
+        y: y + yOffset,
+        textAlign,
+        verticalAlign,
+        lineHeight,
+        maxLines,
+        fillStyle,
+        maxWidth,
+        mousePosition,
+        cellRenderStore,
+        fontFamily,
+        height,
+        selected,
+        getColor,
+      })
     }
-    // Render the text lines
-    renderMarkdownBlocks(ctx, {
-      blocks,
-      x,
-      y: y + yOffset,
-      textAlign,
-      verticalAlign,
-      lineHeight,
-      maxLines,
-      fillStyle,
-      maxWidth,
-      mousePosition,
-      cellRenderStore,
-      fontFamily,
-      height,
-      selected,
-    })
   } else {
     /**
      * Set fontFamily is required for measureText to get currect matrics and
@@ -1210,17 +1435,32 @@ export const renderTagLabel = (
   ctx: CanvasRenderingContext2D,
   props: CellRendererOptions & { text: string; renderAsMarkdown?: boolean },
 ) => {
-  const { x, y, height, width, padding, textColor = '#4a5268', mousePosition, spriteLoader, text, renderAsMarkdown } = props
+  const {
+    x,
+    y,
+    height,
+    width,
+    padding,
+    textColor = props.getColor ? props.getColor(themeV4Colors.gray['600']) : '#4a5268',
+    mousePosition,
+    spriteLoader,
+    markdownLoader,
+    text,
+    renderAsMarkdown,
+    getColor = (color) => color,
+  } = props
   const {
     tagPaddingX = 8,
     tagPaddingY = 0,
     tagHeight = 20,
     tagRadius = 6,
-    tagBgColor = '#f4f4f0',
+    tagBgColor = getColor('#f4f4f0', themeV4Colors.base.white),
     tagSpacing = 4,
     tagFontFamily = '500 13px Inter',
     tagBorderColor,
     tagBorderWidth,
+    tagSegments,
+    onTagLink,
   } = props.tag || {}
 
   const maxWidth = width - padding * 2 - tagPaddingX * 2
@@ -1252,8 +1492,10 @@ export const renderTagLabel = (
       isTagLabel: true,
       mousePosition,
       spriteLoader,
+      markdownLoader,
       cellRenderStore: props.cellRenderStore,
       render: false,
+      getColor,
     })
 
     _renderTag(textWidth)
@@ -1269,8 +1511,55 @@ export const renderTagLabel = (
       isTagLabel: true,
       mousePosition,
       spriteLoader,
+      markdownLoader,
       cellRenderStore: props.cellRenderStore,
+      getColor,
     })
+
+    return {
+      x: x + tagSpacing + textWidth + tagPaddingX * 2,
+      y: initialY + tagHeight,
+    }
+  } else if (tagSegments?.length) {
+    // Link segments are underlined; the rest is plain tag text
+    const textX = x + tagSpacing + tagPaddingX
+    const pieces: Array<{ text: string; url?: string; x: number; width: number }> = []
+    let textWidth = 0
+
+    for (const segment of tagSegments) {
+      const remaining = maxWidth - textWidth
+      if (remaining <= 0) break
+
+      const measured = renderSingleLineText(ctx, {
+        x: textX + textWidth,
+        y,
+        text: segment.text,
+        maxWidth: remaining,
+        fontFamily: tagFontFamily,
+        render: false,
+      })
+
+      pieces.push({ text: measured.text, url: segment.url, x: textX + textWidth, width: measured.width })
+      textWidth += measured.width
+      if (measured.isTruncated) break
+    }
+
+    _renderTag(textWidth)
+
+    for (const piece of pieces) {
+      renderSingleLineText(ctx, {
+        x: piece.x,
+        y: initialY + tagPaddingY,
+        text: piece.text,
+        maxWidth: Infinity,
+        height: tagHeight - tagPaddingY * 2,
+        fontFamily: tagFontFamily,
+        fillStyle: textColor,
+        isTagLabel: true,
+        underline: !!piece.url,
+      })
+      if (piece.url) onTagLink?.({ x: piece.x, width: piece.width, url: piece.url })
+    }
 
     return {
       x: x + tagSpacing + textWidth + tagPaddingX * 2,
@@ -1357,6 +1646,7 @@ export function renderIconButton(
     borderColor = '#e7e7e9',
     setCursor,
     shadow = false,
+    spin,
   }: {
     buttonX: number
     buttonY: number
@@ -1371,6 +1661,10 @@ export function renderIconButton(
     borderColor?: string
     setCursor?: SetCursorType
     shadow?: boolean
+    spin?: {
+      startTime: number
+      speed?: number // 1 = 1 rotation per second
+    }
   },
 ) {
   const hovered = mousePosition && isBoxHovered({ x: buttonX, y: buttonY, height: buttonSize, width: buttonSize }, mousePosition)
@@ -1399,13 +1693,37 @@ export function renderIconButton(
 
   const { color = '#374151', xOffset = 4, yOffset = 4, size: iconSize = 16 } = iconData
 
-  spriteLoader.renderIcon(ctx, {
-    icon,
-    x: buttonX + xOffset,
-    y: buttonY + yOffset,
-    size: iconSize,
-    color,
-  })
+  const iconX = buttonX + xOffset
+  const iconY = buttonY + yOffset
+
+  if (spin) {
+    const { startTime, speed = 1 } = spin
+    const elapsed = (Date.now() - startTime) * speed
+    const rotation = ((elapsed % 1000) / 1000) * Math.PI * 2
+
+    ctx.save()
+    ctx.translate(iconX + iconSize / 2, iconY + iconSize / 2)
+    ctx.rotate(rotation)
+    ctx.translate(-iconSize / 2, -iconSize / 2)
+
+    spriteLoader.renderIcon(ctx, {
+      icon,
+      x: 0,
+      y: 0,
+      size: iconSize,
+      color,
+    })
+
+    ctx.restore()
+  } else {
+    spriteLoader.renderIcon(ctx, {
+      icon,
+      x: iconX,
+      y: iconY,
+      size: iconSize,
+      color,
+    })
+  }
 
   if (hovered) {
     setCursor?.('pointer')
@@ -1415,7 +1733,7 @@ export function renderIconButton(
 export const getAbstractType = (column: ColumnType, sqlUis?: Record<string, any>) => {
   if (!column || !sqlUis) return
 
-  const cacheKey = `${column.source_id}-${column.dt}-${column.dtxp}`
+  const cacheKey = `${column.source_id}-${column.uidt}-${column.dt}-${column.dtxp}`
   const cachedValue = abstractTypeCache.get(cacheKey)
 
   if (cachedValue) {
@@ -1423,6 +1741,11 @@ export const getAbstractType = (column: ColumnType, sqlUis?: Record<string, any>
   }
 
   const sqlUi = column.source_id && sqlUis[column.source_id] ? sqlUis[column.source_id] : Object.values(sqlUis)[0]
+
+  // Anonymous public interface grids carry no base sources, so `sqlUis` can be
+  // an empty map — bail like the `!sqlUis` guard rather than dereferencing an
+  // unresolved sqlUi (this was crashing the whole canvas render).
+  if (!sqlUi) return
 
   const abstractType = sqlUi.getAbstractType(column)
 
@@ -1445,9 +1768,19 @@ export function renderFormulaURL(
     fontSize?: number
     textAlign?: CanvasTextAlign
     verticalAlign?: CanvasTextBaseline
+    getColor: GetColorType
   },
 ): { x: number; y: number; width: number; height: number; url?: string }[] {
-  const { htmlText, x, y, maxWidth, height, lineHeight, fillStyle = '#4a5268' } = params
+  const {
+    htmlText,
+    x,
+    y,
+    maxWidth,
+    height,
+    lineHeight,
+    fillStyle = params.getColor(themeV4Colors.gray['600']),
+    getColor,
+  } = params
 
   let maxLines = 1
   if (rowHeightInPx['1'] === height) {
@@ -1460,7 +1793,10 @@ export function renderFormulaURL(
   const urlRects: { x: number; y: number; width: number; height: number; url?: string }[] = []
 
   const container = document.createElement('div')
-  container.innerHTML = htmlText
+  // Defense in depth: even though the formula-URL HTML is now built with
+  // encoded labels upstream, sanitize before assigning to innerHTML so a
+  // detached-node <img onerror>/<svg onload> payload can never execute here.
+  container.innerHTML = DOMPurify.sanitize(htmlText)
 
   let currentLine = 0
   let currentX = x
@@ -1495,7 +1831,7 @@ export function renderFormulaURL(
 
         // Handle the first line differently, as it might not start at the beginning of the row
         if (i === 0) {
-          renderLine(lineText, currentUrl, isLastLine && i === lines.length - 1 && lineText.endsWith('...'))
+          renderLine(lineText, currentUrl, isLastLine && i === lines.length - 1 && /\.\.\.\u200F?$/.test(lineText))
           currentX += ctx.measureText(lineText).width
 
           // If we've reached the end of the line, move to the next
@@ -1511,7 +1847,7 @@ export function renderFormulaURL(
           // Don't render if we've exceeded maxLines
           if (currentLine >= maxLines) break
 
-          renderLine(lineText, currentUrl, isLastLine && i === lines.length - 1 && lineText.endsWith('...'))
+          renderLine(lineText, currentUrl, isLastLine && i === lines.length - 1 && /\.\.\.\u200F?$/.test(lineText))
           currentX += ctx.measureText(lineText).width
         }
       }
@@ -1559,12 +1895,13 @@ export function renderFormulaURL(
       finalText += '...'
     }
 
-    ctx.fillStyle = url ? '#3366FF' : fillStyle
+    ctx.textBaseline = 'middle'
+    ctx.fillStyle = url ? getColor(themeV4Colors.brand['500']) : fillStyle
     ctx.fillText(finalText, currentX, lineY)
 
     if (url) {
       const underlineY = lineY + 8
-      ctx.strokeStyle = '#3366FF'
+      ctx.strokeStyle = getColor(themeV4Colors.brand['500'])
       ctx.beginPath()
       ctx.moveTo(currentX, underlineY)
       ctx.lineTo(currentX + ctx.measureText(finalText).width, underlineY)
@@ -1586,4 +1923,4 @@ export function renderFormulaURL(
 }
 
 const offscreenCanvas = new OffscreenCanvas(0, 0)
-export const defaultOffscreen2DContext = offscreenCanvas.getContext('2d')!
+export const defaultOffscreen2DContext = getSafe2DContext(offscreenCanvas)

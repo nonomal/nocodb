@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { NC_ERROR_SENTINEL, isColumnInError } from 'nocodb-sdk'
 import type { ComputedRef } from 'vue'
 import { IsCanvasInjectionInj } from '../../../context'
 import JsBarcodeWrapper from './JsBarcodeWrapper.vue'
@@ -40,8 +41,14 @@ const barcodeMeta = computed(() => {
 
 const handleModalOkClick = () => (modalVisible.value = false)
 
+const hasColError = computed(() => isColumnInError(column?.value))
+
 const showBarcode = computed(
-  () => barcodeValue?.value.length > 0 && !tooManyCharsForBarcode.value && barcodeValue?.value !== 'ERR!',
+  () =>
+    barcodeValue?.value.length > 0 &&
+    !tooManyCharsForBarcode.value &&
+    barcodeValue?.value !== NC_ERROR_SENTINEL &&
+    !hasColError.value,
 )
 
 const showBarcodeModal = () => {
@@ -97,7 +104,7 @@ onMounted(() => {
         </div>
         <div class="flex-1"></div>
         <NcButton class="nc-barcode-close !px-1" type="text" size="xs" @click="modalVisible = false">
-          <GeneralIcon class="text-md text-gray-700 h-4 w-4" icon="close" />
+          <GeneralIcon class="text-md text-nc-content-gray-subtle h-4 w-4" icon="close" />
         </NcButton>
       </div>
     </template>
@@ -106,6 +113,7 @@ onMounted(() => {
       :barcode-value="barcodeValue"
       :barcode-format="barcodeMeta.barcodeFormat"
       show-download
+      is-modal
     />
   </a-modal>
   <div
@@ -147,12 +155,22 @@ onMounted(() => {
         </div>
       </template>
     </JsBarcodeWrapper>
-    <a-tooltip v-else-if="!showBarcode && barcodeValue === 'ERR!'" placement="bottom" class="text-orange-700">
+    <NcTooltip v-else-if="hasColError" placement="bottom" class="text-nc-content-orange-dark">
       <template #title>
-        <span class="font-bold">Please select a target field!</span>
+        <span class="font-bold">{{ column?.colOptions?.error }}</span>
       </template>
-      <span>ERR!</span>
-    </a-tooltip>
+      <span>{{ $t('labels.errorShort') }}</span>
+    </NcTooltip>
+    <NcTooltip
+      v-else-if="!showBarcode && barcodeValue === NC_ERROR_SENTINEL"
+      placement="bottom"
+      class="text-nc-content-orange-dark"
+    >
+      <template #title>
+        <span class="font-bold">{{ $t('msg.error.selectTargetField') }}</span>
+      </template>
+      <span>{{ $t('labels.errorShort') }}</span>
+    </NcTooltip>
   </div>
 
   <div v-if="tooManyCharsForBarcode" class="nc-cell-field text-left text-wrap text-[#e65100] text-xs">
@@ -175,11 +193,11 @@ onMounted(() => {
 .barcode-modal .ant-modal-content {
   padding: 0 !important;
   .ant-modal-header {
+    @apply border-b-1 border-b-nc-border-gray-medium;
     position: relative;
     padding: 8px 16px;
     border-top-left-radius: 1em;
     border-top-right-radius: 1em;
-    border-bottom: 1px solid #e7e7e9;
     .ant-modal-title {
       height: 30px;
       display: flex;
@@ -190,10 +208,11 @@ onMounted(() => {
 
 .nc-data-cell {
   &:has(.nc-virtual-cell-barcode) {
-    @apply !border-none;
+    @apply !border-none outline-none;
     box-shadow: none !important;
 
     &:focus-within:not(.nc-readonly-div-data-cell):not(.nc-system-field) {
+      @apply outline-none;
       box-shadow: none !important;
     }
   }

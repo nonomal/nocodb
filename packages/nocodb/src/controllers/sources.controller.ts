@@ -16,6 +16,7 @@ import { MetaApiLimiterGuard } from '~/guards/meta-api-limiter.guard';
 import { TenantContext } from '~/decorators/tenant-context.decorator';
 import { NcContext, NcRequest } from '~/interface/config';
 import { maskKnexConfig } from '~/helpers/responseHelpers';
+import { hideSecretRefIds } from '~/helpers/secretRefVisibility';
 
 @Controller()
 @UseGuards(MetaApiLimiterGuard, GlobalGuard)
@@ -26,10 +27,11 @@ export class SourcesController {
     '/api/v1/db/meta/projects/:baseId/bases/:sourceId',
     '/api/v2/meta/bases/:baseId/sources/:sourceId',
   ])
-  @Acl('baseGet')
+  @Acl('baseGet', { blockPublicBaseAccess: true })
   async baseGet(
     @TenantContext() context: NcContext,
     @Param('sourceId') sourceId: string,
+    @Req() req: NcRequest,
   ) {
     const source = await this.sourcesService.baseGetWithConfig(context, {
       sourceId,
@@ -39,8 +41,10 @@ export class SourcesController {
       source.config = undefined;
     }
     source.integration_config = undefined;
+    source.integration_meta = undefined;
 
     maskKnexConfig(source);
+    hideSecretRefIds(req, source.config);
 
     return source;
   }
@@ -66,6 +70,7 @@ export class SourcesController {
 
     source.config = undefined;
     source.integration_config = undefined;
+    source.integration_meta = undefined;
 
     return source;
   }
@@ -86,6 +91,7 @@ export class SourcesController {
     for (const source of sources) {
       source.config = undefined;
       source.integration_config = undefined;
+      source.integration_meta = undefined;
     }
 
     return new PagedResponseImpl(sources, {

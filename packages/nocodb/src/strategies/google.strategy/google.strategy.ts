@@ -3,20 +3,26 @@ import { Injectable, Optional } from '@nestjs/common';
 import { PassportStrategy } from '@nestjs/passport';
 import { Strategy } from 'passport-google-oauth20';
 import bcrypt from 'bcryptjs';
+import { AppEvents } from 'nocodb-sdk';
 import type { Request } from 'express';
 import type { VerifyCallback } from 'passport-google-oauth20';
 import type { FactoryProvider } from '@nestjs/common/interfaces/modules/provider.interface';
 import type { NcRequest } from '~/interface/config';
 import Noco from '~/Noco';
 import { UsersService } from '~/services/users/users.service';
+import { findOrCreateSsoUser } from '~/helpers/signupClaim';
 import { BaseUser, Plugin, User } from '~/models';
 import { sanitiseUserObj } from '~/utils';
+import { AppHooksService } from '~/services/app-hooks/app-hooks.service';
+import { isGoogleEmailUnverified } from '~/strategies/google.strategy/googleEmailVerification';
+import { googleOAuthStateStore } from '~/strategies/google.strategy/googleOAuthState';
 
 @Injectable()
 export class GoogleStrategy extends PassportStrategy(Strategy, 'google') {
   constructor(
     @Optional() clientConfig: any,
     private usersService: UsersService,
+    private appHooksService: AppHooksService,
   ) {
     super(clientConfig);
   }
@@ -31,8 +37,37 @@ export class GoogleStrategy extends PassportStrategy(Strategy, 'google') {
     // mostly copied from older code
     const email = profile.emails[0].value;
     try {
-      const user = await User.getByEmail(email);
-      if (user) {
+      // Reject sign-in when Google reports the email as unverified, so an
+      // attacker-controlled address can't match an existing local account.
+      if (isGoogleEmailUnverified(profile, email)) {
+        this.appHooksService.emit(AppEvents.USER_SIGNIN_FAILED, {
+          email,
+          provider: 'google',
+          reason: 'Email not verified by Google',
+          req,
+        });
+        return done(new Error('Email not verified'));
+      }
+
+      let user = await User.getByEmail(email);
+      let created = false;
+      // if user not found create new user if allowed
+      // or return error
+      if (!user) {
+        const salt = await promisify(bcrypt.genSalt)(10);
+        ({ user, created } = await findOrCreateSsoUser(email, () =>
+          this.usersService.registerNewUserIfAllowed({
+            email_verification_token: null,
+            email: profile.emails[0].value,
+            password: '',
+            salt,
+            req,
+          } as any),
+        ));
+      }
+
+      // Also an account a racing signup or invite created first.
+      if (!created) {
         // if base id defined extract base level roles
         if (req.ncBaseId) {
           BaseUser.get(req.context, req.ncBaseId, user.id)
@@ -46,20 +81,16 @@ export class GoogleStrategy extends PassportStrategy(Strategy, 'google') {
         } else {
           return done(null, sanitiseUserObj(user));
         }
-        // if user not found create new user if allowed
-        // or return error
       } else {
-        const salt = await promisify(bcrypt.genSalt)(10);
-        const user = await this.usersService.registerNewUserIfAllowed({
-          email_verification_token: null,
-          email: profile.emails[0].value,
-          password: '',
-          salt,
-          req,
-        } as any);
         return done(null, sanitiseUserObj(user));
       }
     } catch (err) {
+      this.appHooksService.emit(AppEvents.USER_SIGNIN_FAILED, {
+        email,
+        provider: 'google',
+        reason: err?.message || 'Authentication failed',
+        req,
+      });
       return done(err);
     }
   }
@@ -67,8 +98,8 @@ export class GoogleStrategy extends PassportStrategy(Strategy, 'google') {
   authorizationParams(options: any) {
     const params = super.authorizationParams(options) as Record<string, any>;
 
-    if (options.state) {
-      params.state = options.state;
+    if (options.login_hint) {
+      params.login_hint = options.login_hint;
     }
 
     return params;
@@ -99,15 +130,18 @@ export class GoogleStrategy extends PassportStrategy(Strategy, 'google') {
       callbackURL: req.ncSiteUrl + Noco.getConfig().dashboardPath,
       passReqToCallback: true,
       scope: ['profile', 'email'],
-      state: req.query.state,
+      login_hint: req.query.login_hint,
     });
   }
 }
 
 export const GoogleStrategyProvider: FactoryProvider = {
   provide: GoogleStrategy,
-  inject: [UsersService],
-  useFactory: async (usersService: UsersService) => {
+  inject: [UsersService, AppHooksService],
+  useFactory: async (
+    usersService: UsersService,
+    appHooksService: AppHooksService,
+  ) => {
     // read client id and secret from env variables
     // if not found provide dummy values to avoid error
     // it will be handled in authenticate method ( reading from plugin )
@@ -118,8 +152,9 @@ export const GoogleStrategyProvider: FactoryProvider = {
       callbackURL: 'http://localhost:8080/dahsboard',
       passReqToCallback: true,
       scope: ['profile', 'email'],
+      store: googleOAuthStateStore,
     };
 
-    return new GoogleStrategy(clientConfig, usersService);
+    return new GoogleStrategy(clientConfig, usersService, appHooksService);
   },
 };

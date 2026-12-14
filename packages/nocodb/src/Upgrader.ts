@@ -1,5 +1,7 @@
 import NocoCache from './cache/NocoCache';
 import type { Condition } from '~/db/CustomKnex';
+import type CustomKnex from '~/db/CustomKnex';
+import type { Source } from '~/models';
 import Noco from '~/Noco';
 import { MetaService } from '~/meta/meta.service';
 import { MetaTable, RootScopes, RootScopeTables } from '~/utils/globals';
@@ -55,7 +57,16 @@ export default class Upgrader extends MetaService {
         });
       }
     } else {
-      if (!base_id) {
+      if (!workspace_id) {
+        NcError.metaError({
+          message: 'Workspace ID is required',
+          sql: '',
+        });
+      }
+
+      insertObj.fk_workspace_id = workspace_id;
+
+      if (!base_id && base_id !== RootScopes.WORKSPACE) {
         NcError.metaError({
           message: 'Base ID is required',
           sql: '',
@@ -118,12 +129,21 @@ export default class Upgrader extends MetaService {
         });
       }
     } else {
+      if (!workspace_id) {
+        NcError.metaError({
+          message: 'Workspace ID is required',
+          sql: '',
+        });
+      }
+
       if (!base_id) {
         NcError.metaError({
           message: 'Base ID is required',
           sql: '',
         });
       }
+
+      commonProps.fk_workspace_id = workspace_id;
       commonProps.base_id = base_id;
     }
 
@@ -182,6 +202,13 @@ export default class Upgrader extends MetaService {
         });
       }
     } else {
+      if (!workspace_id) {
+        NcError.metaError({
+          message: 'Workspace ID is required',
+          sql: '',
+        });
+      }
+
       if (!base_id) {
         NcError.metaError({
           message: 'Base ID is required',
@@ -250,7 +277,14 @@ export default class Upgrader extends MetaService {
         });
       }
     } else {
-      if (!base_id) {
+      if (!workspace_id) {
+        NcError.metaError({
+          message: 'Workspace ID is required',
+          sql: '',
+        });
+      }
+
+      if (!base_id && base_id !== RootScopes.WORKSPACE) {
         NcError.metaError({
           message: 'Base ID is required',
           sql: '',
@@ -315,6 +349,13 @@ export default class Upgrader extends MetaService {
         });
       }
     } else {
+      if (!workspace_id) {
+        NcError.metaError({
+          message: 'Workspace ID is required',
+          sql: '',
+        });
+      }
+
       if (!base_id) {
         NcError.metaError({
           message: 'Base ID is required',
@@ -357,18 +398,18 @@ export default class Upgrader extends MetaService {
     return await query;
   }
 
-  enableUpgraderMode?() {
+  enableUpgraderMode() {
     NocoCache.disableCache();
     this._upgrader_mode = true;
   }
 
-  async disableUpgraderMode?() {
+  async disableUpgraderMode() {
     NocoCache.enableCache();
     await NocoCache.destroy();
     this._upgrader_mode = false;
   }
 
-  async pushUpgraderQuery(query: string | string[]) {
+  pushUpgraderQuery(query: string | string[]) {
     if (Array.isArray(query)) {
       this._upgrader_queries.push(...query);
     } else {
@@ -396,5 +437,23 @@ export default class Upgrader extends MetaService {
     }
   }
 
-  logHelper? = async (_workspace_id, _base_id, _target, _q) => {};
+  static async flushSourceQueries(source: Source, dbDriver: CustomKnex) {
+    const queries = source.upgraderQueries?.splice(0) ?? [];
+
+    if (!queries.length) return;
+
+    const trans = await dbDriver.transaction();
+
+    try {
+      for (const query of queries) {
+        await trans.raw(query);
+      }
+      await trans.commit();
+    } catch (e) {
+      await trans.rollback();
+      throw e;
+    }
+  }
+
+  protected async logHelper(_workspace_id, _base_id, _target, _q) {}
 }

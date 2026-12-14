@@ -12,65 +12,146 @@ interface Props {
   truncate?: boolean
 }
 
-const { value, item, column, showUnlinkButton, border = true, readonly: readonlyProp, truncate = true } = defineProps<Props>()
+const props = withDefaults(defineProps<Props>(), {
+  border: true,
+  truncate: true,
+})
 
 const emit = defineEmits(['unlink'])
 
-const { relatedTableMeta, externalBaseUserRoles } = useLTARStoreOrThrow()!
+const { item, value, column, readonly: readonlyProp } = toRefs(props)
+
+const {
+  relatedTableMeta,
+  externalBaseUserRoles,
+  targetViewColumns,
+  whenTargetViewColumnsLoaded,
+  openBlueprintEditor: openLtarBlueprintEditor,
+} = useLTARStoreOrThrow()!
+
+const injectedColumn = inject(ColumnInj, ref())
 
 const { isUIAllowed } = useRoles()
 
 provide(IsUnderLTARInj, ref(true))
 
+provide(MetaInj, relatedTableMeta)
+
 const readOnly = inject(ReadonlyInj, ref(false))
 
 const active = inject(ActiveCellInj, ref(false))
 
-const isForm = inject(IsFormInj)!
+const opensFromLookupDropdown = inject(LookupChipOpensRecordInj, ref(false))
+
+const isForm = inject(IsFormInj, ref(false))
 
 const isExpandedForm = inject(IsExpandedFormOpenInj, ref(false))
 
 const isPublic = inject(IsPublicInj, ref(false))
 
+const isTemplateMode = inject(IsTemplateModeInj, ref(false))
+
 const reloadTrigger = inject(ReloadRowDataHookInj, createEventHook())
 
 const reloadViewDataTrigger = inject(ReloadViewDataHookInj, createEventHook())
 
+const parentBreadcrumbs = inject(TemplateBreadcrumbsInj, ref([]))
+
+// Interface pages never open the data-app expanded form for a LINKED record —
+// the related table sits outside the page surface and its raw reads/comments
+// 403 for interface collaborators (same uniform rule as the canvas chip and
+// dropdown-arrow gates). Blueprint chips stay editable: their editor is the
+// staged-sub-record surface of the add flow, not a saved-record view.
+const interfacePageDataApi = inject(InterfacePageDataInj, undefined)
+
+// …unless the column's "Click into record details" is configured — then the
+// chip opens the LINKED record's interface record-detail sheet instead.
+const linkRecordExpand = inject(LinkRecordExpandInj, ref(null))
+
+// Under a Lookup the page element is the Lookup field, not this inner link.
+const lookupColumn = inject(LookupColumnInj, ref())
+
+const expandColumn = computed<ColumnType | undefined>(() => lookupColumn.value ?? injectedColumn.value)
+
+/** Whether this chip represents a blueprint (unsaved sub-record template) vs. an existing record */
+const isBlueprint = computed(() => !!item.value?._isBlueprint)
+
+const interfaceExpandEnabled = computed(
+  () =>
+    !!interfacePageDataApi &&
+    !isBlueprint.value &&
+    !!expandColumn.value &&
+    !!linkRecordExpand.value?.isEnabled(expandColumn.value),
+)
+
 const isClickDisabled = computed(() => {
-  return !active.value && !isExpandedForm.value
+  if (interfacePageDataApi && !isBlueprint.value) return !interfaceExpandEnabled.value
+
+  return (
+    (!active.value && !isExpandedForm.value && !opensFromLookupDropdown.value) ||
+    isPublic.value ||
+    isForm.value ||
+    readonlyProp.value
+  )
 })
 
 const { open } = useExpandedFormDetached()
 
-function openExpandedForm() {
+/** Edit this chip's blueprint (a linked record not created yet); Save replaces it. */
+function openBlueprintEditor() {
+  if (isClickDisabled.value) return
+  openLtarBlueprintEditor(item.value, { breadcrumbs: parentBreadcrumbs.value, linkOnParentSave: !isTemplateMode.value })
+}
+
+async function openExpandedForm() {
   if (isClickDisabled.value) return
 
-  const rowId = extractPkFromRow(item, relatedTableMeta.value.columns as ColumnType[])
-  if (!isPublic.value && !readonlyProp && rowId) {
-    open({
-      isOpen: true,
-      row: { row: item, rowMeta: {}, oldRow: { ...item } },
-      meta: relatedTableMeta.value,
-      rowId,
-      useMetaFields: true,
-      maintainDefaultViewOrder: true,
-      loadRow: !isPublic.value,
-      skipReload: true,
-      createdRecord: onCreatedRecord,
+  // Blueprint records open in blueprint editor instead
+  if (isBlueprint.value) {
+    openBlueprintEditor()
+    return
+  }
+
+  // Interface pages — the configured record-detail sheet, never the data-app form.
+  if (interfaceExpandEnabled.value) {
+    linkRecordExpand.value?.expand({
+      column: expandColumn.value!,
+      row: item.value,
+      relatedTableMeta: relatedTableMeta.value,
     })
+    return
+  }
 
-    function onCreatedRecord() {
-      reloadTrigger?.trigger({
-        shouldShowLoading: false,
-      })
+  const rowId = extractPkFromRow(item.value, relatedTableMeta.value.columns as ColumnType[])
 
-      reloadViewDataTrigger?.trigger({
-        shouldShowLoading: false,
-        isFromLinkRecord: true,
-        relatedTableMetaId: relatedTableMeta.value.id,
-        rowId: rowId!,
-      })
-    }
+  if (!rowId) return
+
+  await whenTargetViewColumnsLoaded()
+
+  open({
+    isOpen: true,
+    row: { row: item.value, rowMeta: {}, oldRow: { ...item.value } },
+    meta: relatedTableMeta.value,
+    rowId,
+    viewColumns: targetViewColumns.value,
+    useMetaFields: true,
+    maintainDefaultViewOrder: true,
+    loadRow: !isPublic.value,
+    skipReload: true,
+    createdRecord: onCreatedRecord,
+  })
+
+  function onCreatedRecord() {
+    // The grid provides one hook for both; a grid cell's SmartsheetRow hook forwards to it
+    if (reloadTrigger !== reloadViewDataTrigger) reloadTrigger?.trigger({ shouldShowLoading: false, inPlace: true })
+
+    reloadViewDataTrigger?.trigger({
+      shouldShowLoading: false,
+      inPlace: true,
+      isFromLinkRecord: true,
+      relatedTableMetaId: relatedTableMeta.value.id,
+      rowId: rowId!,
+    })
   }
 }
 </script>
@@ -83,6 +164,7 @@ export default {
 
 <template>
   <div
+    v-if="column"
     v-e="['c:row-expand:open']"
     class="chip group mr-1 my-0.5 flex items-center rounded-[2px] flex-row"
     :class="{ active, 'border-1 py-1 px-2': isAttachment(column), truncate, 'cursor-pointer': !isClickDisabled }"
@@ -104,8 +186,12 @@ export default {
             <div
               :class="{
                 'px-1 rounded-full flex-1': !isAttachment(column),
-                'border-gray-200 rounded border-1 blue-chip':
-                  border && ![UITypes.Attachment, UITypes.MultiSelect, UITypes.SingleSelect].includes(column.uidt),
+                'border-nc-border-gray-medium rounded border-1 blue-chip':
+                  !isBlueprint &&
+                  border &&
+                  ![UITypes.Attachment, UITypes.MultiSelect, UITypes.SingleSelect].includes(column.uidt),
+                'rounded border-1 border-dashed blueprint-chip':
+                  isBlueprint && border && ![UITypes.Attachment, UITypes.MultiSelect, UITypes.SingleSelect].includes(column.uidt),
               }"
             >
               <LazySmartsheetCell
@@ -132,12 +218,12 @@ export default {
 
     <div
       v-show="active || isForm || isExpandedForm"
-      v-if="showUnlinkButton && !readOnly && isUIAllowed('dataEdit', externalBaseUserRoles)"
+      v-if="showUnlinkButton && !readOnly && (isUIAllowed('dataEdit', externalBaseUserRoles) || isForm)"
       class="flex items-center cursor-pointer"
     >
       <component
         :is="iconMap.closeThick"
-        class="nc-icon unlink-icon text-gray-500/50 group-hover:text-gray-500 ml-0.5 cursor-pointer"
+        class="nc-icon unlink-icon text-nc-content-gray-muted/50 group-hover:text-nc-content-gray-muted ml-0.5 cursor-pointer"
         @click.stop="emit('unlink')"
       />
     </div>
@@ -204,10 +290,22 @@ export default {
   }
 
   .blue-chip {
-    @apply !bg-nc-bg-brand !border-none px-2 py-[3px] rounded-lg;
+    @apply !bg-nc-bg-brand dark:!bg-nc-bg-gray-light !border-none px-2 py-[3px] rounded-lg;
     &,
     & * {
-      @apply !text-nc-content-brand !bg-nc-bg-brand;
+      @apply !text-nc-content-brand !bg-nc-bg-brand dark:!bg-nc-bg-gray-light;
+    }
+
+    :deep(.clamped-text) {
+      @apply !block text-ellipsis;
+    }
+  }
+
+  .blueprint-chip {
+    @apply !bg-nc-bg-gray-extralight !border-nc-border-gray-medium px-2 py-[3px] rounded-lg;
+    &,
+    & * {
+      @apply !text-nc-content-gray-muted !bg-nc-bg-gray-extralight;
     }
 
     :deep(.clamped-text) {

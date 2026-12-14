@@ -1,16 +1,21 @@
 import { promisify } from 'util';
-import { Injectable } from '@nestjs/common';
-import * as DOMPurify from 'isomorphic-dompurify';
+import { Injectable, Logger } from '@nestjs/common';
 import { customAlphabet } from 'nanoid';
 import {
   AppEvents,
+  BaseVersion,
+  dataSourceClientOf,
   EventType,
   extractRolesObj,
   IntegrationsType,
+  isDataSourceIntegration,
+  NcBaseError,
   OrgUserRoles,
   SqlUiFactory,
+  validateEntityName,
 } from 'nocodb-sdk';
 import type {
+  BaseReqType,
   NcApiVersion,
   ProjectReqType,
   ProjectUpdateReqType,
@@ -18,24 +23,35 @@ import type {
 } from 'nocodb-sdk';
 import type { Request } from 'express';
 import type { NcContext, NcRequest } from '~/interface/config';
+import { getDOMPurify } from '~/helpers/domPurify';
 import { AppHooksService } from '~/services/app-hooks/app-hooks.service';
 import { populateMeta, validatePayload } from '~/helpers';
 import { NcError } from '~/helpers/catchError';
 import { extractPropsAndSanitize } from '~/helpers/extractProps';
+import { getIntegrationForSource } from '~/helpers/integrationAccess';
+import { validateAndNormalizeSqliteConfig } from '~/helpers/validateSqliteFilename';
+import { assertSqliteConnectionAllowed } from '~/helpers/sqliteConnectionTestAccess';
+import { parseConfigPayload } from '~/helpers/configPayload';
+import { validateDbConnectionTargets } from '~/helpers/validateDbConnectionHost';
+import { sanitizeBase } from '~/helpers/sanitizeBase';
 import syncMigration from '~/helpers/syncMigration';
-import { Base, BaseUser, Integration } from '~/models';
+import { Base, BaseUser, Integration, IntegrationLink } from '~/models';
 import Noco from '~/Noco';
 import { getToolDir } from '~/utils/nc-config';
+import NcConnectionMgrv2 from '~/utils/common/NcConnectionMgrv2';
 import { MetaService } from '~/meta/meta.service';
 import { MetaTable, RootScopes } from '~/utils/globals';
 import { TablesService } from '~/services/tables.service';
 import { stringifyMetaProp } from '~/utils/modelUtils';
 import NocoSocket from '~/socket/NocoSocket';
+import { applyUserBaseOrder } from '~/helpers/baseUserOrder';
 
 const nanoid = customAlphabet('1234567890abcdefghijklmnopqrstuvwxyz_', 4);
 
 @Injectable()
 export class BasesService {
+  protected logger = new Logger(BasesService.name);
+
   constructor(
     protected readonly appHooksService: AppHooksService,
     protected metaService: MetaService,
@@ -47,13 +63,28 @@ export class BasesService {
     param: {
       user: { id: string; roles?: string | Record<string, boolean> };
       query?: any;
+      req?: NcRequest;
     },
   ) {
+    // Pass workspaceId even for super admin: EE's Base.list override returns
+    // [] when called without one (cloud safety — see ee/models/Base.ts), so
+    // unlicensed on-prem (which falls back here via @EEOnly) would get an
+    // empty list. In true CE there is only one workspace, so filtering by
+    // it is equivalent to listing all.
     const bases = extractRolesObj(param.user?.roles)[OrgUserRoles.SUPER_ADMIN]
-      ? await Base.list()
-      : await BaseUser.getProjectsList(param.user.id, param.query);
+      ? await Base.list(Noco.ncDefaultWorkspaceId)
+      : await BaseUser.getProjectsList(param.user.id, {
+          ...param.query,
+          workspaceId: Noco.ncDefaultWorkspaceId,
+        });
 
-    return bases;
+    // `getProjectsList` selects `nc_bases.*`, so the row carries `password`
+    // (a legacy stored value — no shared-base password feature exists). Strip it
+    // here too, not just on baseGet.
+    return applyUserBaseOrder(
+      param.user?.id,
+      bases.map((base) => sanitizeBase(base)),
+    );
   }
 
   async getProject(context: NcContext, param: { baseId: string }) {
@@ -71,11 +102,8 @@ export class BasesService {
   }
 
   sanitizeProject(base: any) {
-    const sanitizedProject = { ...base };
-    sanitizedProject.sources?.forEach((b: any) => {
-      ['config'].forEach((k) => delete b[k]);
-    });
-    return sanitizedProject;
+    // Returns a NEW object — callers must use the return value.
+    return sanitizeBase(base);
   }
 
   async baseUpdate(
@@ -110,7 +138,15 @@ export class BasesService {
       'order',
       'description',
       'default_role',
+      'version',
     ]);
+    if (data.title) {
+      const nameValidation = validateEntityName(data.title, 'Project name');
+      if (!nameValidation.valid) {
+        NcError.badRequest(nameValidation.error);
+      }
+    }
+
     await this.validateProjectTitle(context, data, base);
 
     if (data?.order !== undefined) {
@@ -131,16 +167,19 @@ export class BasesService {
       context,
     });
 
+    // each member keeps their own order, so the shared one must not overwrite it
+    const { order: _order, ...broadcast } = sanitizeBase({
+      ...base,
+      ...data,
+    });
+
     NocoSocket.broadcastEventToBaseUsers(
       context,
       {
         event: EventType.USER_EVENT,
         payload: {
           action: 'base_update',
-          payload: {
-            ...base,
-            ...data,
-          },
+          payload: broadcast,
         },
       },
       context.socket_id,
@@ -185,15 +224,31 @@ export class BasesService {
       NcError.baseNotFound(param.baseId);
     }
 
+    // Read before the delete: the base's members can't be listed afterwards.
+    let baseUsers: { id?: string }[] = [];
+    try {
+      baseUsers = await BaseUser.getUsersList(
+        context,
+        { base_id: base.id },
+        ncMeta,
+      );
+    } catch (e) {
+      this.logger.error(e.message, e.stack);
+    }
+
     const transaction = await ncMeta.startTransaction();
 
     try {
+      await IntegrationLink.deleteByBase(context, param.baseId, transaction);
       await Base.softDelete(context, param.baseId, transaction);
 
       await transaction.commit();
+      await Base.clearCache(context, param.baseId);
     } catch (e) {
       await transaction.rollback();
-      throw e;
+      if (e instanceof NcError || e instanceof NcBaseError) throw e;
+      this.logger.error('Error deleting base', e);
+      NcError.get(context).internalServerError('Failed to delete base');
     }
 
     this.appHooksService.emit(AppEvents.PROJECT_DELETE, {
@@ -203,12 +258,28 @@ export class BasesService {
       context,
     });
 
+    for (const user of baseUsers) {
+      NocoSocket.broadcastEventToUser(
+        user.id,
+        {
+          event: EventType.USER_EVENT,
+          payload: {
+            action: 'base_user_remove',
+            payload: { base_id: base.id, fk_user_id: user.id },
+            baseId: base.id,
+            workspaceId: context.workspace_id,
+          },
+        },
+        context.socket_id,
+      );
+    }
+
     return true;
   }
 
   async baseCreate(
     param: {
-      base: ProjectReqType;
+      base: ProjectReqType & { version?: BaseVersion };
       user: any;
       req: any;
       apiVersion?: NcApiVersion;
@@ -268,7 +339,11 @@ export class BasesService {
           await promisify(fs.mkdir)(`${toolDir}/nc_minimal_dbs`);
         }
         const dbId = nanoidv2();
-        const baseTitle = DOMPurify.sanitize(baseBody.title);
+        const baseTitle = getDOMPurify().sanitize(baseBody.title);
+        // Restrict path component to safe characters so a title cannot
+        // escape the nc_minimal_dbs/ directory via traversal sequences.
+        const filenameSlug =
+          baseTitle.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 64) || 'db';
         baseBody.prefix = '';
         baseBody.sources = [
           {
@@ -281,7 +356,7 @@ export class BasesService {
                 client: 'sqlite3',
                 database: baseTitle,
                 connection: {
-                  filename: `${toolDir}/nc_minimal_dbs/${baseTitle}_${dbId}.db`,
+                  filename: `${toolDir}/nc_minimal_dbs/${filenameSlug}_${dbId}.db`,
                 },
               },
             },
@@ -290,10 +365,17 @@ export class BasesService {
           },
         ];
       } else {
-        const db = Noco.getConfig().meta?.db;
+        // Use `getDataConfig()` (not `meta?.db` directly) so the source's
+        // `type` reflects the DATA DB's client when the data DB diverges
+        // from the meta DB. In EE, `getDataConfig` reads `NC_DATA_DB_JSON`
+        // / `NC_DATA_DB` first — without this, an is_meta source on a
+        // PG-meta + MSSQL-data deployment would persist `type='pg'` and
+        // downstream dispatchers (`getSingleQueryReadFn`,
+        // `DataOptService.read`) would route to the wrong dialect path.
+        const db = await NcConnectionMgrv2.getDataConfig();
         baseBody.sources = [
           {
-            type: db?.client,
+            type: db?.client as BaseReqType['type'],
             config: null,
             is_meta: true,
             inflection_column: 'camelize',
@@ -307,7 +389,24 @@ export class BasesService {
       }
 
       for (const source of baseBody.sources || []) {
+        // Server-owned: they point the source at NocoDB's own database.
+        delete source.is_meta;
+        delete source.is_local;
+        source.config = parseConfigPayload(
+          { api_version: param.apiVersion },
+          source.config,
+        );
+        validateAndNormalizeSqliteConfig(
+          source.config,
+          source.config?.client ?? source.type,
+        );
         if (!source.fk_integration_id) {
+          assertSqliteConnectionAllowed(
+            { api_version: param.apiVersion },
+            source.config,
+            source.type,
+          );
+          await validateDbConnectionTargets(source.config);
           const integration = await Integration.createIntegration(
             {
               title: source.alias || baseBody.title,
@@ -325,18 +424,48 @@ export class BasesService {
           source.config = {
             client: baseBody.config?.client,
           };
+        } else {
+          const integration = await getIntegrationForSource(
+            {
+              workspace_id:
+                baseBody.fk_workspace_id ?? Noco.ncDefaultWorkspaceId,
+              api_version: param.apiVersion,
+            },
+            source.fk_integration_id,
+            param.req.user?.id,
+            null,
+          );
+          if (!isDataSourceIntegration(integration) || !integration.sub_type) {
+            NcError.get({ api_version: param.apiVersion }).badRequest(
+              'Integration type should be Database',
+            );
+          }
+          source.type = dataSourceClientOf(integration) as typeof source.type;
+          assertSqliteConnectionAllowed(
+            { api_version: param.apiVersion },
+            integration.getConfig(),
+            integration.sub_type,
+          );
         }
       }
       baseBody.is_meta = false;
     }
 
-    if (baseBody?.title.length > 50) {
-      // Limited for consistent behaviour across identifier names for table, view, columns
-      NcError.badRequest('Base title exceeds 50 characters');
+    const nameValidation = validateEntityName(baseBody?.title, 'Project name');
+    if (!nameValidation.valid) {
+      NcError.badRequest(nameValidation.error);
     }
 
-    baseBody.title = DOMPurify.sanitize(baseBody.title);
+    baseBody.title = getDOMPurify().sanitize(baseBody.title);
     baseBody.slug = baseBody.title;
+    // TODO: set default version to V3 after beta of v3 is over
+    baseBody.version = param.base.version || BaseVersion.V2;
+
+    // Ensure workspace context: in unlicensed on-prem (EE build), @EEOnly()
+    // falls back to this CE code, but the EE Base model needs fk_workspace_id.
+    if (!baseBody.fk_workspace_id && Noco.ncDefaultWorkspaceId) {
+      baseBody.fk_workspace_id = Noco.ncDefaultWorkspaceId;
+    }
 
     const base = await Base.createProject(baseBody, ncMeta);
 
@@ -345,36 +474,47 @@ export class BasesService {
       base_id: base.id,
     };
 
-    // TODO: create n:m instances here
-    await BaseUser.insert(
-      context,
-      {
-        fk_user_id: (param as any).user.id,
-        base_id: base.id,
-        roles: 'owner',
-      },
-      ncMeta,
-    );
+    // The base row is already committed, so anything that fails from here on
+    // leaves it orphaned — unreachable (no owner) but still counted and listed.
+    try {
+      // TODO: create n:m instances here
+      await BaseUser.insert(
+        context,
+        {
+          fk_user_id: (param as any).user.id,
+          base_id: base.id,
+          roles: 'owner',
+        },
+        ncMeta,
+      );
 
-    await syncMigration(base);
+      await syncMigration(base);
 
-    // populate metadata if existing table
-    for (const source of await base.getSources(undefined, ncMeta)) {
-      if (process.env.NC_CLOUD !== 'true' && !base.is_meta) {
-        const info = await populateMeta(context, {
-          source,
-          base,
-          user: param.user,
-        });
+      // populate metadata if existing table
+      for (const source of await base.getSources(undefined, ncMeta)) {
+        if (process.env.NC_CLOUD !== 'true' && !base.is_meta) {
+          const info = await populateMeta(context, {
+            source,
+            base,
+            user: param.user,
+          });
 
-        this.appHooksService.emit(AppEvents.APIS_CREATED, {
-          info,
-          req: param.req,
-          context,
-        });
+          this.appHooksService.emit(AppEvents.APIS_CREATED, {
+            info,
+            req: param.req,
+            context,
+          });
 
-        source.config = undefined;
+          source.config = undefined;
+        }
       }
+    } catch (e) {
+      try {
+        await Base.delete(context, base.id, ncMeta);
+      } catch (cleanupError) {
+        this.logger.error(cleanupError.message, cleanupError.stack);
+      }
+      throw e;
     }
 
     this.appHooksService.emit(AppEvents.PROJECT_CREATE, {
@@ -384,6 +524,18 @@ export class BasesService {
       req: param.req,
       context,
     });
+
+    NocoSocket.broadcastEventToBaseUsers(
+      context,
+      {
+        event: EventType.USER_EVENT,
+        payload: {
+          action: 'base_user_add',
+          payload: { base: sanitizeBase(base) },
+        },
+      },
+      param.req?.ncSocketId,
+    );
 
     return base;
   }

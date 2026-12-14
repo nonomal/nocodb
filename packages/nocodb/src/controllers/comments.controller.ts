@@ -18,17 +18,27 @@ import { Acl } from '~/middlewares/extract-ids/extract-ids.middleware';
 import { MetaApiLimiterGuard } from '~/guards/meta-api-limiter.guard';
 import { TenantContext } from '~/decorators/tenant-context.decorator';
 import { NcContext, NcRequest } from '~/interface/config';
+import { normalizeArrayQueryParam } from '~/helpers/apiHelpers';
+import { hideCommentEmailsForSharedBase } from '~/helpers/commentAuthorVisibility';
 
 @Controller()
 @UseGuards(MetaApiLimiterGuard, GlobalGuard)
 export class CommentsController {
   constructor(protected readonly commentsService: CommentsService) {}
 
+  // INTENTIONALLY NOT gated with `blockPublicBaseAccess` — do not add it.
+  // Comments are a shared-base collaboration feature: public shared-base
+  // sessions (VIEWER) are meant to read them, minus user emails. Only AUDIT
+  // (recordAuditList) is blocked for shared bases, not comments (cef84cab10).
+  // Adding the gate would 403 `loadComments` and break the feature.
   @Get(['/api/v1/db/meta/comments', '/api/v2/meta/comments'])
   @Acl('commentList')
   async commentList(@TenantContext() context: NcContext, @Req() req: any) {
     return new PagedResponseImpl(
-      await this.commentsService.commentList(context, { query: req.query }),
+      hideCommentEmailsForSharedBase(
+        context,
+        await this.commentsService.commentList(context, { query: req.query }),
+      ),
     );
   }
 
@@ -83,16 +93,18 @@ export class CommentsController {
     });
   }
 
+  // Intentionally NOT gated with `blockPublicBaseAccess` — see commentList above.
   @Get(['/api/v1/db/meta/comments/count', '/api/v2/meta/comments/count'])
-  @Acl('commentsCount')
+  @Acl('commentCount')
   async commentsCount(
     @TenantContext() context: NcContext,
     @Query('fk_model_id') fk_model_id: string,
-    @Query('ids') ids: string[],
+    @Query('ids') ids: unknown,
   ) {
     return await this.commentsService.commentsCount(context, {
       fk_model_id,
-      ids,
+      // `?ids=x` arrives as a string, which knex renders as `in $1`
+      ids: normalizeArrayQueryParam(ids) ?? [],
     });
   }
 }

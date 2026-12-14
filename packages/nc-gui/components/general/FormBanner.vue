@@ -8,6 +8,8 @@ const { bannerImageUrl } = defineProps<Props>()
 
 const { getPossibleAttachmentSrc } = useAttachment()
 
+const { formBannerUrl } = useBranding()
+
 const getBannerImageSrc = computed(() => {
   return getPossibleAttachmentSrc(parseProp(bannerImageUrl))
 })
@@ -25,7 +27,8 @@ const getBannerImageSrc = computed(() => {
       class="nc-form-banner-image object-cover w-full"
       :is-cell-preview="false"
     />
-    <div v-else class="h-full flex items-stretch justify-between bg-white">
+    <img v-else-if="formBannerUrl" :src="formBannerUrl" alt="" class="h-full w-full object-cover" />
+    <div v-else dir="ltr" class="h-full flex items-stretch justify-between bg-nc-bg-default">
       <div class="flex -mt-1">
         <img src="~assets/img/form-banner-left.png" alt="form-banner-left'" />
       </div>

@@ -1,9 +1,8 @@
 <script lang="ts" setup>
-import tinycolor from 'tinycolor2'
 import { Checkbox, CheckboxGroup, Radio, RadioGroup } from 'ant-design-vue'
 import type { Select as AntSelect } from 'ant-design-vue'
 import { CURRENT_USER_TOKEN, type UserFieldRecordType } from 'nocodb-sdk'
-import { getOptions, getSelectedUsers } from './utils'
+import { addInvitedUsersToValue, extractUserKeys, getOptions, getSelectedUsers, getSystemUserFilterOptions } from './utils'
 import MdiCloseCircle from '~icons/mdi/close-circle'
 
 interface Props {
@@ -21,6 +20,8 @@ const emit = defineEmits(['update:modelValue'])
 const { isMobileMode } = useGlobal()
 
 const { t } = useI18n()
+
+const { getColor } = useTheme()
 
 const meta = inject(MetaInj)!
 
@@ -48,6 +49,34 @@ const idUserMap = computed(() => {
   }, {} as Record<string, any>)
 })
 
+const { resolvedUsers, resolveUsers } = useResolveUsers()
+
+// Stored users outside the collaborator list: shown, never offered in the picker
+const unresolvedKeys = computed(() =>
+  isInFilter.value ? [] : extractUserKeys(modelValue).filter((key) => key !== CURRENT_USER_TOKEN && !idUserMap.value[key]),
+)
+
+watch(
+  [unresolvedKeys, () => meta.value?.base_id, () => meta.value?.id],
+  ([keys, baseId, tableId]) => {
+    if (keys.length && baseId && tableId) resolveUsers(baseId, tableId, keys)
+  },
+  { immediate: true },
+)
+
+const resolvedOptions = computed<UserFieldRecordType[]>(() =>
+  unresolvedKeys.value
+    .map((key) => resolvedUsers.value.get(key))
+    .filter((u): u is UserFieldRecordType => !!u)
+    .map((u) => ({
+      id: u.id,
+      email: u.email,
+      display_name: u.display_name,
+      meta: u.meta,
+      deleted: true,
+    })),
+)
+
 // use both ActiveCellInj or EditModeInj to determine the active state
 // since active will be false in case of form view
 const active = computed(() => activeCell.value || isEditable.value)
@@ -55,6 +84,10 @@ const active = computed(() => activeCell.value || isEditable.value)
 const isForm = inject(IsFormInj, ref(false))
 
 const isEditColumn = inject(EditColumnInj, ref(false))
+
+const isPublic = inject(IsPublicInj, ref(false))
+
+const isInterfaceUi = useIsInterfaceUi()
 
 const isMultiple = computed(() => forceMulti || (column.value.meta as { is_multi: boolean; notify: boolean })?.is_multi)
 
@@ -76,20 +109,27 @@ const searchVal = ref<string | null>()
 
 const { isUIAllowed } = useRoles()
 
-const { showUpgradeToUseCurrentUserFilter } = useEeConfig()
+const { showEEFeatures, showUpgradeToUseCurrentUserFilter } = useEeConfig()
 
 const isFormListView = computed(() => !isEditColumn.value && isForm.value && parseProp(column.value.meta)?.isList)
 
 const options = computed(() => {
   const currentUserField: any[] = []
-  if (isEeUI && isInFilter.value) {
+  if (isEeUI && (isInFilter.value || isEditColumn.value) && showEEFeatures.value) {
     currentUserField.push({
       id: CURRENT_USER_TOKEN,
       display_name: t('title.currentUser'),
       email: CURRENT_USER_TOKEN,
     })
   }
-  return [...currentUserField, ...(userOptions ?? getOptions(column.value, false, isForm.value, baseUsers.value))]
+  const systemUsers = isInFilter.value ? getSystemUserFilterOptions(column.value) : []
+
+  return [
+    ...currentUserField,
+    ...(userOptions ?? getOptions(column.value, false, isForm.value, baseUsers.value)),
+    ...resolvedOptions.value,
+    ...systemUsers,
+  ]
 })
 
 const nonDeletedOptions = computed(() => {
@@ -118,13 +158,43 @@ const hasEditRoles = computed(() => isUIAllowed('dataEdit'))
 
 const editAllowed = computed(() => (hasEditRoles.value || isForm.value) && active.value)
 
+// Inviting is a collaborator action: never from forms, filters, field settings, public or interface pages.
+const canInvite = computed(
+  () =>
+    !!meta.value?.base_id &&
+    hasEditRoles.value &&
+    !readOnly.value &&
+    !isForm.value &&
+    !isInFilter.value &&
+    !isEditColumn.value &&
+    !isPublic.value &&
+    !isInterfaceUi.value &&
+    isUIAllowed('userInvite'),
+)
+
+// Mounted at app level: the cell editor can unmount while the dialog is open.
+const InviteDlg = resolveComponent('CellUserInviteDlg')
+
+// Bumped to remount (close) the hover card once its invite dialog opens.
+const noAccessCardKey = ref(0)
+
+const searchedEmail = computed(() => {
+  const value = searchVal.value?.trim() ?? ''
+  return validateEmail(value) ? value : ''
+})
+
 const vModel = computed({
   get: () => {
     return getSelectedUsers(optionsMap.value, modelValue)
   },
   set: (val) => {
     // @ts-expect-error antd select returns string[] instead of { label: string, value: string }[]
-    if (isEeUI && val.includes(CURRENT_USER_TOKEN) && showUpgradeToUseCurrentUserFilter()) return
+    if (
+      isEeUI &&
+      val.includes(CURRENT_USER_TOKEN) &&
+      showUpgradeToUseCurrentUserFilter({ triggerSource: 'cell-user-current-user-filter' })
+    )
+      return
 
     // Clear search query after selection is made
     searchVal.value = ''
@@ -148,6 +218,9 @@ const vModel = computed({
   },
 })
 
+// Match by id: public form metas send every user with `email: ''`
+const selectedIds = computed(() => new Set(vModel.value.map((item) => item.value)))
+
 const vModelListLayout = computed(() => {
   if (isMultiple.value) {
     return (vModel.value || []).map((item) => item.value)
@@ -155,6 +228,15 @@ const vModelListLayout = computed(() => {
     return (vModel.value || [])?.[0]?.value || ''
   }
 })
+
+// Same name as the read-only cell and the grid (display name, else the name from the email).
+function tagLabel(val: string, label: string) {
+  if (val === CURRENT_USER_TOKEN) return label
+
+  const selected = vModel.value.find((u) => u.value === val)
+
+  return selected ? extractUserDisplayNameOrEmail(selected) || label : label
+}
 
 watch(isOpen, (n, _o) => {
   // If it is form list view then we don't need to do anything here
@@ -283,9 +365,48 @@ const filterOption = (input: string, option: any): boolean => {
   return searchCompare([opt.display_name, opt.email], input)
 }
 
+function openInviteDlg(email = '', addToRecord = false) {
+  const baseId = meta.value?.base_id
+  if (!baseId) return
+
+  isOpen.value = false
+  noAccessCardKey.value++
+
+  const isDlgOpen = ref(true)
+
+  const { close } = useDialog(InviteDlg, {
+    'modelValue': isDlgOpen,
+    'onUpdate:modelValue': () => {
+      isDlgOpen.value = false
+      close(1000)
+    },
+    baseId,
+    email,
+    addToRecord,
+    'onInvited': async (emails: string[]) => {
+      // Refresh first: it turns invited chips active and resolves new emails to ids.
+      await basesStore.getBaseUsers({ baseId, force: true })
+      if (addToRecord) addUsersToRecord(baseId, emails)
+    },
+  })
+}
+
+function addUsersToRecord(baseId: string, emails: string[]) {
+  const value = addInvitedUsersToValue({
+    value: modelValue,
+    emails,
+    baseUsers: basesUser.value.get(baseId) || [],
+    isMultiple: isMultiple.value,
+  })
+  if (value !== undefined) emit('update:modelValue', value)
+}
+
 // check if user is part of the base
 const isCollaborator = (userIdOrEmail) => {
-  return !idUserMap.value?.[userIdOrEmail]?.deleted
+  const baseUser = idUserMap.value?.[userIdOrEmail]
+  if (baseUser) return !baseUser.deleted
+
+  return !resolvedUsers.value.has(userIdOrEmail)
 }
 
 const onKeyDown = (e: KeyboardEvent) => {
@@ -385,17 +506,17 @@ onMounted(() => {
                   <div class="flex flex-col w-[calc(100%_-_40px)]">
                     <div class="w-full flex gap-3">
                       <NcTooltip
-                        class="text-bodyDefaultSmBold !leading-5 capitalize truncate max-w-full text-gray-800"
+                        class="text-bodyDefaultSmBold !leading-5 capitalize truncate max-w-full text-nc-content-gray"
                         :class="{
-                          '!text-gray-500': !isCollaborator(op.id || op.email),
+                          '!text-nc-content-gray-muted': !isCollaborator(op.id || op.email),
                         }"
                         show-on-truncate-only
                         placement="bottom"
                       >
                         <template #title>
-                          {{ op.display_name?.trim() || extractNameFromEmail(op.email) }}
+                          {{ extractUserDisplayNameOrEmail(op) }}
                         </template>
-                        {{ op.display_name?.trim() || extractNameFromEmail(op.email) }}
+                        {{ extractUserDisplayNameOrEmail(op) }}
                       </NcTooltip>
                     </div>
                     <NcTooltip
@@ -404,10 +525,18 @@ onMounted(() => {
                       placement="bottom"
                     >
                       <template #title>
-                        {{ op.email === CURRENT_USER_TOKEN ? $t('title.filteredByLoggedInUser') : op.email }}
+                        {{
+                          op.email === CURRENT_USER_TOKEN
+                            ? $t(isEditColumn ? 'title.defaultToLoggedInUser' : 'title.filteredByLoggedInUser')
+                            : op.email
+                        }}
                       </template>
 
-                      {{ op.email === CURRENT_USER_TOKEN ? $t('title.filteredByLoggedInUser') : op.email }}
+                      {{
+                        op.email === CURRENT_USER_TOKEN
+                          ? $t(isEditColumn ? 'title.defaultToLoggedInUser' : 'title.filteredByLoggedInUser')
+                          : op.email
+                      }}
                     </NcTooltip>
                   </div>
                 </div>
@@ -419,13 +548,13 @@ onMounted(() => {
             v-if="nonDeletedOptions.length && searchVal && !filteredOptions.length"
             class="h-full text-center flex items-center justify-center gap-3 mt-4"
           >
-            <a-empty :image="Empty.PRESENTED_IMAGE_SIMPLE" :description="$t('labels.noData')" class="!my-0" />
+            <a-empty :image="Empty.PRESENTED_IMAGE_SIMPLE" :description="$t('labels.noUsersFound')" class="!my-0" />
           </div>
         </div>
       </div>
       <div
         v-if="!readOnly && !isMultiple && vModel.length"
-        class="inline-block px-2 pt-2 cursor-pointer text-xs text-gray-500 hover:text-gray-800"
+        class="inline-block px-2 pt-2 cursor-pointer text-xs text-nc-content-gray-muted hover:text-nc-content-gray"
         @click="vModel = []"
       >
         {{ $t('labels.clearSelection') }}
@@ -457,7 +586,25 @@ onMounted(() => {
       @keydown="onKeyDown"
     >
       <template #suffixIcon>
-        <GeneralIcon icon="arrowDown" class="text-gray-700 nc-select-expand-btn" />
+        <GeneralIcon icon="arrowDown" class="text-nc-content-gray-subtle nc-select-expand-btn" />
+      </template>
+      <template #notFoundContent>
+        <a-empty :image="Empty.PRESENTED_IMAGE_SIMPLE" :description="$t('labels.noUsersFound')" class="!my-0" />
+      </template>
+      <template v-if="canInvite" #dropdownRender="{ menuNode: menu }">
+        <component :is="menu" />
+        <NcDivider class="!my-1" />
+        <!-- mousedown.prevent keeps the select open until the click lands -->
+        <div
+          v-e="['c:base:invite:cell:open', { source: 'picker' }]"
+          class="nc-user-select-invite-btn mx-1 mb-1 px-2 py-2 flex items-center gap-2 rounded-md cursor-pointer text-bodyDefaultSm text-nc-content-gray-subtle hover:bg-nc-bg-gray-light"
+          data-testid="nc-user-cell-invite-new-user"
+          @mousedown.prevent
+          @click.stop="openInviteDlg(searchedEmail, true)"
+        >
+          <GeneralIcon icon="ncUserPlus" class="flex-none h-4 w-4" />
+          <span class="truncate">{{ $t('activity.inviteNewUser') }}</span>
+        </div>
       </template>
       <template v-for="op of options" :key="op.id || op.email">
         <a-select-option
@@ -482,8 +629,8 @@ onMounted(() => {
             <div
               class="flex flex-col"
               :class="{
-                'w-[calc(100%_-_32px)]': !vModel.find((i) => i.email === op.email),
-                'w-[calc(100%_-_68px)]': !!vModel.find((i) => i.email === op.email),
+                'w-[calc(100%_-_32px)]': !selectedIds.has(op.id),
+                'w-[calc(100%_-_68px)]': selectedIds.has(op.id),
               }"
             >
               <div class="w-full flex gap-3">
@@ -491,15 +638,15 @@ onMounted(() => {
                   class="text-bodyDefaultSmBold !leading-5 capitalize truncate max-w-full"
                   :class="{
                     'text-nc-content-brand': op.email === CURRENT_USER_TOKEN,
-                    'text-gray-800': op.email !== CURRENT_USER_TOKEN,
+                    'text-nc-content-gray': op.email !== CURRENT_USER_TOKEN,
                   }"
                   show-on-truncate-only
                   placement="bottom"
                 >
                   <template #title>
-                    {{ op.display_name?.trim() || extractNameFromEmail(op.email) }}
+                    {{ extractUserDisplayNameOrEmail(op) }}
                   </template>
-                  {{ op.display_name?.trim() || extractNameFromEmail(op.email) }}
+                  {{ extractUserDisplayNameOrEmail(op) }}
                 </NcTooltip>
               </div>
               <NcTooltip
@@ -508,14 +655,22 @@ onMounted(() => {
                 placement="bottom"
               >
                 <template #title>
-                  {{ op.email === CURRENT_USER_TOKEN ? $t('title.filteredByLoggedInUser') : op.email }}
+                  {{
+                    op.email === CURRENT_USER_TOKEN
+                      ? $t(isEditColumn ? 'title.defaultToLoggedInUser' : 'title.filteredByLoggedInUser')
+                      : op.email
+                  }}
                 </template>
 
-                {{ op.email === CURRENT_USER_TOKEN ? $t('title.filteredByLoggedInUser') : op.email }}
+                {{
+                  op.email === CURRENT_USER_TOKEN
+                    ? $t(isEditColumn ? 'title.defaultToLoggedInUser' : 'title.filteredByLoggedInUser')
+                    : op.email
+                }}
               </NcTooltip>
             </div>
             <GeneralIcon
-              v-if="!!vModel.find((i) => i.email === op.email)"
+              v-if="selectedIds.has(op.id)"
               id="nc-selected-item-icon"
               icon="check"
               class="flex-none text-primary w-4 h-4"
@@ -525,59 +680,75 @@ onMounted(() => {
       </template>
 
       <template #tagRender="{ label, value: val, onClose }">
-        <a-tag
+        <NcTooltip
           v-if="options.find((el) => el.id === val)"
-          class="rounded-tag nc-selected-option !pl-0"
-          :class="{
-            '!my-0': !rowHeight || rowHeight === 1,
-          }"
-          :style="{ display: 'flex', alignItems: 'center' }"
-          :color="val === CURRENT_USER_TOKEN ? themeV4Colors.brand[50] : location === 'filter' ? themeV4Colors.gray[200] : '#ccc'"
-          :closable="editAllowed && ((vModel?.length ?? 0) > 1 || !column?.rqd)"
-          :close-icon="h(MdiCloseCircle, { class: ['ms-close-icon'] })"
-          @click="onTagClick($event, onClose)"
-          @close="onClose"
+          :key="`${val}-${noAccessCardKey}`"
+          :disabled="isCollaborator(val) || val === CURRENT_USER_TOKEN || isInFilter || isEditColumn || isPublic"
+          color="light"
+          placement="top"
+          :arrow="false"
+          overlay-class-name="nc-user-no-access-tooltip"
+          class="flex"
         >
-          <span
-            :style="{
-              color: tinycolor.isReadable('#ccc' || '#ccc', '#fff', {
-                level: 'AA',
-                size: 'large',
-              })
-                ? '#fff'
-                : tinycolor.mostReadable('#ccc' || '#ccc', ['#0b1d05', '#fff']).toHex8String(),
+          <template #title>
+            <CellUserNoAccessCard
+              :user="optionsMap[val] ?? { email: label }"
+              :can-invite="canInvite"
+              @invite="openInviteDlg(optionsMap[val]?.email ?? '', false)"
+            />
+          </template>
+          <a-tag
+            class="rounded-tag nc-selected-option !pl-0"
+            :class="{
+              '!my-0': !rowHeight || rowHeight === 1,
             }"
-            class="flex items-stretch gap-2"
-            :class="{ 'text-sm': isKanban, 'text-small': !isKanban }"
+            :style="{ display: 'flex', alignItems: 'center' }"
+            :color="
+              val === CURRENT_USER_TOKEN
+                ? themeV4Colors.brand[50]
+                : getColor('var(--nc-bg-gray-medium)', 'var(--nc-bg-gray-light)')
+            "
+            :closable="editAllowed && ((vModel?.length ?? 0) > 1 || !column?.rqd)"
+            :close-icon="h(MdiCloseCircle, { class: ['ms-close-icon'] })"
+            @click="onTagClick($event, onClose)"
+            @close="onClose"
           >
-            <div>
-              <GeneralUserIcon
-                size="auto"
-                :user="{
-                  display_name: !label?.includes('@') ? label.trim() : '',
-                  email: label,
-                  meta: options.find((el) => el.id === val)?.meta,
-                }"
-                class="!text-[0.5rem] !h-[16.8px]"
-                :class="{
-                  '!bg-white': val === CURRENT_USER_TOKEN,
-                }"
-                :is-deleted="!isCollaborator(val)"
-                :disabled="!isCollaborator(val)"
-                :show-placeholder-icon="val === CURRENT_USER_TOKEN"
-              />
-            </div>
             <span
-              :class="{
-                'text-gray-500': !isCollaborator(val) && val !== CURRENT_USER_TOKEN,
-                'text-nc-content-brand': val === CURRENT_USER_TOKEN,
-                'font-600': isInFilter,
+              :style="{
+                color: getSelectTypeOptionTextColor(getColor('var(--nc-bg-gray-medium)', 'var(--nc-bg-gray-light)'), getColor),
               }"
+              class="flex items-stretch gap-2"
+              :class="{ 'text-sm': isKanban, 'text-small': !isKanban }"
             >
-              {{ label }}
+              <div>
+                <GeneralUserIcon
+                  size="auto"
+                  :user="{
+                    display_name: !label?.includes('@') ? label.trim() : '',
+                    email: label,
+                    meta: options.find((el) => el.id === val)?.meta,
+                  }"
+                  class="!text-[0.5rem] !h-[16.8px]"
+                  :class="{
+                    '!bg-nc-bg-default': val === CURRENT_USER_TOKEN,
+                  }"
+                  :is-deleted="!isCollaborator(val)"
+                  :disabled="!isCollaborator(val)"
+                  :show-placeholder-icon="val === CURRENT_USER_TOKEN"
+                />
+              </div>
+              <span
+                :class="{
+                  'text-nc-content-gray-muted': !isCollaborator(val) && val !== CURRENT_USER_TOKEN,
+                  'text-nc-content-brand': val === CURRENT_USER_TOKEN,
+                  'font-600': isInFilter || isEditColumn,
+                }"
+              >
+                {{ tagLabel(val, label) }}
+              </span>
             </span>
-          </span>
-        </a-tag>
+          </a-tag>
+        </NcTooltip>
       </template>
     </a-select>
   </div>
@@ -585,7 +756,7 @@ onMounted(() => {
 
 <style scoped lang="scss">
 .ms-close-icon {
-  color: rgba(0, 0, 0, 0.25);
+  color: rgba(var(--rgb-base), 0.25);
   cursor: pointer;
   display: flex;
   font-size: 12px;
@@ -606,7 +777,7 @@ onMounted(() => {
 }
 
 .ms-close-icon:hover {
-  color: rgba(0, 0, 0, 0.45);
+  color: rgba(var(--rgb-base), 0.45);
 }
 
 .read-only {
@@ -616,15 +787,12 @@ onMounted(() => {
 }
 
 .rounded-tag {
-  @apply bg-gray-200 px-2 rounded-[12px];
+  @apply bg-nc-bg-gray-medium px-2 rounded-[12px];
 }
 
 :deep(.ant-tag) {
-  @apply "rounded-tag" my-[1px];
-}
-
-:deep(.ant-tag-close-icon) {
-  @apply "text-slate-500";
+  /* keep in sync with .rounded-tag above */
+  @apply bg-nc-bg-gray-medium px-2 rounded-[12px] my-[1px];
 }
 
 :deep(.ant-select-selection-overflow-item) {
@@ -660,6 +828,15 @@ onMounted(() => {
 </style>
 
 <style lang="scss">
+.nc-user-no-access-tooltip {
+  // Ant caps tooltips at 250px; the card sets its own width.
+  @apply !max-w-none;
+
+  .ant-tooltip-inner {
+    @apply !p-0 !rounded-lg overflow-hidden !bg-nc-bg-default border-1 border-nc-border-gray-medium shadow-lg;
+  }
+}
+
 .ant-select-dropdown.nc-dropdown-user-select-cell {
   .ant-select-item-option-content {
     @apply w-full;

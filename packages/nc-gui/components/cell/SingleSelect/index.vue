@@ -7,6 +7,7 @@ interface Props {
   rowIndex?: number
   disableOptionCreation?: boolean
   showReadonlyField?: boolean
+  location?: 'cell' | 'filter'
 }
 
 const props = defineProps<Props>()
@@ -25,8 +26,10 @@ const isForm = inject(IsFormInj, ref(false))
 
 const isEditColumn = inject(EditColumnInj, ref(false))
 
+const { isDark, getColor } = useTheme()
+
 const options = computed<(SelectOptionType & { value?: string })[]>(() => {
-  return getOptions(column.value, isEditColumn.value, isForm.value)
+  return getOptions(column.value, isEditColumn.value, isForm.value, isDark.value, getColor)
 })
 
 const showReadonlyField = computed(() => {
@@ -42,5 +45,6 @@ const showReadonlyField = computed(() => {
     :disable-option-creation="disableOptionCreation"
     :row-index="rowIndex"
     :options="options"
+    :location="location"
   />
 </template>

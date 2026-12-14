@@ -1,10 +1,17 @@
 import type { ColumnType } from 'nocodb-sdk'
-import { validateEmail } from 'nocodb-sdk'
+import { getEmailHref, validateEmail, validateEntityName } from 'nocodb-sdk'
 import validator from 'validator'
 import { getI18n } from '../plugins/a.i18n'
 import { TypeConversionError } from '../error/type-conversion.error'
 
-export { validateEmail }
+export { getEmailHref, validateEmail }
+
+// pg caps identifiers in UTF-8 bytes, not characters. Like the backend, say
+// "bytes" only when that differs from the character count.
+export const getTableNameLengthError = (name: string, limit: number, inBytes: boolean): string | undefined => {
+  const size = inBytes ? new TextEncoder().encode(name).length : name.length
+  if (size > limit) return `Table name exceeds ${limit} ${size !== name.length ? 'bytes' : 'characters'}`
+}
 
 export const validateTableName = {
   validator: (_: unknown, value: string) => {
@@ -60,6 +67,60 @@ export const validateScriptName = {
   },
 }
 
+export const validateAgentName = {
+  validator: (_: unknown, value: string) => {
+    return new Promise((resolve, reject) => {
+      const { t } = getI18n().global
+
+      if (!value) {
+        return reject(new Error(t('msg.error.agentNameRequired')))
+      }
+
+      if (value.length > 256) {
+        return reject(new Error(t('msg.error.agentNameExceedsCharacters', { value: 256 })))
+      }
+
+      // exclude . / \ — rest all characters allowed
+      const m = value.match(/[./\\]/g)
+      if (m) {
+        return reject(
+          new Error(`${t('msg.error.followingCharactersAreNotAllowed')} ${m.map((c) => JSON.stringify(c)).join(', ')}`),
+        )
+      }
+      return resolve(true)
+    })
+  },
+}
+
+export const validateWorkflowName = {
+  validator: (_: unknown, value: string) => {
+    return new Promise((resolve, reject) => {
+      const { t } = getI18n().global
+
+      if (!value) {
+        // return 'Table name required'
+        return reject(new Error(t('msg.error.workflowNameRequired')))
+      }
+
+      if (value.length > 256) {
+        return reject(new Error(t('msg.error.workflowNameExceedsCharacters', { value: 256 })))
+      }
+
+      // exclude . / \
+      // rest all characters allowed
+      // https://documentation.sas.com/doc/en/pgmsascdc/9.4_3.5/acreldb/n0rfg6x1shw0ppn1cwhco6yn09f7.htm#:~:text=By%20default%2C%20MySQL%20encloses%20column,not%20truncate%20a%20longer%20name.
+      const m = value.match(/[./\\]/g)
+      if (m) {
+        // return `Following characters are not allowed ${m.map((c) => JSON.stringify(c)).join(', ')}`
+        return reject(
+          new Error(`${t('msg.error.followingCharactersAreNotAllowed')} ${m.map((c) => JSON.stringify(c)).join(', ')}`),
+        )
+      }
+      return resolve(true)
+    })
+  },
+}
+
 export const validateDashboardName = {
   validator: (_: unknown, value: string) => {
     return new Promise((resolve, reject) => {
@@ -71,6 +132,31 @@ export const validateDashboardName = {
 
       if (value.length > 256) {
         return reject(new Error(t('msg.error.dashboardNameExceedsCharacters', { value: 256 })))
+      }
+
+      const m = value.match(/[./\\]/g)
+      if (m) {
+        return reject(
+          new Error(`${t('msg.error.followingCharactersAreNotAllowed')} ${m.map((c) => JSON.stringify(c)).join(', ')}`),
+        )
+      }
+      return resolve(true)
+    })
+  },
+}
+
+export const validateTeamName = {
+  validator: (_: unknown, value: string) => {
+    return new Promise((resolve, reject) => {
+      const { t } = getI18n().global
+
+      if (!value?.trim()) {
+        return reject(new Error(t('msg.error.teamNameRequired')))
+      }
+
+      // Matches the API's maxLength on team titles
+      if (value.trim().length > 150) {
+        return reject(new Error(t('msg.error.teamNameExceedsCharacters', { value: 150 })))
       }
 
       const m = value.match(/[./\\]/g)
@@ -127,33 +213,32 @@ export const layoutTitleValidator = {
   },
 }
 
-export const baseTitleValidator = (title: 'project' | 'connection' = 'project') => {
+export const baseTitleValidator = (entityName: string = 'Project name') => {
   return {
-    validator: (rule: any, value: any) => {
-      const { t } = getI18n().global
-
+    validator: (_rule: any, value: any) => {
       return new Promise((resolve, reject) => {
-        if (value?.length > 50) {
-          reject(
-            new Error(
-              t('msg.error.projectNameExceeds50Characters', {
-                title: title === 'project' ? t('objects.project') : t('general.connection'),
-              }),
-            ),
-          )
+        const result = validateEntityName(value, entityName)
+        if (!result.valid) {
+          return reject(new Error(result.error))
         }
+        return resolve(true)
+      })
+    },
+  }
+}
 
-        if (value[0] === ' ') {
-          reject(
-            new Error(
-              t('msg.error.projectNameCannotStartWithSpace', {
-                title: title === 'project' ? t('objects.project') : t('general.connection'),
-              }),
-            ),
-          )
+export const sourceAliasValidator = () => {
+  return {
+    validator: (_rule: any, value: any) => {
+      return new Promise((resolve, reject) => {
+        if (value == null || value.trim().length === 0) {
+          return resolve(true)
         }
-
-        resolve(true)
+        const result = validateEntityName(value, 'Data source name')
+        if (!result.valid) {
+          return reject(new Error(result.error))
+        }
+        return resolve(true)
       })
     },
   }

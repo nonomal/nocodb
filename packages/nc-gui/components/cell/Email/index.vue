@@ -20,13 +20,15 @@ const editEnabled = inject(EditModeInj, ref(false))
 
 const column = inject(ColumnInj)!
 
+const cellAriaLabel = useCellAriaLabel()
+
 const isEditColumn = inject(EditColumnInj, ref(false))
 
 const readOnly = inject(ReadonlyInj, ref(false))
 
 const isExpandedFormOpen = inject(IsExpandedFormOpenInj, ref(false))!
 
-const isForm = inject(IsFormInj)!
+const isForm = inject(IsFormInj, ref(false))
 
 // Used in the logic of when to display error since we are not storing the email if it's not valid
 const localState = ref(value)
@@ -41,7 +43,7 @@ const vModel = computed({
   },
 })
 
-const validEmail = computed(() => vModel.value && validateEmail(vModel.value))
+const emailHref = computed(() => getEmailHref(vModel.value))
 
 const focus: VNodeRef = (el) =>
   !isExpandedFormOpen.value && !isEditColumn.value && !isForm.value && (el as HTMLInputElement)?.focus()
@@ -81,6 +83,7 @@ watch(
     v-if="!readOnly && editEnabled"
     :ref="focus"
     v-model="vModel"
+    :aria-label="cellAriaLabel"
     class="nc-cell-field w-full outline-none py-1"
     @blur="editEnabled = false"
     @keydown.down.stop
@@ -97,10 +100,10 @@ watch(
   <span v-else-if="vModel === null && showNull" class="nc-cell-field nc-null uppercase">{{ $t('general.null') }}</span>
 
   <nuxt-link
-    v-else-if="validEmail"
+    v-else-if="emailHref"
     no-ref
     class="py-1 underline inline-block nc-cell-field-link max-w-full"
-    :href="`mailto:${vModel}`"
+    :href="emailHref"
     target="_blank"
     :tabindex="readOnly ? -1 : 0"
   >

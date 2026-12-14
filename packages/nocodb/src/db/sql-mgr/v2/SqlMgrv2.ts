@@ -38,9 +38,12 @@ export default class SqlMgrv2 {
     return this._migrator;
   }
 
-  public static async testConnection(args = {}) {
+  public static async testConnection(
+    args = {},
+    testArgs: { requireDatabase?: boolean } = {},
+  ) {
     const client = await SqlClientFactory.create(args);
-    const result = await client.testConnection();
+    const result = await client.testConnection(testArgs);
 
     // close connection
     await client.knex.destroy();
@@ -133,7 +136,15 @@ export default class SqlMgrv2 {
   }
 
   protected async getSqlClient(source: Source) {
-    if (source.is_meta && this.ncMeta) {
+    const metaClient = this.ncMeta?.knex?.client?.config?.client;
+    const sourceClient = (await source.getConnectionConfig())?.client;
+    if (
+      source.is_meta &&
+      this.ncMeta &&
+      metaClient &&
+      sourceClient &&
+      metaClient === sourceClient
+    ) {
       return NcConnectionMgrv2.getSqlClient(source, this.ncMeta.knex);
     }
 

@@ -9,6 +9,7 @@ import {
   BarcodeHelper,
   ButtonHelper,
   CheckboxHelper,
+  ColourHelper,
   CreatedTimeHelper,
   CurrencyHelper,
   DateHelper,
@@ -39,6 +40,7 @@ import {
   YearHelper,
 } from './columns';
 import { SingleSelectHelper } from './columns/SingleSelect';
+import { getClipboardConfigForColumn } from './utils/clipboard-config';
 
 export class ColumnHelperClass {
   defautlHelper = 'defautlHelper';
@@ -54,6 +56,7 @@ export class ColumnHelperClass {
     [UITypes.Percent]: PercentHelper,
     [UITypes.Checkbox]: CheckboxHelper,
     [UITypes.Rating]: RatingHelper,
+    [UITypes.Colour]: ColourHelper,
     [UITypes.PhoneNumber]: PhoneNumberHelper,
     [UITypes.Email]: EmailHelper,
     [UITypes.URL]: UrlHelper,
@@ -176,6 +179,15 @@ export class ColumnHelperClass {
       return columnInstance.populateFillHandle(params);
     }
     return undefined;
+  }
+
+  getClipboardConfig(params: SerializerOrParserFnProps['params']) {
+    const columnInstance = this.getColumn(params);
+    if (columnInstance) {
+      return columnInstance.getClipboardConfig(params);
+    }
+
+    return getClipboardConfigForColumn({ col: params.col });
   }
 }
 

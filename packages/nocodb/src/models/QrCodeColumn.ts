@@ -5,15 +5,33 @@ import { extractProps } from '~/helpers/extractProps';
 import { CacheGetType, CacheScope, MetaTable } from '~/utils/globals';
 import { Column } from '~/models';
 import { NcError } from '~/helpers/catchError';
+import {
+  getModelContext,
+  setModelContext,
+  throwMissingContext,
+} from '~/helpers/modelContext';
 
 export default class QrCodeColumn {
   base_id?: string;
   fk_workspace_id?: string;
   fk_column_id: string;
   fk_qr_value_column_id: string;
+  error: string;
 
   constructor(data: Partial<QrCodeColumn>) {
     Object.assign(this, data);
+  }
+
+  get context(): NcContext {
+    const ctx = getModelContext(this);
+    if (ctx) return ctx;
+    if (this.fk_workspace_id && this.base_id) {
+      return {
+        workspace_id: this.fk_workspace_id,
+        base_id: this.base_id,
+      } as NcContext;
+    }
+    throwMissingContext('QrCodeColumn');
   }
 
   public static async insert(
@@ -24,6 +42,7 @@ export default class QrCodeColumn {
     const insertObj = extractProps(qrCode, [
       'fk_column_id',
       'fk_qr_value_column_id',
+      'error',
     ]);
 
     const column = await Column.get(
@@ -55,6 +74,7 @@ export default class QrCodeColumn {
     let column =
       columnId &&
       (await NocoCache.get(
+        context,
         `${CacheScope.COL_QRCODE}:${columnId}`,
         CacheGetType.TYPE_OBJECT,
       ));
@@ -65,17 +85,53 @@ export default class QrCodeColumn {
         MetaTable.COL_QRCODE,
         { fk_column_id: columnId },
       );
-      await NocoCache.set(`${CacheScope.COL_QRCODE}:${columnId}`, column);
+      await NocoCache.set(
+        context,
+        `${CacheScope.COL_QRCODE}:${columnId}`,
+        column,
+      );
     }
 
-    return column ? new QrCodeColumn(column) : null;
+    if (!column) return null;
+    const instance = new QrCodeColumn(column);
+    setModelContext(instance, context);
+    return instance;
   }
 
   id: string;
 
-  async getValueColumn(context: NcContext) {
-    return Column.get(context, {
+  async getValueColumn() {
+    return Column.get(this.context, {
       colId: this.fk_qr_value_column_id,
     });
+  }
+
+  public static async update(
+    context: NcContext,
+    columnId: string,
+    data: Partial<QrCodeColumn>,
+    ncMeta = Noco.ncMeta,
+  ) {
+    const updateObj = extractProps(data, [
+      'fk_column_id',
+      'fk_qr_value_column_id',
+      'error',
+    ]);
+
+    await ncMeta.metaUpdate(
+      context.workspace_id,
+      context.base_id,
+      MetaTable.COL_QRCODE,
+      updateObj,
+      {
+        fk_column_id: columnId,
+      },
+    );
+
+    await NocoCache.update(
+      context,
+      `${CacheScope.COL_QRCODE}:${columnId}`,
+      updateObj,
+    );
   }
 }

@@ -2,6 +2,7 @@
 interface Props {
   modelValue: boolean
   mcpToken: MCPTokenExtendedType
+  isAccountScope?: boolean
 }
 
 interface Emits {
@@ -17,13 +18,16 @@ const { mcpToken } = props
 
 const vModel = useVModel(props, 'modelValue', emits)
 
-const { deleteMcpToken } = useMcpSettings()
+const { deleteMcpToken, deleteAccountMcpToken } = useMcpSettings()
 
 async function onDelete() {
   if (!mcpToken.id) return
 
   try {
-    await deleteMcpToken(mcpToken)
+    // The account surface goes through the org-scoped route: a scoped
+    // connection's row carries no base, so a base-addressed delete cannot
+    // reach it.
+    await (props.isAccountScope ? deleteAccountMcpToken(mcpToken) : deleteMcpToken(mcpToken))
 
     vModel.value = false
     emits('deleted')
@@ -36,7 +40,7 @@ async function onDelete() {
 <template>
   <GeneralDeleteModal v-model:visible="vModel" :entity-name="$t('labels.mcpToken')" :on-delete="onDelete">
     <template #entity-preview>
-      <div class="flex flex-row items-center py-2 px-3 bg-gray-50 rounded-lg text-gray-700">
+      <div class="flex flex-row items-center py-2 px-3 bg-nc-bg-gray-extralight rounded-lg text-nc-content-gray-subtle">
         <div
           class="capitalize text-ellipsis overflow-hidden font-bold select-none w-full pl-3"
           :style="{ wordBreak: 'keep-all', whiteSpace: 'nowrap', display: 'inline' }"

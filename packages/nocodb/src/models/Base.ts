@@ -1,11 +1,18 @@
 import { Logger } from '@nestjs/common';
-import type { BaseType, BoolType, MetaType } from 'nocodb-sdk';
+import { BaseVersion } from 'nocodb-sdk';
+import type {
+  BaseType,
+  BoolType,
+  ManagedAppInstallSurface,
+  MetaType,
+} from 'nocodb-sdk';
 import type { DB_TYPES } from '~/utils/globals';
 import type { NcContext } from '~/interface/config';
 import {
   BaseUser,
   CustomUrl,
   DataReflection,
+  Extension,
   FileReference,
   MCPToken,
   Source,
@@ -25,8 +32,17 @@ import NcConnectionMgrv2 from '~/utils/common/NcConnectionMgrv2';
 import { cleanCommandPaletteCache } from '~/helpers/commandPaletteHelpers';
 import { NcError } from '~/helpers/catchError';
 import { cleanBaseSchemaCacheForBase } from '~/helpers/scriptHelper';
+import IdempotencyKey from '~/models/IdempotencyKey';
+import {
+  getModelContext,
+  setModelContext,
+  throwMissingContext,
+} from '~/helpers/modelContext';
 
 const logger = new Logger('Base');
+
+// Bypass lookups trust the cached base until this pointer expires; read via getMany, which never extends it.
+const BYPASS_POINTER_TTL_SECONDS = 5 * 60;
 
 export default class Base implements BaseType {
   public id: string;
@@ -40,23 +56,76 @@ export default class Base implements BaseType {
   public deleted: BoolType | number;
   public order: number;
   public is_meta: boolean | number = false;
+  public type?: BaseType['type'];
   public sources?: Source[];
   public linked_db_projects?: Base[];
   public default_role?: 'no-access';
   public is_snapshot?: boolean;
+  public version?: BaseVersion;
+  // Declared on CE Base (like default_role) so the shared PROJECT column is
+  // readable through the CE-typed Base.get/getWithInfo.
+  public suspended?: boolean;
+  public suspended_reason?: string;
+  public suspended_at?: Date | string | number;
+  public suspended_by?: string;
 
   // shared base props
   uuid?: string;
+  // Never verified. Base share is uuid-only; writable via update(), never read.
   password?: string;
   roles?: string;
   fk_custom_url_id?: string;
+
+  // managed app props
+  managed_app_master?: boolean; // Is this base a managed app master?
+  managed_app_id?: string; // Points to MANAGED_APPS (for both master and installed instances)
+  managed_app_version_id?: string; // Current version ID from MANAGED_APP_VERSIONS
+  auto_update?: boolean; // For installed instances: auto-update to new published versions
+  // For installed instances: what the publisher chose to hand this install's
+  // owner. Stamped at install and never re-read from the listing. Null on an
+  // install from before the column — read via resolveInstallSurface().
+  managed_app_surface?: ManagedAppInstallSurface;
+  // managed app info (populated fields)
+  managed_app_version?: string; // Current version string
+  managed_app_published_at?: string; // When this version was published
+  managed_app_schema_locked?: boolean; // Computed: whether schema modifications are allowed
+  // An operator's kill switch, resolved for display. 'app' stops every install
+  // of the listing; 'version' only the installs pinned to that release. Unset
+  // while the app runs.
+  managed_app_suspended_scope?: 'app' | 'version';
+  managed_app_suspended_reason?: string | null;
+
+  // sandbox props
+  has_lane_instances?: boolean; // Is this base a production base that has sandbox(es) derived from it?
+  is_lane_instance?: boolean; // Is this base a sandbox base?
+
+  get context(): NcContext {
+    const ctx = getModelContext(this);
+    if (ctx) return ctx;
+    if (this.fk_workspace_id && this.id) {
+      return {
+        workspace_id: this.fk_workspace_id,
+        base_id: this.id,
+      } as NcContext;
+    }
+    throwMissingContext('Base');
+  }
 
   constructor(base: Partial<Base>) {
     Object.assign(this, base);
   }
 
-  public static castType(base: Base): Base {
-    return base && new Base(base);
+  public static castType(base: Base, context?: NcContext): Base {
+    const instance = base && new Base(base);
+    if (instance && context) setModelContext(instance, context);
+    return instance;
+  }
+
+  public static async populateManagedAppInfo(
+    _base: Base,
+    _ncMeta = Noco.ncMeta,
+  ): Promise<void> {
+    return;
   }
 
   public static async createProject(
@@ -73,6 +142,13 @@ export default class Base implements BaseType {
       'meta',
       'color',
       'order',
+      'version',
+      'managed_app_master',
+      'managed_app_id',
+      'managed_app_version_id',
+      'auto_update',
+      'has_lane_instances',
+      'is_lane_instance',
     ]);
 
     if (!insertObj.order) {
@@ -89,7 +165,14 @@ export default class Base implements BaseType {
       insertObj.meta = '{"iconColor":"#36BFFF"}';
     }
 
-    const { id: baseId } = await ncMeta.metaInsert2(
+    // set as db if not set
+    if (!insertObj.type) {
+      insertObj.type = 'database';
+    }
+
+    insertObj.fk_workspace_id = Noco.ncDefaultWorkspaceId;
+
+    const createdBase = await ncMeta.metaInsert2(
       RootScopes.BASE,
       RootScopes.BASE,
       MetaTable.PROJECT,
@@ -97,8 +180,8 @@ export default class Base implements BaseType {
     );
 
     const context = {
-      workspace_id: (base as any).fk_workspace_id,
-      base_id: baseId,
+      workspace_id: createdBase.fk_workspace_id,
+      base_id: createdBase.id,
     };
 
     for (const source of base.sources) {
@@ -107,13 +190,13 @@ export default class Base implements BaseType {
         {
           type: source.config?.client as (typeof DB_TYPES)[number],
           ...source,
-          baseId,
+          baseId: createdBase.id,
         },
         ncMeta,
       );
     }
 
-    await NocoCache.del(CacheScope.INSTANCE_META);
+    await NocoCache.del('root', CacheScope.INSTANCE_META);
 
     await DataReflection.grantBase(base.fk_workspace_id, base.id, ncMeta);
 
@@ -121,12 +204,16 @@ export default class Base implements BaseType {
       logger.error('Failed to clean command palette cache');
     });
 
-    return this.getWithInfo(context, baseId, true, ncMeta).then(
+    return this.getWithInfo(context, createdBase.id, true, ncMeta).then(
       async (base) => {
         await NocoCache.appendToList(
+          {
+            workspace_id: base.fk_workspace_id,
+            base_id: null,
+          },
           CacheScope.PROJECT,
-          [],
-          `${CacheScope.PROJECT}:${baseId}`,
+          [base.fk_workspace_id],
+          `${CacheScope.PROJECT}:${base.id}`,
         );
         return base;
       },
@@ -138,7 +225,16 @@ export default class Base implements BaseType {
     ncMeta = Noco.ncMeta,
   ): Promise<Base[]> {
     // todo: pagination
-    const cachedList = await NocoCache.getList(CacheScope.PROJECT, []);
+    const cachedList = workspaceId
+      ? await NocoCache.getList(
+          {
+            workspace_id: workspaceId,
+            base_id: null,
+          },
+          CacheScope.PROJECT,
+          [workspaceId],
+        )
+      : { list: [], isNoneList: false };
     let { list: baseList } = cachedList;
     const { isNoneList } = cachedList;
     if (!isNoneList && !baseList.length) {
@@ -148,16 +244,29 @@ export default class Base implements BaseType {
         MetaTable.PROJECT,
         {
           xcCondition: {
-            _or: [
+            _and: [
+              ...(workspaceId
+                ? [
+                    {
+                      fk_workspace_id: {
+                        eq: workspaceId,
+                      },
+                    },
+                  ]
+                : []),
               {
-                deleted: {
-                  eq: false,
-                },
-              },
-              {
-                deleted: {
-                  eq: null,
-                },
+                _or: [
+                  {
+                    deleted: {
+                      eq: false,
+                    },
+                  },
+                  {
+                    deleted: {
+                      eq: null,
+                    },
+                  },
+                ],
               },
             ],
           },
@@ -166,7 +275,15 @@ export default class Base implements BaseType {
           },
         },
       );
-      await NocoCache.setList(CacheScope.PROJECT, [], baseList);
+      await NocoCache.setList(
+        {
+          workspace_id: workspaceId,
+          base_id: null,
+        },
+        CacheScope.PROJECT,
+        [workspaceId],
+        baseList,
+      );
     }
 
     const promises = [];
@@ -197,12 +314,32 @@ export default class Base implements BaseType {
     baseId: string,
     ncMeta = Noco.ncMeta,
   ): Promise<Base> {
+    // Base entries are keyed by their own workspace, which a bypass lookup
+    // (extract-ids) doesn't know yet: find it through a root pointer.
+    const isBypass =
+      context.workspace_id === RootScopes.BYPASS ||
+      context.workspace_id === RootScopes.FULL_BYPASS;
+    const cacheWorkspaceId =
+      baseId && isBypass
+        ? (
+            await NocoCache.getMany('root', [
+              `${CacheScope.BASE_TO_WORKSPACE}:${baseId}`,
+            ])
+          )[0]
+        : context.workspace_id;
+
     let baseData =
       baseId &&
+      cacheWorkspaceId &&
       (await NocoCache.get(
+        { workspace_id: cacheWorkspaceId, base_id: null },
         `${CacheScope.PROJECT}:${baseId}`,
         CacheGetType.TYPE_OBJECT,
       ));
+    // A moved base keeps its old entry, updated in place.
+    if (isBypass && baseData?.fk_workspace_id !== cacheWorkspaceId) {
+      baseData = null;
+    }
     if (!baseData) {
       baseData = await ncMeta.metaGet2(
         context.workspace_id,
@@ -215,22 +352,46 @@ export default class Base implements BaseType {
       );
       if (baseData) {
         baseData.meta = parseMetaProp(baseData);
-        await NocoCache.set(`${CacheScope.PROJECT}:${baseId}`, baseData);
+        await NocoCache.set(
+          { workspace_id: baseData.fk_workspace_id, base_id: null },
+          `${CacheScope.PROJECT}:${baseId}`,
+          baseData,
+        );
+        if (isBypass) {
+          await NocoCache.setExpiring(
+            'root',
+            `${CacheScope.BASE_TO_WORKSPACE}:${baseId}`,
+            baseData.fk_workspace_id,
+            BYPASS_POINTER_TTL_SECONDS,
+          );
+        }
       }
     } else {
       if (baseData.deleted) {
         baseData = null;
       }
     }
-    return this.castType(baseData);
+    const base = this.castType(baseData, context);
+
+    if (base && base.managed_app_id) {
+      await this.populateManagedAppInfo(base, ncMeta);
+    }
+
+    return base;
   }
 
   async getSources(
     includeConfig = true,
     ncMeta = Noco.ncMeta,
   ): Promise<Source[]> {
+    // Deliberately row-derived, NOT this.context: a Base can be fetched
+    // through a root-scoped lookup (Base.getByTitleOrId with
+    // {workspace_id: RootScopes.BASE, base_id: RootScopes.BASE}), and that
+    // scope gets stamped on the instance. Source.list is base-scoped, so
+    // handing it the lookup scope returns an empty list. The base's own ids
+    // are the correct scope here.
     const sources = await Source.list(
-      { workspace_id: this.fk_workspace_id, base_id: this.id },
+      { workspace_id: this.fk_workspace_id, base_id: this.id } as NcContext,
       { baseId: this.id },
       ncMeta,
     );
@@ -239,6 +400,7 @@ export default class Base implements BaseType {
       sources.forEach((s) => {
         s.config = undefined;
         s.integration_config = undefined;
+        s.integration_meta = undefined;
       });
     }
     return sources;
@@ -254,6 +416,7 @@ export default class Base implements BaseType {
     let baseData =
       baseId &&
       (await NocoCache.get(
+        { workspace_id: context.workspace_id, base_id: null },
         `${CacheScope.PROJECT}:${baseId}`,
         CacheGetType.TYPE_OBJECT,
       ));
@@ -270,10 +433,21 @@ export default class Base implements BaseType {
       );
       if (baseData) {
         baseData.meta = parseMetaProp(baseData);
-        await NocoCache.set(`${CacheScope.PROJECT}:${baseId}`, baseData);
+        await NocoCache.set(
+          {
+            workspace_id: context.workspace_id,
+            base_id: null,
+          },
+          `${CacheScope.PROJECT}:${baseId}`,
+          baseData,
+        );
       }
       if (baseData?.uuid) {
         await NocoCache.set(
+          {
+            workspace_id: context.workspace_id,
+            base_id: null,
+          },
           `${CacheScope.PROJECT_ALIAS}:${baseData.uuid}`,
           baseId,
         );
@@ -284,13 +458,27 @@ export default class Base implements BaseType {
       }
     }
     if (baseData) {
-      const base = this.castType(baseData);
+      const base = this.castType(baseData, context);
+
+      if (base.managed_app_id) {
+        await this.populateManagedAppInfo(base, ncMeta);
+      }
 
       await base.getSources(includeConfig, ncMeta);
 
       return base;
     }
     return null;
+  }
+
+  // Call after the delete commits: a read inside the transaction re-caches the
+  // pre-commit row, and bypass lookups (extract-ids) trust the cache.
+  static async clearCache(context: NcContext, baseId: string) {
+    await NocoCache.deepDel(
+      { workspace_id: context.workspace_id, base_id: null },
+      `${CacheScope.PROJECT}:${baseId}`,
+      CacheDelDirection.CHILD_TO_PARENT,
+    );
   }
 
   // @ts-ignore
@@ -307,18 +495,28 @@ export default class Base implements BaseType {
       // delete <scope>:<title>
       // delete <scope>:<uuid>
       // delete <scope>:ref:<titleOfId>
-      await NocoCache.del([
-        `${CacheScope.PROJECT_ALIAS}:${base.title}`,
-        `${CacheScope.PROJECT_ALIAS}:${base.uuid}`,
-        `${CacheScope.PROJECT_ALIAS}:ref:${base.title}`,
-        `${CacheScope.PROJECT_ALIAS}:ref:${base.id}`,
-      ]);
+      await NocoCache.del(
+        {
+          workspace_id: base.fk_workspace_id,
+          base_id: null,
+        },
+        [
+          `${CacheScope.PROJECT_ALIAS}:${base.title}`,
+          `${CacheScope.PROJECT_ALIAS}:${base.uuid}`,
+          `${CacheScope.PROJECT_ALIAS}:ref:${base.title}`,
+          `${CacheScope.PROJECT_ALIAS}:ref:${base.id}`,
+        ],
+      );
     }
 
-    await NocoCache.del(CacheScope.INSTANCE_META);
+    await NocoCache.del('root', CacheScope.INSTANCE_META);
 
     // remove item in cache list
     await NocoCache.deepDel(
+      {
+        workspace_id: context.workspace_id,
+        base_id: null,
+      },
       `${CacheScope.PROJECT}:${baseId}`,
       CacheDelDirection.CHILD_TO_PARENT,
     );
@@ -371,6 +569,13 @@ export default class Base implements BaseType {
       'uuid',
       'password',
       'roles',
+      'version',
+      'managed_app_master',
+      'managed_app_id',
+      'managed_app_version_id',
+      'auto_update',
+      'has_lane_instances',
+      'is_lane_instance',
     ]);
 
     // stringify meta
@@ -378,36 +583,81 @@ export default class Base implements BaseType {
       updateObj.meta = stringifyMetaProp(updateObj);
     }
 
+    if (+updateObj.version !== BaseVersion.V3) {
+      // we do not allow downgrade from V3 to previous versions
+      delete updateObj.version;
+    }
+
     // get existing cache
     const key = `${CacheScope.PROJECT}:${baseId}`;
-    let o = await NocoCache.get(key, CacheGetType.TYPE_OBJECT);
+    let o = await NocoCache.get(
+      {
+        workspace_id: context.workspace_id,
+        base_id: null,
+      },
+      key,
+      CacheGetType.TYPE_OBJECT,
+    );
     if (o) {
       // update data
       // new uuid is generated
       if (o.uuid && updateObj.uuid && o.uuid !== updateObj.uuid) {
-        await NocoCache.del(`${CacheScope.PROJECT_ALIAS}:${o.uuid}`);
+        await NocoCache.del(
+          {
+            workspace_id: context.workspace_id,
+            base_id: null,
+          },
+          `${CacheScope.PROJECT_ALIAS}:${o.uuid}`,
+        );
         await NocoCache.set(
+          {
+            workspace_id: context.workspace_id,
+            base_id: null,
+          },
           `${CacheScope.PROJECT_ALIAS}:${updateObj.uuid}`,
           baseId,
         );
       }
       // disable shared base
       if (o.uuid && updateObj.uuid === null) {
-        await NocoCache.del(`${CacheScope.PROJECT_ALIAS}:${o.uuid}`);
+        await NocoCache.del(
+          {
+            workspace_id: context.workspace_id,
+            base_id: null,
+          },
+          `${CacheScope.PROJECT_ALIAS}:${o.uuid}`,
+        );
       }
       if (o.title && updateObj.title && o.title !== updateObj.title) {
-        await NocoCache.del(`${CacheScope.PROJECT_ALIAS}:${o.title}`);
+        await NocoCache.del(
+          {
+            workspace_id: context.workspace_id,
+            base_id: null,
+          },
+          `${CacheScope.PROJECT_ALIAS}:${o.title}`,
+        );
         await NocoCache.set(
+          {
+            workspace_id: context.workspace_id,
+            base_id: null,
+          },
           `${CacheScope.PROJECT_ALIAS}:${updateObj.title}`,
           baseId,
         );
       }
       o = { ...o, ...updateObj };
 
-      await NocoCache.del(CacheScope.INSTANCE_META);
+      await NocoCache.del('root', CacheScope.INSTANCE_META);
 
       // set cache
-      await NocoCache.set(key, o);
+      await NocoCache.set(
+        {
+          workspace_id: context.workspace_id,
+          base_id: null,
+        },
+        key,
+        o,
+      );
     }
     cleanCommandPaletteCache(context.workspace_id).catch(() => {
       logger.error('Failed to clean command palette cache');
@@ -467,7 +717,8 @@ export default class Base implements BaseType {
       ncMeta,
     );
     for (const source of sources) {
-      await source.delete(context, ncMeta);
+      // The base is going away, so its own source goes with it.
+      await source.delete(ncMeta, { force: true });
     }
 
     await DataReflection.revokeBase(base.fk_workspace_id, base.id, ncMeta);
@@ -476,15 +727,25 @@ export default class Base implements BaseType {
       // delete <scope>:<uuid>
       // delete <scope>:<title>
       // delete <scope>:ref:<titleOfId>
-      await NocoCache.del([
-        `${CacheScope.PROJECT_ALIAS}:${base.uuid}`,
-        `${CacheScope.PROJECT_ALIAS}:${base.title}`,
-        `${CacheScope.PROJECT_ALIAS}:ref:${base.title}`,
-        `${CacheScope.PROJECT_ALIAS}:ref:${base.id}`,
-      ]);
+      await NocoCache.del(
+        {
+          workspace_id: base.fk_workspace_id,
+          base_id: null,
+        },
+        [
+          `${CacheScope.PROJECT_ALIAS}:${base.uuid}`,
+          `${CacheScope.PROJECT_ALIAS}:${base.title}`,
+          `${CacheScope.PROJECT_ALIAS}:ref:${base.title}`,
+          `${CacheScope.PROJECT_ALIAS}:ref:${base.id}`,
+        ],
+      );
     }
 
     await NocoCache.deepDel(
+      {
+        workspace_id: context.workspace_id,
+        base_id: null,
+      },
       `${CacheScope.PROJECT}:${baseId}`,
       CacheDelDirection.CHILD_TO_PARENT,
     );
@@ -512,6 +773,20 @@ export default class Base implements BaseType {
 
     await FileReference.bulkDelete(context, { base_id: baseId }, ncMeta);
 
+    await Extension.deleteByBaseId(context, baseId, ncMeta);
+
+    // Invite links minted for this base. A link is a standing grant holding a
+    // redeemable secret, so it must not outlive the base it grants access to.
+    await ncMeta.metaDelete(
+      RootScopes.ROOT,
+      RootScopes.ROOT,
+      MetaTable.INVITE_LINKS,
+      { base_id: baseId },
+    );
+
+    // Saved responses can hold record data, so keys must not outlive the base.
+    await IdempotencyKey.deleteByBaseId(baseId, ncMeta);
+
     return await ncMeta.metaDelete(
       context.workspace_id,
       context.base_id,
@@ -524,14 +799,18 @@ export default class Base implements BaseType {
     const baseId =
       uuid &&
       (await NocoCache.get(
+        {
+          workspace_id: context.workspace_id,
+          base_id: null,
+        },
         `${CacheScope.PROJECT_ALIAS}:${uuid}`,
         CacheGetType.TYPE_STRING,
       ));
     let baseData = null;
     if (!baseId) {
-      baseData = await Noco.ncMeta.metaGet2(
-        context.workspace_id,
-        context.base_id,
+      baseData = await ncMeta.metaGet2(
+        RootScopes.FULL_BYPASS,
+        RootScopes.FULL_BYPASS,
         MetaTable.PROJECT,
         {
           uuid,
@@ -540,6 +819,10 @@ export default class Base implements BaseType {
       if (baseData) {
         baseData.meta = parseMetaProp(baseData);
         await NocoCache.set(
+          {
+            workspace_id: context.workspace_id,
+            base_id: null,
+          },
           `${CacheScope.PROJECT_ALIAS}:${uuid}`,
           baseData?.id,
         );
@@ -571,6 +854,10 @@ export default class Base implements BaseType {
     const baseId =
       title &&
       (await NocoCache.get(
+        {
+          workspace_id: context.workspace_id,
+          base_id: null,
+        },
         `${CacheScope.PROJECT_ALIAS}:${title}`,
         CacheGetType.TYPE_STRING,
       ));
@@ -588,6 +875,10 @@ export default class Base implements BaseType {
       if (baseData) {
         baseData.meta = parseMetaProp(baseData);
         await NocoCache.set(
+          {
+            workspace_id: context.workspace_id,
+            base_id: null,
+          },
           `${CacheScope.PROJECT_ALIAS}:${title}`,
           baseData?.id,
         );
@@ -606,6 +897,10 @@ export default class Base implements BaseType {
     const baseId =
       titleOrId &&
       (await NocoCache.get(
+        {
+          workspace_id: context.workspace_id,
+          base_id: null,
+        },
         `${CacheScope.PROJECT_ALIAS}:ref:${titleOrId}`,
         CacheGetType.TYPE_STRING,
       ));
@@ -640,6 +935,10 @@ export default class Base implements BaseType {
         baseData.meta = parseMetaProp(baseData);
 
         await NocoCache.set(
+          {
+            workspace_id: context.workspace_id,
+            base_id: null,
+          },
           `${CacheScope.PROJECT_ALIAS}:ref:${titleOrId}`,
           baseData?.id,
         );

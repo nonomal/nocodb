@@ -1,20 +1,35 @@
 import { RelationTypes, UITypes } from 'nocodb-sdk';
-import { FormulaDataTypes } from 'nocodb-sdk';
-import type { Base, Column, LinkToAnotherRecordColumn } from '~/models';
+import { FormulaDataTypes, getRollupResultUidt } from 'nocodb-sdk';
+import type { SourcesMap } from '~/services/api-docs/types';
+import type { Column, LinkToAnotherRecordColumn, Model } from '~/models';
 import type { NcContext } from '~/interface/config';
 import type LookupColumn from '~/models/LookupColumn';
-import type { DriverClient } from '~/utils/nc-config';
+import { DriverClient } from '~/utils/nc-config';
+import { Base } from '~/models';
 import SwaggerTypes from '~/db/sql-mgr/code/routers/xc-ts/SwaggerTypes';
 import Noco from '~/Noco';
+import { swaggerGetSourcePrefix } from '~/helpers/dbHelpers';
 
 // Helper function to process a single column and return its swagger field definition
 async function processColumnToSwaggerField(
   context: NcContext,
-  column: Column,
-  base: Base,
+  {
+    column,
+    base,
+    model,
+
+    sourcesMap,
+    isLookupHelper = false,
+    dbType,
+  }: {
+    column: Column;
+    base: Base;
+    model: Model;
+    sourcesMap: SourcesMap;
+    isLookupHelper?: boolean;
+    dbType: DriverClient;
+  },
   ncMeta = Noco.ncMeta,
-  isLookupHelper = false,
-  dbType: DriverClient,
 ): Promise<SwaggerColumn> {
   const field: SwaggerColumn = {
     title: column.title,
@@ -22,18 +37,23 @@ async function processColumnToSwaggerField(
     virtual: true,
     column,
   };
+  const source = sourcesMap.get(model.source_id);
 
   switch (column.uidt) {
     case UITypes.LinkToAnotherRecord:
       {
         const colOpt = await column.getColOptions<LinkToAnotherRecordColumn>(
-          context,
           ncMeta,
         );
         if (colOpt) {
-          const relTable = await colOpt.getRelatedTable(context, ncMeta);
+          const relTable = await colOpt.getRelatedTable(ncMeta);
           field.type = undefined;
-          field.$ref = `#/components/schemas/${relTable.title}Request`;
+          // skip if refTable undefined or cross base link
+          if (relTable && relTable.base_id === context.base_id) {
+            field.$ref = `#/components/schemas/${swaggerGetSourcePrefix(
+              source,
+            )}${relTable.title}Request`;
+          }
         }
       }
       break;
@@ -43,7 +63,17 @@ async function processColumnToSwaggerField(
         const formulaDataType = column.colOptions.parsed_tree.dataType;
         switch (formulaDataType) {
           case FormulaDataTypes.NUMERIC:
-            field.type = 'number';
+            // pg carries the IEEE error values as strings; no other dialect can
+            // produce one. OpenAPI 3.0 has no type arrays, so it must be oneOf.
+            if (dbType === DriverClient.PG) {
+              field.type = undefined;
+              field.oneOf = [{ type: 'number' }, { type: 'string' }];
+              field.description =
+                'Numeric formula result. Division by zero returns the string "Infinity", "-Infinity" or "NaN".';
+            } else {
+              field.type = 'number';
+            }
+            field.nullable = true;
             break;
           case FormulaDataTypes.STRING:
             field.type = 'string';
@@ -71,45 +101,56 @@ async function processColumnToSwaggerField(
     case UITypes.Lookup:
       if (isLookupHelper) {
         // For recursive lookup resolution, get the underlying column type
-        const colOpt = await column.getColOptions<LookupColumn>(
-          context,
-          ncMeta,
-        );
-        if (colOpt) {
-          const lookupCol = await colOpt.getLookupColumn(context);
+        const colOpt = await column.getColOptions<LookupColumn>(ncMeta);
+        // The target field may have been deleted.
+        const lookupCol = colOpt ? await colOpt.getLookupColumn() : null;
+        if (lookupCol) {
           return await processColumnToSwaggerField(
             context,
-            lookupCol,
-            base,
+            {
+              column: lookupCol,
+              base,
+              model,
+              sourcesMap,
+              isLookupHelper: true,
+              dbType,
+            },
             ncMeta,
-            true,
-            dbType,
           );
         }
         field.type = 'object';
       } else {
         // For main lookup processing, determine relation type and structure
-        const colOpt = await column.getColOptions<LookupColumn>(
-          context,
-          ncMeta,
-        );
-        if (colOpt) {
-          const relationCol = await colOpt.getRelationColumn(context);
-          const lookupCol = await colOpt.getLookupColumn(context);
-          const relationColOpt =
-            await relationCol.getColOptions<LinkToAnotherRecordColumn>(
-              context,
-              ncMeta,
-            );
+        const colOpt = await column.getColOptions<LookupColumn>(ncMeta);
+        const relationCol = colOpt ? await colOpt.getRelationColumn() : null;
+        const relationColOpt = relationCol
+          ? await relationCol.getColOptions<LinkToAnotherRecordColumn>(ncMeta)
+          : null;
+        // The link or the target field may have been deleted.
+        const lookupCol = relationColOpt
+          ? await colOpt.getLookupColumn()
+          : null;
+        if (lookupCol) {
+          const { refContext } = await relationColOpt.getRelContext();
+
+          const refBase =
+            !relationColOpt.fk_related_base_id ||
+            base.id === relationColOpt.fk_related_base_id
+              ? base
+              : await Base.get(refContext, relationColOpt.fk_related_base_id);
 
           // Get the type of the lookup column by recursively processing it
           const lookupField = await processColumnToSwaggerField(
-            context,
-            lookupCol,
-            base,
+            refContext,
+            {
+              column: lookupCol,
+              base: refBase,
+              model,
+              sourcesMap,
+              isLookupHelper: true,
+              dbType,
+            },
             ncMeta,
-            true,
-            dbType,
           );
 
           // Determine if this is a single value or array based on relation type
@@ -142,7 +183,27 @@ async function processColumnToSwaggerField(
       }
       break;
     case UITypes.Rollup:
-      field.type = 'number';
+      // typed by its result
+      // a looked-up column comes without its colOptions
+      if (!column.colOptions) await column.getColOptions(ncMeta);
+      switch (getRollupResultUidt(column)) {
+        case UITypes.SingleLineText:
+          field.type = 'string';
+          break;
+        case UITypes.Date:
+          field.type = 'string';
+          field.format = 'date';
+          break;
+        case UITypes.DateTime:
+          field.type = 'string';
+          field.format = 'date-time';
+          break;
+        case UITypes.Checkbox:
+          field.type = 'boolean';
+          break;
+        default:
+          field.type = 'number';
+      }
       break;
     case UITypes.Links:
       field.type = 'integer';
@@ -175,7 +236,7 @@ async function processColumnToSwaggerField(
       break;
     default:
       field.virtual = false;
-      SwaggerTypes.setSwaggerType(column, field, dbType);
+      SwaggerTypes.setSwaggerType('3.0', column, field, dbType);
       break;
   }
 
@@ -184,8 +245,17 @@ async function processColumnToSwaggerField(
 
 export default async (
   context: NcContext,
-  columns: Column[],
-  base: Base,
+  {
+    columns,
+    base,
+    model,
+    sourcesMap,
+  }: {
+    columns: Column[];
+    base: Base;
+    model: Model;
+    sourcesMap: SourcesMap;
+  },
   ncMeta = Noco.ncMeta,
 ): Promise<SwaggerColumn[]> => {
   // Extract dbtype based on column source
@@ -198,11 +268,15 @@ export default async (
     columns.map(async (c) => {
       return await processColumnToSwaggerField(
         context,
-        c,
-        base,
+        {
+          column: c,
+          sourcesMap,
+          base,
+          model,
+          dbType,
+          isLookupHelper: false,
+        },
         ncMeta,
-        false,
-        dbType,
       );
     }),
   );
@@ -217,4 +291,6 @@ export interface SwaggerColumn {
   column: Column;
   items?: any;
   format?: string;
+  oneOf?: any[];
+  nullable?: boolean;
 }

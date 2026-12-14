@@ -1,4 +1,5 @@
 import { parseCellWidth } from '../utils/cell'
+import { getColumnDropTargetIndex, getDisplayValueDropSlot } from '../utils/headerUtils'
 
 export function useColumnReorder(
   canvasRef: Ref<HTMLCanvasElement | undefined>,
@@ -6,11 +7,17 @@ export function useColumnReorder(
   colSlice: Ref<{ start: number; end: number }>,
   scrollLeft: Ref<number>,
   drawCanvas: () => void,
-  dragOver: Ref<{ id: string; index: number } | null>,
+  dragOver: Ref<ColumnDragOver | null>,
   emit: (event: string, ...args: any[]) => void,
+  isViewOperationsAllowed: ComputedRef<boolean>,
 ) {
   const isLocked = inject(IsLockedInj, ref(false))
+  const { isUIAllowed } = useRoles()
+  const { isSyncedTable, isSqlView } = useSmartsheetStoreOrThrow()
+  const isInterfaceUi = useIsInterfaceUi()
   const isDragging = ref(false)
+  // field dropped on the display value slot — opens the change-display-value modal
+  const displayValueDropColumnId = ref<string | null>(null)
   const dragStart = ref<{
     id: string
     index: number
@@ -22,7 +29,11 @@ export function useColumnReorder(
     const fixedCols = columns.value.filter((col) => col.fixed)
     for (const col of fixedCols) {
       const width = parseCellWidth(col.width)
-      if (x >= currentX && x < currentX + width) return null
+      if (x >= currentX && x < currentX + width) {
+        // row-number gutter is never a drag source/target
+        if (!col.uidt) return null
+        return col
+      }
       currentX += width
     }
 
@@ -38,11 +49,33 @@ export function useColumnReorder(
       const column = columns.value[i]
       if (!column?.fixed) {
         const width = parseCellWidth(column?.width)
-        if (x >= currentX && x < currentX + width) return column
+        if (x >= currentX && x < currentX + width) return column ?? null
         currentX += width
       }
     }
     return null
+  }
+
+  // interfaces don't allow changing the display value
+  const canChangeDisplayValue = () =>
+    !isInterfaceUi.value && isUIAllowed('fieldAlter') && !isSyncedTable.value && !isSqlView.value
+
+  const getDisplayValueSlot = (x: number) => {
+    if (!dragStart.value || !canChangeDisplayValue()) return null
+    return getDisplayValueDropSlot(columns.value, scrollLeft.value, x)
+  }
+
+  const resolveDropTarget = (x: number): ColumnDragOver | null => {
+    const slot = getDisplayValueSlot(x)
+    if (slot) {
+      return { id: slot.pvCol.id, index: slot.pvIndex, setDisplayValue: true }
+    }
+
+    // over the source itself = no target, so releasing there cancels
+    const col = findColumnAtPosition(x)
+    if (!col || col.id === dragStart.value?.id) return null
+
+    return { id: col.id, index: columns.value.findIndex((c) => c.id === col.id) }
   }
 
   const handleDrag = (e: MouseEvent) => {
@@ -52,20 +85,25 @@ export function useColumnReorder(
     if (!rect) return
 
     const x = e.clientX - rect.left
-    const col = findColumnAtPosition(x)
+    const target = resolveDropTarget(x)
 
-    if (col && col.id !== dragStart.value.id) {
-      dragOver.value = {
-        id: col.id,
-        index: columns.value.findIndex((c) => c.id === col.id),
-      }
+    if (target) {
+      dragOver.value = target
+      requestAnimationFrame(drawCanvas)
+    } else if (dragOver.value) {
+      // no valid target (row-number gutter or the source itself): clear it so mouseup cancels
+      dragOver.value = null
       requestAnimationFrame(drawCanvas)
     }
   }
 
   const dragEndHandler = () => {
     if (dragStart.value && dragOver.value) {
-      emit('reorderColumns', dragStart.value.index, dragOver.value.index - 1)
+      if (dragOver.value.setDisplayValue) {
+        displayValueDropColumnId.value = dragStart.value.id
+      } else {
+        emit('reorderColumns', dragStart.value.index, getColumnDropTargetIndex(columns.value, dragOver.value.index))
+      }
     }
     cleanup()
   }
@@ -82,9 +120,11 @@ export function useColumnReorder(
   }
 
   const startDrag = (x: number) => {
-    if (isLocked.value) return
+    if (isLocked.value || !isViewOperationsAllowed.value) return
     const col = findColumnAtPosition(x)
-    if (col) {
+    // The display value is always the first frozen field — it can be a drop
+    // target (insert right after it) but never a drag source.
+    if (col && !col.pv) {
       isDragging.value = true
       dragStart.value = {
         id: col.id,
@@ -102,5 +142,8 @@ export function useColumnReorder(
     isDragging,
     dragStart,
     startDrag,
+    findColumnAtPosition,
+    resolveDropTarget,
+    displayValueDropColumnId,
   }
 }

@@ -43,6 +43,7 @@ import PhExcelThin from '~icons/ph/microsoft-excel-logo-light'
 import VscodeIconsExcelColored from '~icons/vscode-icons/file-type-excel'
 import PhCsvThin from '~icons/ph/file-csv'
 import PhSplitVerticalThin from '~icons/material-symbols/height-rounded'
+import PhSplitHorizontalThin from '~icons/material-symbols/arrow-range-rounded'
 import LogosDiscordIcon from '~icons/logos/discord-icon'
 import LogosRedditIcon from '~icons/logos/reddit-icon'
 import RiTwitterXFill from '~icons/ri/twitter-x-line'
@@ -59,6 +60,7 @@ import Up from '~icons/material-symbols/keyboard-arrow-up-rounded'
 import Down from '~icons/material-symbols/keyboard-arrow-down-rounded'
 import PhTriangleFill from '~icons/ph/triangle-fill'
 import LcSend from '~icons/lucide/send'
+import LcMap from '~icons/lucide/map'
 import MdiPuzzle from '~icons/mdi/puzzle'
 import MaterialSymbolsArrowDropUp from '~icons/material-symbols/arrow-drop-up'
 import MaterialSymbolsArrowDropDown from '~icons/material-symbols/arrow-drop-down'
@@ -173,6 +175,7 @@ import NcCellLinks from '~icons/nc-icons/cell-link'
 import NcCellLongText from '~icons/nc-icons/cell-longtext'
 import NcCellLookup from '~icons/nc-icons/cell-lookup'
 import NcCellMultiSelect from '~icons/nc-icons/cell-multiselect'
+import NcCellAutoNumber from '~icons/nc-icons/cell-auto-number'
 import NcCellNumber from '~icons/nc-icons/cell-number'
 import NcCellPercent from '~icons/nc-icons/cell-percentage'
 import NcCellPhone from '~icons/nc-icons/cell-phone'
@@ -192,6 +195,8 @@ import NcCellAttachment from '~icons/nc-icons/cell-attachment'
 import NcCellButton from '~icons/nc-icons/cell-button'
 import NcCellAiButton from '~icons/nc-icons/cell-ai-button'
 import NcCellAi from '~icons/nc-icons/cell-ai'
+import NcCellColour from '~icons/nc-icons/cell-colour'
+import NcCellUuid from '~icons/nc-icons/cell-uuid'
 
 import NcCircleCheck from '~icons/nc-icons/circle-check'
 import OnetoOneIcon from '~icons/nc-icons/onetoone'
@@ -206,6 +211,7 @@ import NcSettings from '~icons/nc-icons/settings'
 import NcHelp from '~icons/nc-icons/help'
 import NcAlertTriangle from '~icons/nc-icons/alert-triangle'
 import NcAudit from '~icons/nc-icons/audit'
+import NcAuditNew from '~icons/nc-icons-v2/audit-new'
 import NcMessageCircle from '~icons/nc-icons/message-circle'
 import NcKey from '~icons/nc-icons/key'
 
@@ -225,6 +231,7 @@ import NcServer1 from '~icons/nc-icons/server1'
 import NcThumbsUpOutline from '~icons/nc-icons/thumbs-up-outline'
 import NcNocoDB from '~icons/nc-icons/nocodb'
 import NcNocoDB1 from '~icons/nc-icons/nocodb1'
+import NcNocoDB1Dark from '~icons/nc-icons/nocodb1-dark'
 import NcNocoDBSquarePuck from '~icons/nc-icons/nocodb-square-puck'
 
 // Sync data
@@ -267,9 +274,6 @@ import NcWhatsapp from '~icons/nc-icons/whatsapp'
 import NcWhatsappSolid from '~icons/nc-icons/whatsapp-solid'
 import NcMCP from '~icons/nc-icons/mcp'
 
-// View icons
-import NcViewGantt from '~icons/nc-icons/view-gantt'
-
 import NcDollerSign from '~icons/nc-icons/doller-sign'
 import NcMultiFile from '~icons/nc-icons/multi-file'
 import NcHeart from '~icons/nc-icons/heart'
@@ -300,10 +304,16 @@ import NcPosthog from '~icons/nc-icons/posthog'
 import NcNocodbPg from '~icons/nc-icons/nocodb-pg'
 import NcStopCircle from '~icons/nc-icons/stop-circle'
 import NcEnter from '~icons/nc-icons/enter'
+import NcAmazonAws from '~icons/nc-icons/amazon_aws'
 
 // Buttons Icons V2
 
 import NcColumnsIcon from '~icons/nc-icons-v2/columns.svg'
+import NcChevronsUpDownIcon from '~icons/nc-icons-v2/chevrons-up-down.svg'
+import NcChevronsDownUpIcon from '~icons/nc-icons-v2/chevrons-down-up.svg'
+import NcWrapTextIcon from '~icons/nc-icons-v2/wrap-text.svg'
+import NcTabsIcon from '~icons/nc-icons-v2/tabs.svg'
+import NcSquareChevronDownIcon from '~icons/nc-icons-v2/square-chevron-down.svg'
 import NcUnderlineIcon from '~icons/nc-icons-v2/underline.svg'
 import NcGridIcon from '~icons/nc-icons-v2/grid.svg'
 import NcTriangleIcon from '~icons/nc-icons-v2/triangle.svg'
@@ -317,6 +327,9 @@ import NcArrowDownIcon from '~icons/nc-icons-v2/arrow-down.svg'
 import NcCornerRightUpIcon from '~icons/nc-icons-v2/corner-right-up.svg'
 import NcChevronsRightIcon from '~icons/nc-icons-v2/chevrons-right.svg'
 import NcListIcon from '~icons/nc-icons-v2/list.svg'
+import NcListEndIcon from '~icons/nc-icons-v2/list-end.svg'
+import NcWandSparklesIcon from '~icons/nc-icons-v2/wand-sparkles.svg'
+import NcUpgradeSparkleIcon from '~icons/nc-icons-v2/upgrade-sparkle.svg'
 import NcNumberListIcon from '~icons/nc-icons-v2/number-list.svg'
 import NcCheckListIcon from '~icons/nc-icons-v2/check-list.svg'
 import NcChevronsDownIcon from '~icons/nc-icons-v2/chevrons-down.svg'
@@ -336,14 +349,26 @@ import NcUserIcon from '~icons/nc-icons-v2/user.svg'
 import NcFileMinusIcon from '~icons/nc-icons-v2/file-minus.svg'
 import NcXCircleIcon from '~icons/nc-icons-v2/x-circle.svg'
 import NcCircleIcon from '~icons/nc-icons-v2/circle.svg'
+import NcCircleDottedIcon from '~icons/nc-icons-v2/circle-dotted.svg'
+import NcCircleDashedIcon from '~icons/nc-icons-v2/circle-dashed.svg'
+import NcCircleHalfIcon from '~icons/nc-icons-v2/circle-half.svg'
+import NcCircleThreeQuarterIcon from '~icons/nc-icons-v2/circle-three-quarter.svg'
+import NcCircleSlashIcon from '~icons/nc-icons-v2/circle-slash.svg'
 import NcPhoneMissedIcon from '~icons/nc-icons-v2/phone-missed.svg'
 import NcEdit2Icon from '~icons/nc-icons-v2/edit-2.svg'
 import NcCornerLeftUpIcon from '~icons/nc-icons-v2/corner-left-up.svg'
 import NcHomeIcon from '~icons/nc-icons-v2/home.svg'
+import NcHomeFilledIcon from '~icons/nc-icons-v2/home-filled.svg'
+import NcTableOutlineIcon from '~icons/nc-icons-v2/table-outline.svg'
+import NcTableFilledIcon from '~icons/nc-icons-v2/table-filled.svg'
+import NcTableIcon from '~icons/nc-icons-v2/nc-table.svg'
+import NcAutomationsFilledIcon from '~icons/nc-icons-v2/automations-filled.svg'
+import NcAutomationsLightIcon from '~icons/nc-icons-v2/automations-light.svg'
 import NcGitlabIcon from '~icons/nc-icons-v2/gitlab.svg'
 import NcSmartphoneIcon from '~icons/nc-icons-v2/smartphone.svg'
 import NcMoreHorizontalIcon from '~icons/nc-icons-v2/more-horizontal.svg'
 import NcSlidersIcon from '~icons/nc-icons-v2/sliders.svg'
+import NcSlidersHorizontalIcon from '~icons/nc-icons-v2/sliders-horizontal.svg'
 import NcArrowUpLeftIcon from '~icons/nc-icons-v2/arrow-up-left.svg'
 import NcChevronDownIcon from '~icons/nc-icons-v2/chevron-down.svg'
 import NcHexagonIcon from '~icons/nc-icons-v2/hexagon.svg'
@@ -362,6 +387,7 @@ import NcFileIcon from '~icons/nc-icons-v2/file.svg'
 import NcMessageCircleIcon from '~icons/nc-icons-v2/message-circle.svg'
 import NcTerminalIcon from '~icons/nc-icons-v2/terminal.svg'
 import NcMoveIcon from '~icons/nc-icons-v2/move.svg'
+import NcMoveHorizontalIcon from '~icons/nc-icons-v2/move-horizontal.svg'
 import NcMaximizeIcon from '~icons/nc-icons-v2/maximize.svg'
 import NcChevronUpIcon from '~icons/nc-icons-v2/chevron-up.svg'
 import NcArrowDownLeftIcon from '~icons/nc-icons-v2/arrow-down-left.svg'
@@ -371,7 +397,10 @@ import NcDropletIcon from '~icons/nc-icons-v2/droplet.svg'
 import NcZapOffIcon from '~icons/nc-icons-v2/zap-off.svg'
 import NcXIcon from '~icons/nc-icons-v2/x.svg'
 import NcBarChartIcon from '~icons/nc-icons-v2/bar-chart.svg'
+import NcBarChartHorizontalIcon from '~icons/nc-icons-v2/bar-chart-horizontal.svg'
 import NcLockIcon from '~icons/nc-icons-v2/lock.svg'
+import NcArchiveIcon from '~icons/nc-icons-v2/archive.svg'
+import NcTagIcon from '~icons/nc-icons-v2/tag.svg'
 import NcLogInIcon from '~icons/nc-icons-v2/log-in.svg'
 import NcRefreshCwIcon from '~icons/nc-icons-v2/refresh-cw.svg'
 import NcChevronRightIcon from '~icons/nc-icons-v2/chevron-right.svg'
@@ -387,6 +416,10 @@ import NcStopCircleIcon from '~icons/nc-icons-v2/stop-circle.svg'
 import NcLogOutIcon from '~icons/nc-icons-v2/log-out.svg'
 import NcArrowLeftCircleIcon from '~icons/nc-icons-v2/arrow-left-circle.svg'
 import NcBarChart2Icon from '~icons/nc-icons-v2/bar-chart-2.svg'
+import NcDonutChartIcon from '~icons/nc-icons-v2/donut-chart.svg'
+import NcScatterChartIcon from '~icons/nc-icons-v2/scatter-chart.svg'
+import NcTreemapChartIcon from '~icons/nc-icons-v2/treemap-chart.svg'
+import NcFunnelChartIcon from '~icons/nc-icons-v2/funnel-chart.svg'
 import NcGitPullRequestIcon from '~icons/nc-icons-v2/git-pull-request.svg'
 import NcMinimizeIcon from '~icons/nc-icons-v2/minimize.svg'
 import NcMinusSquareIcon from '~icons/nc-icons-v2/minus-square.svg'
@@ -414,7 +447,10 @@ import NcRadioIcon from '~icons/nc-icons-v2/radio.svg'
 import NcBookIcon from '~icons/nc-icons-v2/book.svg'
 import NcUserMinusIcon from '~icons/nc-icons-v2/user-minus.svg'
 import NcBellIcon from '~icons/nc-icons-v2/bell.svg'
+import NcBellRingIcon from '~icons/nc-icons-v2/bell-ring.svg'
 import NcGitBranchIcon from '~icons/nc-icons-v2/git-branch.svg'
+import NcEnvironmentIcon from '~icons/nc-icons-v2/environment.svg'
+import NcEnvironmentPlusIcon from '~icons/nc-icons-v2/environment-plus.svg'
 import NcCodeIcon from '~icons/nc-icons-v2/code.svg'
 import NcCodeBlockIcon from '~icons/nc-icons-v2/code-block.svg'
 import NcCastIcon from '~icons/nc-icons-v2/cast.svg'
@@ -426,10 +462,13 @@ import NcFrownIcon from '~icons/nc-icons-v2/frown.svg'
 import NcToolIcon from '~icons/nc-icons-v2/tool.svg'
 import NcBoldIcon from '~icons/nc-icons-v2/bold.svg'
 import NcHashIcon from '~icons/nc-icons-v2/hash.svg'
+import NcCalculatorIcon from '~icons/nc-icons-v2/calculator.svg'
 import NcShare2Icon from '~icons/nc-icons-v2/share-2.svg'
 import NcPlusIcon from '~icons/nc-icons-v2/plus.svg'
 import NcCheckIcon from '~icons/nc-icons-v2/check.svg'
 import NcRotateCcwIcon from '~icons/nc-icons-v2/rotate-ccw.svg'
+import NcUndoIcon from '~icons/nc-icons-v2/undo.svg'
+import NcRedoIcon from '~icons/nc-icons-v2/redo.svg'
 import NcHardDriveIcon from '~icons/nc-icons-v2/hard-drive.svg'
 import NcBluetoothIcon from '~icons/nc-icons-v2/bluetooth.svg'
 import NcPieChartIcon from '~icons/nc-icons-v2/pie-chart.svg'
@@ -448,11 +487,35 @@ import NcArrowRightCircleIcon from '~icons/nc-icons-v2/arrow-right-circle.svg'
 import NcAlignRightIcon from '~icons/nc-icons-v2/align-right.svg'
 import NcImageIcon from '~icons/nc-icons-v2/image.svg'
 import NcMaximize2Icon from '~icons/nc-icons-v2/maximize-2.svg'
+import NcFullscreenIcon from '~icons/nc-icons-v2/fullscreen.svg'
 import NcCheckCircleIcon from '~icons/nc-icons-v2/check-circle.svg'
 import NcSaveIcon from '~icons/nc-icons-v2/save.svg'
 import NcSmileIcon from '~icons/nc-icons-v2/smile.svg'
 import NcNavigationIcon from '~icons/nc-icons-v2/navigation.svg'
 import NcPaperclipIcon from '~icons/nc-icons-v2/paperclip.svg'
+import NcLucideBold from '~icons/nc-icons-v2/lucide-bold.svg'
+import NcLucideItalic from '~icons/nc-icons-v2/lucide-italic.svg'
+import NcLucideUnderline from '~icons/nc-icons-v2/lucide-underline.svg'
+import NcLucideStrikethrough from '~icons/nc-icons-v2/lucide-strikethrough.svg'
+import NcLucideLink from '~icons/nc-icons-v2/lucide-link.svg'
+import NcLucideAtSign from '~icons/nc-icons-v2/lucide-at-sign.svg'
+import NcLucidePaperclip from '~icons/nc-icons-v2/lucide-paperclip.svg'
+import LcBraces from '~icons/lucide/braces'
+import LcImage from '~icons/lucide/image'
+import LcUndo2 from '~icons/lucide/undo-2'
+import LcRedo2 from '~icons/lucide/redo-2'
+import LcRemoveFormatting from '~icons/lucide/remove-formatting'
+import LcAlignLeft from '~icons/lucide/align-left'
+import LcAlignCenter from '~icons/lucide/align-center'
+import LcAlignRight from '~icons/lucide/align-right'
+import LcAlignJustify from '~icons/lucide/align-justify'
+import LcHeading1 from '~icons/lucide/heading-1'
+import LcHeading2 from '~icons/lucide/heading-2'
+import LcHeading3 from '~icons/lucide/heading-3'
+import LcList from '~icons/lucide/list'
+import LcListOrdered from '~icons/lucide/list-ordered'
+import LcQuote from '~icons/lucide/quote'
+import LcCode from '~icons/lucide/code'
 import NcFastForwardIcon from '~icons/nc-icons-v2/fast-forward.svg'
 import NcXSquareIcon from '~icons/nc-icons-v2/x-square.svg'
 import NcAwardIcon from '~icons/nc-icons-v2/award.svg'
@@ -474,6 +537,7 @@ import NcArrowUpRightIcon from '~icons/nc-icons-v2/arrow-up-right.svg'
 import NcPenToolIcon from '~icons/nc-icons-v2/pen-tool.svg'
 import NcAtSignIcon from '~icons/nc-icons-v2/at-sign.svg'
 import NcTrashIcon from '~icons/nc-icons-v2/trash.svg'
+import NcHistoryIcon from '~icons/nc-icons-v2/history.svg'
 import NcWifiOffIcon from '~icons/nc-icons-v2/wifi-off.svg'
 import NcCornerLeftDownIcon from '~icons/nc-icons-v2/corner-left-down.svg'
 import NcDollarSignIcon from '~icons/nc-icons-v2/dollar-sign.svg'
@@ -504,15 +568,19 @@ import NcEyeIcon from '~icons/nc-icons-v2/eye.svg'
 import NcPhoneOffIcon from '~icons/nc-icons-v2/phone-off.svg'
 import NcExternalLinkIcon from '~icons/nc-icons-v2/external-link.svg'
 import NcZapIcon from '~icons/nc-icons-v2/zap.svg'
+import NcAgentIcon from '~icons/nc-icons-v2/agent.svg'
 import NcMoreVerticalIcon from '~icons/nc-icons-v2/more-vertical.svg'
 import NcMicOffIcon from '~icons/nc-icons-v2/mic-off.svg'
 import NcShareIcon from '~icons/nc-icons-v2/share.svg'
 import NcArrowUpIcon from '~icons/nc-icons-v2/arrow-up.svg'
+import NcArrowUpDownIcon from '~icons/nc-icons-v2/arrow-up-down.svg'
 import NcBellOffIcon from '~icons/nc-icons-v2/bell-off.svg'
 import NcLinkedinIcon from '~icons/nc-icons-v2/linkedin.svg'
 import NcVideoIcon from '~icons/nc-icons-v2/video.svg'
 import NcActivityIcon from '~icons/nc-icons-v2/activity.svg'
 import NcMapPinIcon from '~icons/nc-icons-v2/map-pin.svg'
+import NcPinIcon from '~icons/nc-icons-v2/pin.svg'
+import NcPinOffIcon from '~icons/nc-icons-v2/pin-off.svg'
 import NcFilterIcon from '~icons/nc-icons-v2/filter.svg'
 import NcPhoneIncomingIcon from '~icons/nc-icons-v2/phone-incoming.svg'
 import NcItalicIcon from '~icons/nc-icons-v2/italic.svg'
@@ -528,11 +596,13 @@ import NcCloudIcon from '~icons/nc-icons-v2/cloud.svg'
 import NcDownloadCloudIcon from '~icons/nc-icons-v2/download-cloud.svg'
 import NcShuffleIcon from '~icons/nc-icons-v2/shuffle.svg'
 import NcRewindIcon from '~icons/nc-icons-v2/rewind.svg'
+import NcRocketIcon from '~icons/nc-icons-v2/rocket.svg'
 import NcUploadIcon from '~icons/nc-icons-v2/upload.svg'
 import NcTrendingDownIcon from '~icons/nc-icons-v2/trending-down.svg'
 import NcPauseIcon from '~icons/nc-icons-v2/pause.svg'
 import NcArrowDownCircleIcon from '~icons/nc-icons-v2/arrow-down-circle.svg'
 import NcBookmarkIcon from '~icons/nc-icons-v2/bookmark.svg'
+import NcBookmarkSolidIcon from '~icons/nc-icons-v2/bookmark-solid.svg'
 import NcAlertTriangleIcon from '~icons/nc-icons-v2/alert-triangle.svg'
 import NcUserCheckIcon from '~icons/nc-icons-v2/user-check.svg'
 import NcTabletIcon from '~icons/nc-icons-v2/tablet.svg'
@@ -540,6 +610,9 @@ import NcAlertOctagonIcon from '~icons/nc-icons-v2/alert-octagon.svg'
 import NcMenuIcon from '~icons/nc-icons-v2/menu.svg'
 import NcChromeIcon from '~icons/nc-icons-v2/chrome.svg'
 import NcFolderIcon from '~icons/nc-icons-v2/folder.svg'
+import NcFolderClosedIcon from '~icons/nc-icons-v2/folder-closed.svg'
+import NcFolderOpenIcon from '~icons/nc-icons-v2/folder-open.svg'
+import NcPaletteIcon from '~icons/nc-icons-v2/palette.svg'
 import NcUsersIcon from '~icons/nc-icons-v2/users.svg'
 import NcCornerDownLeftIcon from '~icons/nc-icons-v2/corner-down-left.svg'
 import NcMonitorIcon from '~icons/nc-icons-v2/monitor.svg'
@@ -551,6 +624,14 @@ import NcMoonIcon from '~icons/nc-icons-v2/moon.svg'
 import NcShieldOffIcon from '~icons/nc-icons-v2/shield-off.svg'
 import NcMousePointerIcon from '~icons/nc-icons-v2/mouse-pointer.svg'
 import NcAlignLeftIcon from '~icons/nc-icons-v2/align-left.svg'
+import NcInsertColumnLeftIcon from '~icons/nc-icons-v2/insert-column-left.svg'
+import NcInsertColumnRightIcon from '~icons/nc-icons-v2/insert-column-right.svg'
+import NcInsertRowAboveIcon from '~icons/nc-icons-v2/insert-row-above.svg'
+import NcInsertRowBelowIcon from '~icons/nc-icons-v2/insert-row-below.svg'
+import NcMoveRowUpIcon from '~icons/nc-icons-v2/move-row-up.svg'
+import NcMoveRowDownIcon from '~icons/nc-icons-v2/move-row-down.svg'
+import NcMoveColumnLeftIcon from '~icons/nc-icons-v2/move-column-left.svg'
+import NcMoveColumnRightIcon from '~icons/nc-icons-v2/move-column-right.svg'
 import NcHeartIcon from '~icons/nc-icons-v2/heart.svg'
 import NcTrendingUpIcon from '~icons/nc-icons-v2/trending-up.svg'
 import NcYoutube2Icon from '~icons/nc-icons/youtube2.svg'
@@ -568,6 +649,7 @@ import NcChartDonut from '~icons/nc-icons-v2/chart-donut.svg'
 import NcChartBar from '~icons/nc-icons-v2/chart-bar.svg'
 import NcChartLine from '~icons/nc-icons-v2/chart-line.svg'
 import NcChartPie from '~icons/nc-icons-v2/chart-pie.svg'
+import NcGaugeWidget from '~icons/nc-icons-v2/gauge-widget.svg'
 
 import NcSlash1 from '~icons/nc-icons/slash1'
 
@@ -591,6 +673,9 @@ import NcFormViewIcon from '~icons/nc-icons/form'
 import NcGalleryViewIcon from '~icons/nc-icons/gallery'
 import NcKanbanViewIcon from '~icons/nc-icons/kanban'
 import NcCalendarViewIcon from '~icons/nc-icons/calendar'
+import NcTimelineViewIcon from '~icons/nc-icons/timeline'
+import NcGanttViewIcon from '~icons/nc-icons/view-gantt'
+import NcMapViewIcon from '~icons/nc-icons/map'
 import NcPuzzleSolid from '~icons/nc-icons/puzzle-solid'
 import NcPuzzleOutline from '~icons/nc-icons/puzzle-outline'
 
@@ -604,6 +689,7 @@ import NcPlusAi from '~icons/nc-icons/plus-ai'
 import NcPlusMultiple from '~icons/nc-icons/plus-multiple'
 import NcPlusSquareSolid from '~icons/nc-icons/plus-square-solid'
 import NcDashboards from '~icons/nc-icons/dashboards'
+import NcApp from '~icons/nc-icons-v2/app.svg'
 
 /* file types */
 
@@ -643,6 +729,13 @@ import NcInsertBefore from '~icons/nc-icons/insert-before'
 import NcInsertAfter from '~icons/nc-icons/insert-after'
 import NcWebhook from '~icons/nc-icons-v2/webhook'
 
+import NcFormResponse from '~icons/nc-icons-v2/new-form-responce'
+import NcRecordCreate from '~icons/nc-icons-v2/record-create'
+import NcRecordUpdate from '~icons/nc-icons-v2/record-update'
+import NcRecordDelete from '~icons/nc-icons-v2/record-delete'
+import NcRecordEntersView from '~icons/nc-icons-v2/record-enters-view'
+import NcIfElse from '~icons/nc-icons-v2/if-else'
+
 import NcLogoAsanaColored from '~icons/nc-icons-v2/asana-colored.svg'
 import NcLogoAsana from '~icons/nc-icons-v2/asana.svg'
 import NcLogoBitbucketColored from '~icons/nc-icons-v2/bitbucket-colored.svg'
@@ -650,8 +743,16 @@ import NcLogoBitbucket from '~icons/nc-icons-v2/bitbucket.svg'
 import NcLogoBoxLogoColored from '~icons/nc-icons-v2/box-logo-colored.svg'
 import NcLogoBoxLogo from '~icons/nc-icons-v2/box-logo.svg'
 import NcLogoChromeColored from '~icons/nc-icons-v2/chrome-colored.svg'
+import NcLogoClaudeColored from '~icons/nc-icons-v2/claude-logo-colored.svg'
+import NcLogoClaude from '~icons/nc-icons-v2/claude-logo.svg'
 import NcLogoClaudeAiColored from '~icons/nc-icons-v2/claude-ai-colored.svg'
 import NcLogoClaudeAi from '~icons/nc-icons-v2/claude-ai.svg'
+import NcLogoAzureColored from '~icons/nc-icons-v2/azure.svg'
+import NcLogoHashicorpVault from '~icons/nc-icons-v2/hashicorp-vault.svg'
+import NcLogoGoogleColored from '~icons/nc-icons-v2/google-colored.svg'
+import NcLogoCyberarkConjur from '~icons/nc-icons-v2/cyberark-conjur.svg'
+import NcLogoDeepseekColored from '~icons/nc-icons-v2/deepseek.svg'
+import NcLogoRedis from '~icons/nc-icons-v2/redis.svg'
 import NcLogoDiscordColored from '~icons/nc-icons-v2/discord-colored.svg'
 import NcLogoDiscord from '~icons/nc-icons-v2/discord.svg'
 import NcLogoDropboxColored from '~icons/nc-icons-v2/dropbox-colored.svg'
@@ -698,6 +799,12 @@ import NcLogoMsDynamics from '~icons/nc-icons-v2/ms-dynamics.svg'
 import NcLogoOllamaColored from '~icons/nc-icons-v2/ollama-colored.svg'
 import NcLogoOllama from '~icons/nc-icons-v2/ollama.svg'
 import NcLogoOpenAiColored from '~icons/nc-icons-v2/open-ai-colored.svg'
+import NcLogoCursorColored from '~icons/nc-icons-v2/cursor-logo-colored.svg'
+import NcLogoCursor from '~icons/nc-icons-v2/cursor-logo.svg'
+import NcLogoClaudeCodeColored from '~icons/nc-icons-v2/claude-code-logo-colored.svg'
+import NcLogoCodexColored from '~icons/nc-icons-v2/codex-logo-colored.svg'
+import NcLogoCodex from '~icons/nc-icons-v2/codex-logo.svg'
+import NcLogoDevinColored from '~icons/nc-icons-v2/devin-logo-colored.svg'
 import NcLogoOpenAi from '~icons/nc-icons-v2/open-ai.svg'
 import NcLogoOutlookColored from '~icons/nc-icons-v2/outlook-colored.svg'
 import NcLogoOutlook from '~icons/nc-icons-v2/outlook.svg'
@@ -749,6 +856,16 @@ import NcLogoManusIm from '~icons/nc-icons-v2/manus-im.svg'
 import NcLogoHuggingface from '~icons/nc-icons-v2/huggingface-colored.svg'
 import NcLogoReplitAi from '~icons/nc-icons-v2/replit-ai-colored.svg'
 import NcLogoLangchain from '~icons/nc-icons-v2/langchain.svg'
+import NcLogoAlibabaAi from '~icons/nc-icons-v2/alibaba-ai.svg'
+import NcLogoBasetenAi from '~icons/nc-icons-v2/baseten-ai.svg'
+import NcLogoCerebrasAi from '~icons/nc-icons-v2/cerebras-ai.svg'
+import NcLogoCohereAi from '~icons/nc-icons-v2/cohere-ai.svg'
+import NcLogoDeepinfraAi from '~icons/nc-icons-v2/deepinfra-ai.svg'
+import NcLogoFireworksAi from '~icons/nc-icons-v2/fireworks-ai.svg'
+import NcLogoMistralAi from '~icons/nc-icons-v2/mistral-ai.svg'
+import NcLogoTogetherAi from '~icons/nc-icons-v2/together-ai.svg'
+import NcLogoVercelAi from '~icons/nc-icons-v2/vercel-ai.svg'
+import NcLogoXaiAi from '~icons/nc-icons-v2/xai-ai.svg'
 import NcLogoBambooHrColored from '~icons/nc-icons-v2/bamboo-hr-colored.svg'
 import NcLogoDockerColored from '~icons/nc-icons-v2/docker-colored.svg'
 import NcLogoHootsuiteColored from '~icons/nc-icons-v2/hootsuite-colored.svg'
@@ -761,6 +878,7 @@ import NcLogoPowerLogoColored from '~icons/nc-icons-v2/power-logo-colored.svg'
 import NcLogoClickupColored from '~icons/nc-icons-v2/clickup-colored.svg'
 
 import NcSendAlt from '~icons/nc-icons-v2/send-alt.svg'
+import NcSendHorizontal from '~icons/nc-icons-v2/send-horizontal.svg'
 import NcBaseOutline from '~icons/nc-icons-v2/base-outline.svg'
 import NcBasePrivate from '~icons/nc-icons-v2/base-private.svg'
 import NcBaseOutlineDuo from '~icons/nc-icons-v2/base-outline-duo.svg'
@@ -775,6 +893,7 @@ import NcHeadphone from '~icons/nc-icons-v2/headphone'
 import NcPaintRoller from '~icons/nc-icons-v2/paint-roller.svg'
 import NcConditions from '~icons/nc-icons-v2/conditions.svg'
 import NcSun from '~icons/nc-icons-v2/sun.svg'
+import NcSunMoon from '~icons/nc-icons-v2/sun-moon.svg'
 
 import MdiNcCheckBold from '~icons/nc-icons/mdi-check-bold'
 import MdiNcCropSquare from '~icons/nc-icons/mdi-crop-square'
@@ -796,8 +915,14 @@ import NcDiscordForum from '~icons/nc-icons/discord-forum'
 import NcCrown from '~icons/nc-icons-v2/crown'
 import NcMultiCircle from '~icons/nc-icons-v2/multi-circle'
 import NcChatwoot from '~icons/nc-icons-v2/chatwoot'
+import NcYoutrack from '~icons/nc-icons-v2/youtrack'
 import NcGraduationCap from '~icons/nc-icons-v2/graduation-cap'
 import NcSupportAgent from '~icons/nc-icons-v2/support-agent'
+import NcBuilding from '~icons/nc-icons-v2/building'
+import NcExtUrlPreviewEmptyState from '~icons/nc-icons/extension-url-preview-empty-state'
+import NcClipboardType from '~icons/nc-icons-v2/clipboard-type'
+import NcKeyboardIcon from '~icons/nc-icons-v2/keyboard'
+import NcRobotArm from '~icons/nc-icons-v2/robot-arm'
 
 // keep it for reference
 // todo: remove it after all icons are migrated
@@ -948,10 +1073,13 @@ import NcSupportAgent from '~icons/nc-icons-v2/support-agent'
 
 export const iconMap = {
   'calendar': NcCalendarViewIcon,
+  'timeline': NcTimelineViewIcon,
+  'gantt': NcGanttViewIcon,
   'grid': NcGridViewIcon,
   'form': NcFormViewIcon,
   'gallery': NcGalleryViewIcon,
   'kanban': NcKanbanViewIcon,
+  'map': NcMapViewIcon,
 
   'strike': NcStrike,
   'atSign': NcAtSign,
@@ -979,14 +1107,17 @@ export const iconMap = {
   'cellLongText': NcCellLongText,
   'cellLookup': NcCellLookup,
   'cellMultiSelect': NcCellMultiSelect,
+  'cellAutoNumber': NcCellAutoNumber,
   'cellNumber': NcCellNumber,
   'cellPercent': NcCellPercent,
   'cellPhone': NcCellPhone,
   'cellQrCode': NcCellQrCode,
   'cellRating': NcCellRating,
+  'cellColour': NcCellColour,
   'cellRollup': h(NcCellRollup, { stroke: 'transparent' }),
   'cellSingleSelect': NcCellSingleSelect,
   'cellText': NcCellText,
+  'cellUuid': NcCellUuid,
   'cellTime': NcCellTime,
   'cellUrl': NcCellUrl,
   'cellUser': NcCellUser,
@@ -1002,6 +1133,7 @@ export const iconMap = {
   'megaPhone': NcMegaPhone,
   'nocodb': h(NcNocoDB, { stroke: 'transparent' }),
   'nocodb1': h(NcNocoDB1, { stroke: 'transparent' }),
+  'nocodb1Dark': h(NcNocoDB1Dark, { stroke: 'transparent' }),
   'nocodbSquarePuck': h(NcNocoDBSquarePuck, { stroke: 'transparent' }),
   'bulb': NcBulb,
   'snow': NcSnow,
@@ -1047,6 +1179,7 @@ export const iconMap = {
   'unStar': NcUnStar,
   'sortDesc': MsSort,
   'article': NcArticle,
+  'template': h('span', { class: 'material-symbols' }, 'content_copy'),
   'triangleFill': PhTriangleFill,
   'sortAsc': h('span', { class: 'material-symbols', style: { transform: 'scaleY(-1)' } }, 'sort'),
   'contentSaveExit': h('span', { class: 'material-symbols' }, 'save'),
@@ -1140,6 +1273,7 @@ export const iconMap = {
   'email': h('span', { class: 'material-symbols' }, 'email'),
   'sendEmail': h('span', { class: 'material-symbols' }, 'email'),
   'send': LcSend,
+  'ncRoadmap': LcMap,
   'dataSource': NcAddDataSource,
   'currency': h('span', { class: 'material-symbols' }, 'attach_money'),
   'percent': h('span', { class: 'material-symbols' }, 'percent'),
@@ -1175,11 +1309,12 @@ export const iconMap = {
   // grid: h('span', { class: 'material-symbols' }, 'grid_view'),
   // gallery: h('span', { class: 'material-symbols' }, 'image'),
   // form: h('span', { class: 'material-symbols' }, 'article'),
-  'map': h('span', { class: 'material-symbols' }, 'map'),
+  // 'map': NcMapViewIcon,
   // kanban: h('span', { class: 'material-symbols' }, 'view_kanban'),
   'view': h('span', { class: 'material-symbols' }, 'visibility'),
   // rowHeight: h('span', { class: 'material-symbols' }, 'height'),
   'rowHeight': h(PhSplitVerticalThin, { style: { fontSize: '14px' } }),
+  'columnWidth': h(PhSplitHorizontalThin, { style: { fontSize: '14px' } }),
   'closeCircle': h('span', { class: 'material-symbols' }, 'cancel'),
   'closeBox': h('span', { class: 'material-symbols' }, 'close'),
   'close': MSCloseRounded,
@@ -1213,6 +1348,7 @@ export const iconMap = {
   'role_editor': Editor,
   'role_commenter': Commentor,
   'role_viewer': Viewer,
+  'role_inherit': NcLayers,
   'role_super': SuperAdmin,
   'role_no_access': NoAccess,
   'commentHere': NcCommentHere,
@@ -1254,6 +1390,7 @@ export const iconMap = {
   'refresh': NcRefresh,
   'chevronUpDown': NcChevronUpDown,
   'play': NcPlay,
+  'pause': NcPauseIcon,
   'googleDocs': GoogleDocs,
   'pdfFile': MdiPdf,
   'globe': NcGlobe,
@@ -1267,17 +1404,19 @@ export const iconMap = {
   'box': NcBox,
   'githubSolid': NcGithubSolid,
   'chatwoot': h(NcChatwoot, { stroke: 'transparent' }),
+  'youtrack': h(NcYoutrack, { stroke: 'transparent' }),
   'linear': NcLinear,
   'gitlab': NcGitlab,
   'googleCalendar': NcGoogleCalendar,
   'googleSheet': NcGoogleSheet,
-  'googleDrive': NcGoogleDrive,
+  'googleDrive': h(NcGoogleDrive, { stroke: 'transparent' }),
   'hubspot': h(NcHubspot, { stroke: 'transparent' }),
   'jira': NcJira,
   'mailchimp': NcMailchimp,
   'microsoftAccess': NcMicrosoftAccess,
   'microsoftExcel': NcMicrosoftExcel,
   'microsoftOutlook': NcMicrosoftOutlook,
+  'ncMailchimp': h(NcMailchimp, { stroke: 'transparent' }),
   'miro': NcMiro,
   'salesforce': h(NcSalesforce, { stroke: 'transparent' }),
   'snowflake': NcSnowflake,
@@ -1299,7 +1438,6 @@ export const iconMap = {
   'twilio': NcTwilio,
   'whatsapp': NcWhatsapp,
   'whatsappSolid': NcWhatsappSolid,
-  'viewGannt': NcViewGantt,
   'dollerSign': NcDollerSign,
   'multiFile': NcMultiFile,
   'heart': NcHeart,
@@ -1311,13 +1449,14 @@ export const iconMap = {
   'mssqlServer': NcMssqlServer,
   'oracle': NcOracle,
   'gmail': NcGmail,
-  'telegram': NcTelegram,
+  'telegram': h(NcTelegram, { stroke: 'transparent' }),
   'microsoftDynamics365': NcMicrosoftDynamics365,
   'pipedrive': NcPipedrive,
   'zohoCrm': NcZohoCrm,
   'greenhouse': NcGreenhouse,
   'lever': h(NcLever, { stroke: 'transparent' }),
   'bitBucket': NcBitBucket,
+  'bambooHR': NcLogoBambooHrColored,
   'quickbooks': NcQuickbooks,
   'intercom': NcIntercom,
   'dropbox': NcDropbox,
@@ -1326,6 +1465,17 @@ export const iconMap = {
   'claude': h(NcClaude, { stroke: 'transparent' }),
   'ollama': h(NcOllama, { stroke: 'transparent' }),
   'groq': h(NcGroq, { stroke: 'transparent' }),
+  'alibaba': h(NcLogoAlibabaAi, { stroke: 'transparent' }),
+  'baseten': h(NcLogoBasetenAi, { stroke: 'transparent' }),
+  'cerebras': h(NcLogoCerebrasAi, { stroke: 'transparent' }),
+  'cohere': h(NcLogoCohereAi, { stroke: 'transparent' }),
+  'deepinfra': h(NcLogoDeepinfraAi, { stroke: 'transparent' }),
+  'fireworks': h(NcLogoFireworksAi, { stroke: 'transparent' }),
+  'huggingface': h(NcLogoHuggingface, { stroke: 'transparent' }),
+  'mistral': h(NcLogoMistralAi, { stroke: 'transparent' }),
+  'together': h(NcLogoTogetherAi, { stroke: 'transparent' }),
+  'vercel': h(NcLogoVercelAi, { stroke: 'transparent' }),
+  'xai': h(NcLogoXaiAi, { stroke: 'transparent' }),
   'posthog': h(NcPosthog, { stroke: 'transparent' }),
   'nocodbPg': h(NcNocodbPg, { stroke: 'transparent' }),
   'refreshCw': NcRefreshCW,
@@ -1337,6 +1487,11 @@ export const iconMap = {
 
   // Nc-IconsV2 Buttons
   'ncColumns': NcColumnsIcon,
+  'ncChevronsUpDown': NcChevronsUpDownIcon,
+  'ncChevronsDownUp': NcChevronsDownUpIcon,
+  'ncWrapText': NcWrapTextIcon,
+  'ncTabs': NcTabsIcon,
+  'ncSquareChevronDown': NcSquareChevronDownIcon,
   'ncUnderline': NcUnderlineIcon,
   'ncGrid': NcGridIcon,
   'ncTriangle': NcTriangleIcon,
@@ -1350,6 +1505,9 @@ export const iconMap = {
   'ncCornerRightUp': NcCornerRightUpIcon,
   'ncChevronsRight': NcChevronsRightIcon,
   'ncList': NcListIcon,
+  'ncListEnd': NcListEndIcon,
+  'ncWandSparkles': NcWandSparklesIcon,
+  'ncUpgradeSparkle': h(NcUpgradeSparkleIcon, { stroke: 'transparent' }),
   'ncNumberList': NcNumberListIcon,
   'ncCheckList': NcCheckListIcon,
   'ncChevronsDown': NcChevronsDownIcon,
@@ -1369,14 +1527,26 @@ export const iconMap = {
   'ncFileMinus': NcFileMinusIcon,
   'ncXCircle': NcXCircleIcon,
   'ncCircle': NcCircleIcon,
+  'ncCircleDotted': NcCircleDottedIcon,
+  'ncCircleDashed': NcCircleDashedIcon,
+  'ncCircleHalf': NcCircleHalfIcon,
+  'ncCircleThreeQuarter': NcCircleThreeQuarterIcon,
+  'ncCircleSlash': NcCircleSlashIcon,
   'ncPhoneMissed': NcPhoneMissedIcon,
   'ncEdit2': NcEdit2Icon,
   'ncCornerLeftUp': NcCornerLeftUpIcon,
   'ncHome': NcHomeIcon,
+  'ncHomeFilled': h(NcHomeFilledIcon, { stroke: 'transparent' }),
+  'ncTableOutline': NcTableOutlineIcon,
+  'ncTableFilled': h(NcTableFilledIcon, { stroke: 'transparent' }),
+  'ncAutomationsFilled': h(NcAutomationsFilledIcon, { stroke: 'transparent' }),
+  'ncAutomationsLight': NcAutomationsLightIcon,
   'ncGitlab': NcGitlabIcon,
   'ncSmartphone': NcSmartphoneIcon,
   'ncMoreHorizontal': NcMoreHorizontalIcon,
   'ncSliders': NcSlidersIcon,
+  'sliders': NcSlidersIcon,
+  'ncSlidersHorizontal': NcSlidersHorizontalIcon,
   'ncArrowUpLeft': NcArrowUpLeftIcon,
   'ncChevronDown': NcChevronDownIcon,
   'ncHexagon': NcHexagonIcon,
@@ -1394,6 +1564,7 @@ export const iconMap = {
   'ncMessageCircle': NcMessageCircleIcon,
   'ncTerminal': NcTerminalIcon,
   'ncMove': NcMoveIcon,
+  'ncMoveHorizontal': NcMoveHorizontalIcon,
   'ncMaximize': NcMaximizeIcon,
   'ncChevronUp': NcChevronUpIcon,
   'ncArrowDownLeft': NcArrowDownLeftIcon,
@@ -1403,7 +1574,10 @@ export const iconMap = {
   'ncZapOff': NcZapOffIcon,
   'ncX': NcXIcon,
   'ncBarChart': NcBarChartIcon,
+  'ncBarChartHorizontal': NcBarChartHorizontalIcon,
   'ncLock': NcLockIcon,
+  'ncArchive': NcArchiveIcon,
+  'ncTag': NcTagIcon,
   'ncLogIn': NcLogInIcon,
   'ncRefreshCw': NcRefreshCwIcon,
   'ncChevronRight': NcChevronRightIcon,
@@ -1419,6 +1593,10 @@ export const iconMap = {
   'ncLogOut': NcLogOutIcon,
   'ncArrowLeftCircle': NcArrowLeftCircleIcon,
   'ncBarChart2': NcBarChart2Icon,
+  'ncDonutChart': NcDonutChartIcon,
+  'ncScatterChart': NcScatterChartIcon,
+  'ncTreemapChart': NcTreemapChartIcon,
+  'ncFunnelChart': NcFunnelChartIcon,
   'ncGitPullRequest': NcGitPullRequestIcon,
   'ncMinimize': NcMinimizeIcon,
   'ncMinusSquare': NcMinusSquareIcon,
@@ -1446,7 +1624,10 @@ export const iconMap = {
   'ncBook': NcBookIcon,
   'ncUserMinus': NcUserMinusIcon,
   'ncBell': NcBellIcon,
+  'ncBellRing': NcBellRingIcon,
   'ncGitBranch': NcGitBranchIcon,
+  'ncEnvironment': NcEnvironmentIcon,
+  'ncEnvironmentPlus': NcEnvironmentPlusIcon,
   'ncCode': NcCodeIcon,
   'ncCodeBlock': NcCodeBlockIcon,
   'ncCast': NcCastIcon,
@@ -1458,10 +1639,13 @@ export const iconMap = {
   'ncTool': NcToolIcon,
   'ncBold': NcBoldIcon,
   'ncHash': NcHashIcon,
+  'ncCalculator': NcCalculatorIcon,
   'ncShare2': NcShare2Icon,
   'ncPlus': NcPlusIcon,
   'ncCheck': NcCheckIcon,
   'ncRotateCcw': NcRotateCcwIcon,
+  'ncUndo': NcUndoIcon,
+  'ncRedo': NcRedoIcon,
   'ncHardDrive': NcHardDriveIcon,
   'ncBluetooth': NcBluetoothIcon,
   'ncPieChart': NcPieChartIcon,
@@ -1480,11 +1664,35 @@ export const iconMap = {
   'ncAlignRight': NcAlignRightIcon,
   'ncImage': NcImageIcon,
   'ncMaximize2': NcMaximize2Icon,
+  'ncFullscreen': NcFullscreenIcon,
   'ncCheckCircle': NcCheckCircleIcon,
   'ncSave2': NcSaveIcon,
   'ncSmile': NcSmileIcon,
   'ncNavigation': NcNavigationIcon,
   'ncPaperclip': NcPaperclipIcon,
+  'lucideBold': NcLucideBold,
+  'lucideBraces': LcBraces,
+  'lucideImage': LcImage,
+  'lucideUndo2': LcUndo2,
+  'lucideRedo2': LcRedo2,
+  'lucideRemoveFormatting': LcRemoveFormatting,
+  'lucideAlignLeft': LcAlignLeft,
+  'lucideAlignCenter': LcAlignCenter,
+  'lucideAlignRight': LcAlignRight,
+  'lucideAlignJustify': LcAlignJustify,
+  'lucideHeading1': LcHeading1,
+  'lucideHeading2': LcHeading2,
+  'lucideHeading3': LcHeading3,
+  'lucideList': LcList,
+  'lucideListOrdered': LcListOrdered,
+  'lucideQuote': LcQuote,
+  'lucideCode': LcCode,
+  'lucideItalic': NcLucideItalic,
+  'lucideUnderline': NcLucideUnderline,
+  'lucideStrikethrough': NcLucideStrikethrough,
+  'lucideLink': NcLucideLink,
+  'lucideAtSign': NcLucideAtSign,
+  'lucidePaperclip': NcLucidePaperclip,
   'ncFastForward': NcFastForwardIcon,
   'ncXSquare': NcXSquareIcon,
   'ncAward': NcAwardIcon,
@@ -1506,6 +1714,7 @@ export const iconMap = {
   'ncPenTool': NcPenToolIcon,
   'ncAtSign': NcAtSignIcon,
   'ncTrash': NcTrashIcon,
+  'ncHistory': NcHistoryIcon,
   'ncWifiOff': NcWifiOffIcon,
   'ncCornerLeftDown': NcCornerLeftDownIcon,
   'ncDollarSign': NcDollarSignIcon,
@@ -1536,15 +1745,20 @@ export const iconMap = {
   'ncPhoneOff': NcPhoneOffIcon,
   'ncExternalLink': NcExternalLinkIcon,
   'ncZap': NcZapIcon,
+  'ncAgent': h(NcAgentIcon, { stroke: 'transparent' }),
+  'ncTable': h(NcTableIcon, { stroke: 'transparent' }),
   'ncMoreVertical': NcMoreVerticalIcon,
   'ncMicOff': NcMicOffIcon,
   'ncShare': NcShareIcon,
   'ncArrowUp2': NcArrowUpIcon,
+  'ncArrowUpDown': NcArrowUpDownIcon,
   'ncBellOff': NcBellOffIcon,
   'ncLinkedin': NcLinkedinIcon,
   'ncVideo': NcVideoIcon,
   'ncActivity': NcActivityIcon,
   'ncMapPin': NcMapPinIcon,
+  'ncPin': NcPinIcon,
+  'ncPinOff': NcPinOffIcon,
   'ncFilter': NcFilterIcon,
   'ncPhoneIncoming': NcPhoneIncomingIcon,
   'ncItalic': NcItalicIcon,
@@ -1560,11 +1774,13 @@ export const iconMap = {
   'ncDownloadCloud': NcDownloadCloudIcon,
   'ncShuffle': NcShuffleIcon,
   'ncRewind': NcRewindIcon,
+  'ncRocket': NcRocketIcon,
   'ncUpload': NcUploadIcon,
   'ncTrendingDown': NcTrendingDownIcon,
   'ncPause': NcPauseIcon,
   'ncArrowDownCircle': NcArrowDownCircleIcon,
   'ncBookmark': NcBookmarkIcon,
+  'ncBookmarkSolid': h(NcBookmarkSolidIcon, { stroke: 'transparent' }),
   'ncAlertTriangle': NcAlertTriangleIcon,
   'ncUserCheck': NcUserCheckIcon,
   'ncTablet': NcTabletIcon,
@@ -1572,6 +1788,9 @@ export const iconMap = {
   'ncMenu': NcMenuIcon,
   'ncChrome': NcChromeIcon,
   'ncFolder': NcFolderIcon,
+  'ncFolderClosed': NcFolderClosedIcon,
+  'ncFolderOpen': NcFolderOpenIcon,
+  'ncPalette': NcPaletteIcon,
   'ncUsers': NcUsersIcon,
   'ncCornerDownLeft': NcCornerDownLeftIcon,
   'ncMonitor': NcMonitorIcon,
@@ -1583,6 +1802,14 @@ export const iconMap = {
   'ncShieldOff': NcShieldOffIcon,
   'ncMousePointer': NcMousePointerIcon,
   'ncAlignLeft': NcAlignLeftIcon,
+  'ncInsertColumnLeft': NcInsertColumnLeftIcon,
+  'ncInsertColumnRight': NcInsertColumnRightIcon,
+  'ncInsertRowAbove': NcInsertRowAboveIcon,
+  'ncInsertRowBelow': NcInsertRowBelowIcon,
+  'ncMoveRowUp': NcMoveRowUpIcon,
+  'ncMoveRowDown': NcMoveRowDownIcon,
+  'ncMoveColumnLeft': NcMoveColumnLeftIcon,
+  'ncMoveColumnRight': NcMoveColumnRightIcon,
   'ncVerticalAlignTop': NcVerticalAlignTop,
   'ncVerticalAlignCenter': NcVerticalAlignCenter,
   'ncVerticalAlignBottom': NcVerticalAlignBottom,
@@ -1608,8 +1835,10 @@ export const iconMap = {
   'ncImagePlaceholderIcon': h(NcImagePlaceholderIcon, { stroke: 'transparent' }),
   'ncSpanner': NcSpanner,
   'ncScript': NcScript,
+  'ncApp': NcApp,
   'youtube': NcYoutube2Icon,
   'ncEnter': NcEnter,
+  'NcAmazonAws': h(NcAmazonAws, { stroke: 'transparent' }),
   'ncAutoAwesome': h(NcAutoAwesome, { stroke: 'transparent' }),
   'ncPlusAi': h(NcPlusAi, { stroke: 'transparent' }),
   'ncPlusMultiple': NcPlusMultiple,
@@ -1651,8 +1880,18 @@ export const iconMap = {
   'ncLogoBoxLogoColored': h(NcLogoBoxLogoColored, { stroke: 'transparent' }),
   'ncLogoBoxLogo': h(NcLogoBoxLogo, { stroke: 'transparent' }),
   'ncLogoChromeColored': h(NcLogoChromeColored, { stroke: 'transparent' }),
+  // Claude's own mark. ncLogoClaudeAi* are the Anthropic "A" letterform.
+  'ncLogoClaude': NcLogoClaude,
+  'ncLogoClaudeColored': NcLogoClaudeColored,
   'ncLogoClaudeAiColored': h(NcLogoClaudeAiColored, { stroke: 'transparent' }),
   'ncLogoClaudeAi': h(NcLogoClaudeAi, { stroke: 'transparent' }),
+  'ncLogoAzureColored': h(NcLogoAzureColored, { stroke: 'transparent' }),
+  'ncLogoHashicorpVault': h(NcLogoHashicorpVault, { stroke: 'transparent' }),
+  'ncLogoGoogleColored': h(NcLogoGoogleColored, { stroke: 'transparent' }),
+  'ncLogoCyberarkConjur': h(NcLogoCyberarkConjur, { stroke: 'transparent' }),
+  'ncLogoDeepseekColored': h(NcLogoDeepseekColored, { stroke: 'transparent' }),
+  'ncLogoRedis': h(NcLogoRedis, { stroke: 'transparent' }),
+  'ncLogoDiscord': h(NcLogoDiscord, { stroke: 'transparent' }),
   'ncLogoDiscordColored': h(NcLogoDiscordColored, { stroke: 'transparent' }),
   'ncLogoDropboxColored': h(NcLogoDropboxColored, { stroke: 'transparent' }),
   'ncLogoDropbox': h(NcLogoDropbox, { stroke: 'transparent' }),
@@ -1698,6 +1937,12 @@ export const iconMap = {
   'ncLogoOllamaColored': h(NcLogoOllamaColored, { stroke: 'transparent' }),
   'ncLogoOllama': h(NcLogoOllama, { stroke: 'transparent' }),
   'ncLogoOpenAiColored': h(NcLogoOpenAiColored, { stroke: 'transparent' }),
+  'ncLogoCursorColored': h(NcLogoCursorColored, { stroke: 'transparent' }),
+  'ncLogoCursor': h(NcLogoCursor, { stroke: 'transparent' }),
+  'ncLogoClaudeCodeColored': h(NcLogoClaudeCodeColored, { stroke: 'transparent' }),
+  'ncLogoCodexColored': h(NcLogoCodexColored, { stroke: 'transparent' }),
+  'ncLogoCodex': h(NcLogoCodex, { stroke: 'transparent' }),
+  'ncLogoDevinColored': h(NcLogoDevinColored, { stroke: 'transparent' }),
   'ncLogoOpenAi': h(NcLogoOpenAi, { stroke: 'transparent' }),
   'ncLogoOutlookColored': h(NcLogoOutlookColored, { stroke: 'transparent' }),
   'ncLogoOutlook': h(NcLogoOutlook, { stroke: 'transparent' }),
@@ -1761,6 +2006,7 @@ export const iconMap = {
   'ncLogoClickupColored': h(NcLogoClickupColored, { stroke: 'transparent' }),
 
   'ncSendAlt': h(NcSendAlt, { stroke: 'transparent' }),
+  'ncSendHorizontal': NcSendHorizontal,
   'ncStopCircle': h(NcStopCircle, { stroke: 'transparent' }),
   'ncAiPlay': AiPlayIcon,
   'ncPaintRoller': NcPaintRoller,
@@ -1800,9 +2046,23 @@ export const iconMap = {
   'ncChartLine': h(NcChartLine, { stroke: 'transparent' }),
   'ncChartDonut': h(NcChartDonut, { stroke: 'transparent' }),
   'ncChartPie': h(NcChartPie, { stroke: 'transparent' }),
+  'ncGaugeWidget': h(NcGaugeWidget, { stroke: 'transparent' }),
   'ncSun': NcSun,
+  'ncSunMoon': NcSunMoon,
   'ncGraduationCap': NcGraduationCap,
   'ncSupportAgent': h(NcSupportAgent, { stroke: 'transparent' }),
+  'ncBuilding': NcBuilding,
+  'ncRecordCreate': NcRecordCreate,
+  'ncRecordUpdate': NcRecordUpdate,
+  'ncRecordDelete': NcRecordDelete,
+  'ncRecordFind': NcAuditNew,
+  'ncFormResponse': NcFormResponse,
+  'ncIfElse': NcIfElse,
+  'ncRecordEntersView': NcRecordEntersView,
+  'ncExtUrlPreviewEmptyState': h(NcExtUrlPreviewEmptyState, { stroke: 'transparent' }),
+  'ncClipboardType': NcClipboardType,
+  'ncKeyboard': NcKeyboardIcon,
+  'ncRobotArm': NcRobotArm,
 }
 
 export const getMdiIcon = (type: string): any => {
@@ -3967,6 +4227,14 @@ export const searchableMap = {
     icon: NcZapIcon,
     keywords: ['Lightning', 'Electricity', 'Energy', 'Shock', 'Bolt'],
   },
+  ncAgent: {
+    icon: h(NcAgentIcon, { stroke: 'transparent' }),
+    keywords: ['Robot', 'Agent', 'AI', 'Bot', 'Automation'],
+  },
+  ncTable: {
+    icon: h(NcTableIcon, { stroke: 'transparent' }),
+    keywords: ['Table', 'Grid', 'Data', 'Spreadsheet', 'Database'],
+  },
   ncMoreVertical: {
     icon: NcMoreVerticalIcon,
     keywords: ['dots', 'menu', 'vertical', 'ellipsis', 'options'],
@@ -3982,6 +4250,10 @@ export const searchableMap = {
   ncArrowUp: {
     icon: NcArrowUpIcon,
     keywords: ['Up', 'Direction', 'Navigation', 'Ascending', 'Increase'],
+  },
+  ncArrowUpDown: {
+    icon: NcArrowUpDownIcon,
+    keywords: ['Sort', 'Up', 'Down', 'Arrow', 'Reorder', 'Swap'],
   },
   ncBellOff: {
     icon: NcBellOffIcon,
@@ -4002,6 +4274,14 @@ export const searchableMap = {
   ncMapPin: {
     icon: NcMapPinIcon,
     keywords: ['location', 'navigation', 'marker', 'geography', 'pinpoint'],
+  },
+  ncPin: {
+    icon: NcPinIcon,
+    keywords: ['pin', 'attach', 'stick', 'thumbtack', 'pushpin'],
+  },
+  ncPinOff: {
+    icon: NcPinOffIcon,
+    keywords: ['unpin', 'detach', 'remove pin', 'unstick'],
   },
   ncFilter: {
     icon: NcFilterIcon,
@@ -4111,6 +4391,14 @@ export const searchableMap = {
     icon: NcFolderIcon,
     keywords: ['directory', 'file', 'storage', 'organize', 'documents'],
   },
+  ncFolderClosed: {
+    icon: NcFolderClosedIcon,
+    keywords: ['directory', 'file', 'storage', 'organize', 'collapsed'],
+  },
+  ncFolderOpen: {
+    icon: NcFolderOpenIcon,
+    keywords: ['directory', 'file', 'storage', 'organize', 'expanded'],
+  },
   ncUsers: {
     icon: NcUsersIcon,
     keywords: ['people', 'profiles', 'accounts', 'members', 'team'],
@@ -4166,6 +4454,10 @@ export const searchableMap = {
   ncAutoAwesome: {
     icon: h(NcAutoAwesome, { stroke: 'transparent' }),
     keywords: ['Magic', 'ai', 'autoAwesome', 'awesome'],
+  },
+  ncUpgradeSparkle: {
+    icon: h(NcUpgradeSparkleIcon, { stroke: 'transparent' }),
+    keywords: ['upgrade', 'sparkle', 'star', 'premium', 'plus', 'badge'],
   },
   ncHeading1: {
     icon: NcHeading1,
@@ -4359,52 +4651,6 @@ export const searchableMap = {
     icon: h(NcLogoZoho, { stroke: 'transparent' }),
     keywords: ['crm', 'business apps', 'collaboration', 'productivity', 'enterprise'],
   },
-  ncLogoBaserowColored: {
-    icon: h(NcLogoBaserowColored, { stroke: 'transparent' }),
-    keywords: ['baserow', 'nocode', 'database', 'table', 'collaboration', 'open-source'],
-  },
-  ncLogoSoftrColored: {
-    icon: h(NcLogoSoftrColored, { stroke: 'transparent' }),
-    keywords: ['softr', 'nocode', 'website', 'app', 'frontend', 'builder'],
-  },
-  ncLogoNotionColored: {
-    icon: h(NcLogoNotionColored, { stroke: 'transparent' }),
-    keywords: ['notion', 'docs', 'wiki', 'notes', 'productivity', 'database', 'collaboration'],
-  },
-  ncLogoCodaColored: {
-    icon: h(NcLogoCodaColored, { stroke: 'transparent' }),
-    keywords: ['coda', 'docs', 'automation', 'spreadsheet', 'teamwork', 'collaboration'],
-  },
-  ncLogoRetoolColored: {
-    icon: h(NcLogoRetoolColored, { stroke: 'transparent' }),
-    keywords: ['retool', 'internal-tools', 'builder', 'frontend', 'admin', 'dashboard', 'crud'],
-  },
-  ncLogoN8nColored: {
-    icon: h(NcLogoN8nColored, { stroke: 'transparent' }),
-    keywords: ['n8n', 'workflow', 'automation', 'integration', 'open-source', 'pipeline'],
-  },
-  ncLogoZapierColored: {
-    icon: h(NcLogoZapierColored, { stroke: 'transparent' }),
-    keywords: ['zapier', 'automation', 'integration', 'workflow', 'task', 'connect'],
-  },
-  ncLogoMakeColored: {
-    icon: h(NcLogoMakeColored, { stroke: 'transparent' }),
-    keywords: ['make', 'automation', 'workflow', 'integration', 'connect', 'nocode'],
-  },
-  ncLogoCrewAi: {
-    icon: h(NcLogoCrewAi, { stroke: 'transparent' }),
-    keywords: [
-      'crew',
-      'crew.ai',
-      'workflow automation',
-      'AI agents',
-      'team collaboration',
-      'autonomous agents',
-      'ai',
-      'nocode',
-      'integration',
-    ],
-  },
   ncLogoManusIm: {
     icon: h(NcLogoManusIm, { stroke: 'transparent' }),
     keywords: [
@@ -4429,21 +4675,6 @@ export const searchableMap = {
       'machine learning',
       'text generation',
       'open source',
-      'integration',
-    ],
-  },
-  ncLogoReplitAi: {
-    icon: h(NcLogoReplitAi, { stroke: 'transparent' }),
-    keywords: [
-      'replit',
-      'replit.ai',
-      'code',
-      'cloud IDE',
-      'developer tools',
-      'generative AI',
-      'ai coding',
-      'automation',
-      'nocode',
       'integration',
     ],
   },
@@ -4481,22 +4712,6 @@ export const searchableMap = {
     icon: h(NcLogoDockerColored, { stroke: 'transparent' }),
     keywords: ['docker', 'containerization', 'devops', 'cloud', 'infrastructure'],
   },
-  ncLogoHootsuiteColored: {
-    icon: h(NcLogoHootsuiteColored, { stroke: 'transparent' }),
-    keywords: ['hootsuite', 'social', 'marketing', 'automation'],
-  },
-  ncLogoGongColored: {
-    icon: h(NcLogoGongColored, { stroke: 'transparent' }),
-    keywords: ['gong', 'revenue', 'analytics', 'sales'],
-  },
-  ncLogoProductBoardColored: {
-    icon: h(NcLogoProductBoardColored, { stroke: 'transparent' }),
-    keywords: ['productboard', 'roadmap', 'feedback', 'planning'],
-  },
-  ncLogoXeroColored: {
-    icon: h(NcLogoXeroColored, { stroke: 'transparent' }),
-    keywords: ['xero', 'accounting', 'finance', 'invoicing'],
-  },
   ncLogoSketchColored: {
     icon: h(NcLogoSketchColored, { stroke: 'transparent' }),
     keywords: ['sketch', 'design', 'ui', 'prototype'],
@@ -4508,10 +4723,6 @@ export const searchableMap = {
   ncLogoPowerLogoColored: {
     icon: h(NcLogoPowerLogoColored, { stroke: 'transparent' }),
     keywords: ['power', 'design', 'logo', 'branding'],
-  },
-  ncLogoClickupColored: {
-    icon: h(NcLogoClickupColored, { stroke: 'transparent' }),
-    keywords: ['clickup', 'tasks', 'collaboration', 'productivity'],
   },
 
   ncBaseOutline: {
@@ -4574,6 +4785,10 @@ export const searchableMap = {
     icon: NcSun,
     keywords: ['sun', 'sunny', 'weather', 'light', 'day', 'morning', 'summer', 'warm', 'warmth'],
   },
+  ncSunMoon: {
+    icon: NcSunMoon,
+    keywords: ['sun', 'moon', 'dark', 'light', 'theme', 'auto theme', 'system theme', 'appearance'],
+  },
   ncGraduationCap: {
     icon: NcGraduationCap,
     keywords: ['graduation', 'cap', 'school', 'education', 'academic'],
@@ -4581,6 +4796,18 @@ export const searchableMap = {
   ncSupportAgent: {
     icon: h(NcSupportAgent, { stroke: 'transparent' }),
     keywords: ['support', 'agent', 'help', 'customer', 'service'],
+  },
+  ncBuilding: {
+    icon: NcBuilding,
+    keywords: ['building', 'office', 'building-outline'],
+  },
+  ncClipboardType: {
+    icon: NcClipboardType,
+    keywords: ['clipboard', 'type', 'copy', 'paste'],
+  },
+  ncKeyboard: {
+    icon: NcKeyboardIcon,
+    keywords: ['keyboard', 'type', 'input', 'keys', 'shortcut'],
   },
 }
 
@@ -4610,3 +4837,11 @@ export const searchIcons = (searchTerm: string) => {
 }
 
 export type IconMapKey = keyof typeof iconMap
+
+/**
+ * Narrow a persisted icon name (e.g. `base.meta.icon`) to a renderable `iconMap`
+ * key. Returns `undefined` for unset or stale names so callers can fall back.
+ */
+export function resolveIconMapKey(icon?: string): IconMapKey | undefined {
+  return icon && icon in iconMap ? (icon as IconMapKey) : undefined
+}

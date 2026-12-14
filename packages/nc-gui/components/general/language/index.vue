@@ -1,5 +1,6 @@
 <script lang="ts" setup>
 import { setI18nLanguage } from '~/plugins/a.i18n'
+import { Language } from '#imports'
 
 const props = defineProps<{
   button?: boolean
@@ -43,7 +44,7 @@ const isDropdownOpen = ref(false)
     <NcButton
       v-if="props.button"
       :class="{
-        '!border-brand-500 !shadow-selected': isDropdownOpen,
+        '!border-nc-border-brand !shadow-selected': isDropdownOpen,
       }"
       type="secondary"
       size="small"

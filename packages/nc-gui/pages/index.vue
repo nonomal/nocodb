@@ -1,4 +1,5 @@
 <script lang="ts" setup>
+const { t } = useI18n()
 definePageMeta({
   hideHeader: true,
   hasSidebar: true,
@@ -6,11 +7,13 @@ definePageMeta({
 
 const { showOnboardingFlow } = useOnboardingFlow()
 
-const { isSharedBase, isSharedErd } = storeToRefs(useBase())
-
 const basesStore = useBases()
 
-const { populateWorkspace } = useWorkspace()
+const workspaceStore = useWorkspace()
+
+const { populateWorkspace } = workspaceStore
+
+const { activeWorkspaceId } = storeToRefs(workspaceStore)
 
 const { signedIn } = useGlobal()
 
@@ -22,21 +25,58 @@ const route = router.currentRoute
 
 const { basesList } = storeToRefs(basesStore)
 
-const autoNavigateToProject = async () => {
+const isHomeSidebarRoute = computed(() => {
+  return isWsHomeRoute(route.value)
+})
+
+// Workspace settings is a full page with its own sidebar, like the account page.
+const isWsSettingsRoute = computed(() => !!wsSettingsSlugFromRoute(route.value))
+
+const { hideMiniSidebar } = storeToRefs(useSidebarStore())
+
+const wsHomeSearchQuery = useState<string>('ws-home-search', () => '')
+
+watch(
+  isHomeSidebarRoute,
+  (val) => {
+    hideMiniSidebar.value = val
+    if (val) {
+      wsHomeSearchQuery.value = ''
+    }
+  },
+  { immediate: true },
+)
+
+const autoNavigateToWorkspace = async () => {
   const routeName = route.value.name as string
-  if (routeName !== 'index-typeOrId' && routeName !== 'index') {
+
+  // Don't auto-navigate when already on a workspace page
+  if (routeName.startsWith('index-typeOrId')) {
     return
   }
 
-  const lastVisitedBase = ncLastVisitedBase().get()
+  if (routeName !== 'index') {
+    return
+  }
 
-  const firstBase = lastVisitedBase
-    ? basesStore.basesList.find((b) => b.id === lastVisitedBase) ?? basesStore.basesList[0]
-    : basesStore.basesList[0]
+  const wsId = activeWorkspaceId.value
 
-  if (!firstBase?.id) return
+  // Try to navigate into last visited base (backward compat)
+  if (wsId && basesList.value?.length) {
+    const lastVisitedBase = ncLastVisitedBase().get()
 
-  await basesStore.navigateToProject({ baseId: firstBase.id!, query: extractAiBaseCreateQueryParams(route.value.query) })
+    const firstBase = lastVisitedBase ? basesList.value.find((b) => b.id === lastVisitedBase) : undefined
+
+    if (firstBase?.id) {
+      await basesStore.navigateToProject({ baseId: firstBase.id! })
+      return
+    }
+  }
+
+  // No bases — navigate to workspace home
+  if (wsId) {
+    await navigateTo(`/${wsId}`)
+  }
 }
 
 const isSharedView = computed(() => {
@@ -62,22 +102,26 @@ async function handleRouteTypeIdChange() {
     return
   }
 
-  // avoid loading bases for shared base
-  if (route.value.params.typeOrId === 'base') {
+  try {
+    // avoid loading bases for shared base
+    if (route.value.params.typeOrId === 'base') {
+      await populateWorkspace()
+      return
+    }
+
+    if (!signedIn.value) {
+      navigateTo('/signIn')
+      return
+    }
+
+    // Load bases
     await populateWorkspace()
-    return
-  }
 
-  if (!signedIn.value) {
-    navigateTo('/signIn')
-    return
-  }
-
-  // Load bases
-  await populateWorkspace()
-
-  if (!route.value.params.baseId && basesList.value.length > 0) {
-    await autoNavigateToProject()
+    if (!route.value.params.baseId) {
+      await autoNavigateToWorkspace()
+    }
+  } catch (e: any) {
+    console.error(e)
   }
 }
 
@@ -92,23 +136,13 @@ onMounted(() => {
   handleRouteTypeIdChange().then(() => {
     if (sharedBaseId.value) {
       if (!isUIAllowed('baseDuplicate')) {
-        message.error('You are not allowed to create base')
+        message.error(t('msg.error.notAllowedToCreateBase'))
         return
       }
       isDuplicateDlgOpen.value = true
     }
   })
 })
-
-watch(
-  [() => isSharedFormView.value, () => isSharedView.value, () => isSharedBase.value, () => isSharedErd.value],
-  (arr) => {
-    addConfirmPageLeavingRedirectToWindow(!arr.some(Boolean))
-  },
-  {
-    immediate: true,
-  },
-)
 </script>
 
 <template>
@@ -122,12 +156,24 @@ watch(
     <NuxtLayout v-else-if="isSharedView" name="shared-view">
       <NuxtPage />
     </NuxtLayout>
+    <NuxtLayout v-else-if="isWsSettingsRoute" name="empty">
+      <NuxtPage :transition="false" />
+    </NuxtLayout>
     <NuxtLayout v-else name="dashboard">
       <template #sidebar>
-        <DashboardSidebar />
+        <DashboardHomeSidebar v-if="isHomeSidebarRoute" />
+        <DashboardSidebar v-else />
       </template>
       <template #content>
-        <NuxtPage />
+        <!-- Workspace home: stable header + tabs + dynamic page content -->
+        <div v-if="isHomeSidebarRoute" class="flex flex-col h-full w-full" :style="{ '--topbar-height': '3.5rem' }">
+          <WorkspaceViewTopbar />
+          <div class="flex-1 overflow-auto">
+            <NuxtPage :transition="false" />
+          </div>
+        </div>
+        <!-- Non-workspace routes: render page directly -->
+        <NuxtPage v-else :transition="false" />
       </template>
     </NuxtLayout>
     <DlgSharedBaseDuplicate v-if="isUIAllowed('baseDuplicate')" v-model="isDuplicateDlgOpen" />

@@ -1,4 +1,5 @@
 import {
+  AbuseReportResourceType,
   type BaseType,
   type CalendarType,
   ExportTypes,
@@ -44,6 +45,10 @@ export function useSharedView() {
     () => undefined,
   )
 
+  const sharedPageTitle = useState<SharedPageTitle | undefined>('sharedPageTitle', () => undefined)
+
+  const abuseReportTarget = useAbuseReportTarget()
+
   const sorts = ref<SortType[]>([])
 
   const password = useState<string | undefined>('password', () => undefined)
@@ -75,6 +80,7 @@ export function useSharedView() {
   const { setMeta } = useMetas()
 
   const loadSharedView = async (viewId: string, localPassword: string | undefined = undefined) => {
+    abuseReportTarget.value = undefined
     const viewMeta: Record<string, any> = await $api.public.sharedViewMetaGet(viewId, {
       headers: {
         'xc-password': localPassword ?? password.value,
@@ -94,6 +100,12 @@ export function useSharedView() {
 
     if (localPassword) password.value = localPassword
     sharedView.value = { title: '', ...viewMeta } as ViewType
+
+    abuseReportTarget.value = {
+      resourceType: AbuseReportResourceType.SHARED_VIEW,
+      identifier: viewId,
+      password: password.value,
+    }
     meta.value = { ...viewMeta.model }
 
     if (parseProp(viewMeta.meta)?.language) {
@@ -102,27 +114,18 @@ export function useSharedView() {
 
     let order = 1
 
-    // Required for Calendar View
-    const rangeFields: Array<string> = []
-    if ((sharedView.value?.view as CalendarType)?.calendar_range?.length) {
-      for (const range of (sharedView.value?.view as CalendarType)?.calendar_range ?? []) {
-        if (range.fk_from_column_id) {
-          rangeFields.push(range.fk_from_column_id)
-        }
-        if ((range as any).fk_to_column_id) {
-          rangeFields.push((range as any).fk_to_column_id)
-        }
-      }
-    }
-
     if (meta.value) {
-      meta.value.columns = [...viewMeta.model.columns]
-        .filter((c) => c.show || rangeFields.includes(c.id) || (sharedView.value?.type === ViewTypes.GRID && c?.group_by))
-        .map((c) => ({ ...c, order: order++ }))
-        .sort((a, b) => a.order - b.order)
+      meta.value.columns = [...viewMeta.model.columns].map((c) => ({ ...c, order: order++ })).sort((a, b) => a.order - b.order)
     }
 
-    await setMeta(viewMeta.model)
+    // A self-linking table is also in relatedMetas, trimmed to pk/pv + lookup/rollup
+    // targets — merge it in so neither copy's columns are lost. #10931
+    const relatedMetas = { ...viewMeta.relatedMetas }
+    const model = viewMeta.model
+    if (model?.id) {
+      await setMeta(mergeProjectedMetaColumns(model, relatedMetas[model.id]))
+      delete relatedMetas[model.id]
+    }
 
     // if base is not defined then set it with an object containing source
     if (!base.value?.sources)
@@ -137,8 +140,10 @@ export function useSharedView() {
         ],
       })
 
-    const relatedMetas = { ...viewMeta.relatedMetas }
-    Object.keys(relatedMetas).forEach((key) => setMeta(relatedMetas[key]))
+    // setMeta needs base_id for the composite key: default it to the view's base
+    Object.keys(relatedMetas).forEach((key) =>
+      setMeta({ ...relatedMetas[key], base_id: relatedMetas[key]?.base_id || viewMeta.base_id }),
+    )
 
     if (viewMeta.users) {
       basesUser.value.set(viewMeta.base_id, viewMeta.users)
@@ -156,6 +161,7 @@ export function useSharedView() {
       nested?: any
       offset?: number
       limit?: number
+      whereTz?: string
     },
     opts?: {
       isGroupBy?: boolean
@@ -170,10 +176,13 @@ export function useSharedView() {
 
     if (!param.offset) {
       const page = paginationData.value.page || 1
+      // For grouped loads, honor an explicit `param.limit` when the caller asks
+      // for a specific size (e.g. Gantt/Timeline load the whole group via
+      // pageSize=count) — otherwise fall back to the default group-by record limit.
       const pageSize = opts?.isInfiniteScroll
         ? param.limit
         : opts?.isGroupBy
-        ? appInfo.value.defaultGroupByLimit?.limitRecord || 10
+        ? param.limit ?? (appInfo.value.defaultGroupByLimit?.limitRecord || 10)
         : paginationData.value.pageSize || appInfoDefaultLimit
       param.offset = (page - 1) * pageSize
       param.limit = sharedView.value?.type === ViewTypes.MAP ? 1000 : pageSize
@@ -205,6 +214,7 @@ export function useSharedView() {
     fields?: any[]
     sort?: any[]
     where?: string
+    whereTz?: string
     /** Query params for nested data */
     nested?: any
     offset?: number
@@ -304,29 +314,11 @@ export function useSharedView() {
   ) => {
     if (!sharedView.value) return {}
 
-    return await $api.public.dataTableBulkDataList(sharedView.value.uuid!, bulkFilterList, {
-      ...param,
-    } as any)
-  }
-
-  const fetchBulkGroupData = async (
-    param: {
-      filtersArr?: FilterType[]
-      where?: string
-    },
-    bulkFilterList: Array<{
-      where: string
-      alias: string
-    }>,
-  ) => {
-    if (!sharedView.value) return {}
-
-    return await $api.public.dataTableBulkGroup(
+    return await $api.public.dataTableBulkDataList(
       sharedView.value.uuid!,
       bulkFilterList,
       {
         ...param,
-        filterArrJson: stringifyFilterOrSortArr(param.filtersArr ?? nestedFilters.value),
       } as any,
       {
         headers: {
@@ -386,7 +378,12 @@ export function useSharedView() {
 
   const fetchSharedViewGroupedData = async (
     columnId: string,
-    { sortsArr, filtersArr, include_row_color }: { sortsArr: SortType[]; filtersArr: FilterType[]; include_row_color?: boolean },
+    {
+      sortsArr,
+      filtersArr,
+      include_row_color,
+      where,
+    }: { sortsArr: SortType[]; filtersArr: FilterType[]; include_row_color?: boolean; where?: string },
   ) => {
     if (!sharedView.value) return
 
@@ -401,6 +398,7 @@ export function useSharedView() {
         filterArrJson: stringifyFilterOrSortArr(filtersArr ?? nestedFilters.value),
         sortArrJson: stringifyFilterOrSortArr(sortsArr ?? sorts.value),
         include_row_color,
+        where,
       } as any,
       {
         headers: {
@@ -454,6 +452,10 @@ export function useSharedView() {
   }
 
   const triggerNotFound = () => {
+    const isNcNotFoundQueryExists = router.currentRoute.value.query.ncNotFound === 'true'
+
+    if (isNcNotFoundQueryExists) return
+
     const currentQuery = { ...router.currentRoute.value.query, ncNotFound: 'true' }
 
     router.push({
@@ -464,6 +466,7 @@ export function useSharedView() {
 
   return {
     sharedView,
+    sharedPageTitle,
     loadSharedView,
     meta,
     nestedFilters,
@@ -474,7 +477,6 @@ export function useSharedView() {
     fetchAggregatedData,
     fetchBulkAggregatedData,
     fetchSharedViewAttachment,
-    fetchBulkGroupData,
     fetchBulkListData,
     paginationData,
     sorts,

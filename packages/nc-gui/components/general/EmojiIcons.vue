@@ -42,7 +42,7 @@ const selectIcon = (icon?: string) => {
           v-model="search"
           data-testid="nc-emoji-filter"
           class="p-1 text-xs border-1 w-full overflow-y-auto"
-          placeholder="Search"
+          :placeholder="$t('general.search')"
           @input="toIndex = 60"
         />
       </div>
@@ -57,9 +57,12 @@ const selectIcon = (icon?: string) => {
     </div>
     <div v-if="props.showReset" class="m-1">
       <a-divider class="!my-2 w-full" />
-      <div class="p-1 mt-1 cursor-pointer text-xs inline-block border-gray-200 border-1 rounded" @click="selectIcon()">
+      <div
+        class="p-1 mt-1 cursor-pointer text-xs inline-block border-nc-border-gray-medium border-1 rounded"
+        @click="selectIcon()"
+      >
         <PhXCircleLight class="text-sm" />
-        Reset Icon
+        {{ $t('labels.resetIcon') }}
       </div>
     </div>
   </div>

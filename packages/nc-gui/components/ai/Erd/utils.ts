@@ -70,9 +70,7 @@ interface Relation {
 export function useErdElements(schema: MaybeRef<AiBaseSchema>, props: MaybeRef<AiERDConfig>) {
   const elements = ref<Elements<AiNodeData | AiEdgeData>>([])
 
-  const colorScale = d3ScaleLinear<string>()
-    .domain([0, 2])
-    .range([themeV2Colors['royal-blue'].DEFAULT, themeV2Colors.pink['500']])
+  const colorScale = d3ScaleLinear<string>().domain([0, 2]).range([themeV3Colors.brand['500'], themeV3Colors.pink['500']])
 
   const dagreGraph = new dagre.graphlib.Graph()
   dagreGraph.setDefaultEdgeLabel(() => ({}))
@@ -110,10 +108,13 @@ export function useErdElements(schema: MaybeRef<AiBaseSchema>, props: MaybeRef<A
   })
 
   function edgeLabel({ type, source, target, childColId, parentColId }: Relation) {
-    const typeLabel = {
+    const typeLabel: Record<string, string> = {
       [RelationTypes.HAS_MANY]: 'has many',
       [RelationTypes.MANY_TO_MANY]: 'many to many',
       [RelationTypes.ONE_TO_ONE]: 'one to one',
+      [RelationTypes.ONE_TO_MANY]: 'one to many',
+      [RelationTypes.MANY_TO_ONE]: 'many to one',
+      [RelationTypes.BELONGS_TO]: 'belongs to',
     }
 
     return [
@@ -273,7 +274,7 @@ export function useErdElements(schema: MaybeRef<AiBaseSchema>, props: MaybeRef<A
             x: nodeWithPosition.x + centerOffsetX,
             y: nodeWithPosition.y + centerOffsetY,
           }
-          el.class = ['rounded-lg border-1 border-gray-200 shadow-lg'].join(' ')
+          el.class = [erdNodeClassNames.node].join(' ')
           el.data.color = color
 
           el.style = (n) => {

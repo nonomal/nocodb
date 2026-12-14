@@ -90,22 +90,25 @@ export class FiltersController {
   async filterGet(
     @TenantContext() context: NcContext,
     @Param('filterId') filterId: string,
+    @Req() req: NcRequest,
   ) {
-    return await this.filtersService.filterGet(context, { filterId });
+    return await this.filtersService.filterGet(context, { filterId, req });
   }
 
   @Get([
     '/api/v1/db/meta/filters/:filterParentId/children',
     '/api/v2/meta/filters/:filterParentId/children',
   ])
-  @Acl('filterChildrenRead')
-  async filterChildrenRead(
+  @Acl('filterChildrenList')
+  async filterChildrenList(
     @TenantContext() context: NcContext,
     @Param('filterParentId') filterParentId: string,
+    @Req() req: NcRequest,
   ) {
     return new PagedResponseImpl(
       await this.filtersService.filterChildrenList(context, {
         filterId: filterParentId,
+        req,
       }),
     );
   }

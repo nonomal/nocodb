@@ -1,4 +1,9 @@
-import { ProjectRoles } from 'nocodb-sdk';
+import {
+  IconType,
+  NOCO_SERVICE_USERS,
+  ProjectRoles,
+  WorkspaceUserRoles,
+} from 'nocodb-sdk';
 import { Logger } from '@nestjs/common';
 import type { BaseType } from 'nocodb-sdk';
 import type User from '~/models/User';
@@ -65,6 +70,7 @@ export default class BaseUser {
 
     for (const fk of uniqueFks) {
       await NocoCache.deepDel(
+        context,
         `${CacheScope.BASE_USER}:${fk}:list`,
         CacheDelDirection.PARENT_TO_CHILD,
       );
@@ -72,11 +78,13 @@ export default class BaseUser {
 
     for (const d of bulkData) {
       await NocoCache.set(
+        context,
         `${CacheScope.BASE_USER}:${d.base_id}:${d.fk_user_id}`,
         d,
       );
 
       await NocoCache.appendToList(
+        context,
         CacheScope.BASE_USER,
         [d.base_id],
         `${CacheScope.BASE_USER}:${d.base_id}:${d.fk_user_id}`,
@@ -111,19 +119,28 @@ export default class BaseUser {
       true,
     );
 
-    const res = await this.get(context, base_id, fk_user_id, ncMeta);
-
-    await NocoCache.appendToList(
-      CacheScope.BASE_USER,
-      [base_id],
-      `${CacheScope.BASE_USER}:${base_id}:${fk_user_id}`,
+    // delete list to fetch updated list next time
+    await NocoCache.deepDel(
+      context,
+      `${CacheScope.BASE_USER}:${base_id}:list`,
+      CacheDelDirection.PARENT_TO_CHILD,
     );
 
     cleanCommandPaletteCacheForUser(fk_user_id).catch(() => {
       logger.error('Error cleaning command palette cache');
     });
 
-    return res;
+    return this.get(context, base_id, fk_user_id, ncMeta).then(
+      async (baseUser) => {
+        await NocoCache.appendToList(
+          context,
+          CacheScope.BASE_USER,
+          [base_id],
+          `${CacheScope.BASE_USER}:${base_id}:${fk_user_id}`,
+        );
+        return baseUser;
+      },
+    );
   }
 
   // public static async update(id, user: Partial<BaseUser>, ncMeta = Noco.ncMeta) {
@@ -139,6 +156,7 @@ export default class BaseUser {
       baseId &&
       userId &&
       (await NocoCache.get(
+        context,
         `${CacheScope.BASE_USER}:${baseId}:${userId}`,
         CacheGetType.TYPE_OBJECT,
       ));
@@ -155,7 +173,22 @@ export default class BaseUser {
           `${MetaTable.USERS}.meta`,
           `${MetaTable.PROJECT_USERS}.base_id`,
           `${MetaTable.PROJECT_USERS}.roles as roles`,
+          `${MetaTable.WORKSPACE_USER}.roles as workspace_roles`,
         );
+
+      if (context.workspace_id) {
+        queryBuilder.innerJoin(MetaTable.WORKSPACE_USER, function () {
+          this.on(
+            `${MetaTable.WORKSPACE_USER}.fk_user_id`,
+            '=',
+            `${MetaTable.USERS}.id`,
+          ).andOn(
+            `${MetaTable.WORKSPACE_USER}.fk_workspace_id`,
+            '=',
+            ncMeta.knex.raw('?', [context.workspace_id]),
+          );
+        });
+      }
 
       queryBuilder.leftJoin(MetaTable.PROJECT_USERS, function () {
         this.on(
@@ -177,6 +210,7 @@ export default class BaseUser {
         baseUser.meta = parseMetaProp(baseUser);
 
         await NocoCache.set(
+          context,
           `${CacheScope.BASE_USER}:${baseId}:${userId}`,
           baseUser,
         );
@@ -200,7 +234,6 @@ export default class BaseUser {
       strict_in_record = false,
       // eslint-disable-next-line @typescript-eslint/no-unused-vars
       include_ws_deleted = true,
-      // eslint-disable-next-line @typescript-eslint/no-unused-vars
       include_internal_user = false,
       user_ids,
     }: {
@@ -210,10 +243,14 @@ export default class BaseUser {
       include_ws_deleted?: boolean;
       include_internal_user?: boolean;
       user_ids?: string[];
+      include_team_users?: boolean;
+      include_agents?: boolean;
     },
     ncMeta = Noco.ncMeta,
   ): Promise<(Partial<User> & BaseUser & { deleted?: boolean })[]> {
-    const cachedList = await NocoCache.getList(CacheScope.BASE_USER, [base_id]);
+    const cachedList = await NocoCache.getList(context, CacheScope.BASE_USER, [
+      base_id,
+    ]);
     let { list: baseUsers } = cachedList;
     const { isNoneList } = cachedList;
 
@@ -232,20 +269,38 @@ export default class BaseUser {
           `${MetaTable.USERS}.meta`,
           `${MetaTable.PROJECT_USERS}.base_id`,
           `${MetaTable.PROJECT_USERS}.roles as roles`,
+          `${MetaTable.WORKSPACE_USER}.roles as workspace_roles`,
         );
 
       const joinClause = strict_in_record ? 'innerJoin' : 'leftJoin';
-      queryBuilder[joinClause](MetaTable.PROJECT_USERS, function () {
-        this.on(
-          `${MetaTable.PROJECT_USERS}.fk_user_id`,
-          '=',
-          `${MetaTable.USERS}.id`,
-        ).andOn(
-          `${MetaTable.PROJECT_USERS}.base_id`,
-          '=',
-          ncMeta.knex.raw('?', [base_id]),
-        );
-      });
+      queryBuilder
+        .innerJoin(MetaTable.WORKSPACE_USER, function () {
+          this.on(
+            `${MetaTable.WORKSPACE_USER}.fk_user_id`,
+            '=',
+            `${MetaTable.USERS}.id`,
+          ).andOn(
+            `${MetaTable.WORKSPACE_USER}.fk_workspace_id`,
+            '=',
+            ncMeta.knex.raw('?', [context.workspace_id]),
+          );
+        })
+        [joinClause](MetaTable.PROJECT_USERS, function () {
+          this.on(
+            `${MetaTable.PROJECT_USERS}.fk_user_id`,
+            '=',
+            `${MetaTable.USERS}.id`,
+          ).andOn(
+            `${MetaTable.PROJECT_USERS}.base_id`,
+            '=',
+            ncMeta.knex.raw('?', [base_id]),
+          );
+        });
+
+      // No is_deleted filter here — soft-deleted users are excluded at the
+      // workspace level (WorkspaceUser.softDeleteByUser removes memberships).
+      // This list intentionally includes them so user fields (created_by,
+      // last_modified_by) can still render historical "Anonymous" entries.
 
       baseUsers = await queryBuilder;
 
@@ -259,11 +314,35 @@ export default class BaseUser {
       });
 
       if (!strict_in_record) {
-        await NocoCache.setList(CacheScope.BASE_USER, [base_id], baseUsers, [
-          'base_id',
-          'id',
-        ]);
+        await NocoCache.setList(
+          context,
+          CacheScope.BASE_USER,
+          [base_id],
+          baseUsers,
+          ['base_id', 'id'],
+        );
       }
+    }
+
+    // Mirror the EE override (src/ee/models/BaseUser.ts): append service users
+    // (ANONYMOUS_USER, SYSTEM_USER, AUTOMATION_USER, …) when the caller opts
+    // in. These IDs are SDK-defined constants that never live in nc_users /
+    // nc_workspace_user, so without this any caller validating a value against
+    // the returned list — e.g. the User/CreatedBy/LastModifiedBy field
+    // validator in `BaseModelSqlv2` — would 422 on system-stamped actors like
+    // `usranonymous` from public shared-form submissions.
+    //
+    // Marked `deleted: true` so they don't appear in user-pickers / member
+    // lists that filter `!deleted`, but they DO satisfy reference lookups by id.
+    if (include_internal_user) {
+      baseUsers.push(
+        ...Object.values(NOCO_SERVICE_USERS).map((u: any) => ({
+          ...u,
+          deleted: true,
+          // NocoDB brand mark as avatar (matches the filter dropdown options)
+          meta: { icon: 'nocodb1', iconType: IconType.ICON },
+        })),
+      );
     }
 
     if (user_ids) {
@@ -337,9 +416,13 @@ export default class BaseUser {
       },
     );
 
-    await NocoCache.update(`${CacheScope.BASE_USER}:${baseId}:${userId}`, {
-      roles,
-    });
+    await NocoCache.update(
+      context,
+      `${CacheScope.BASE_USER}:${baseId}:${userId}`,
+      {
+        roles,
+      },
+    );
 
     cleanCommandPaletteCacheForUser(userId).catch(() => {
       logger.error('Error cleaning command palette cache');
@@ -370,6 +453,7 @@ export default class BaseUser {
     );
 
     await NocoCache.update(
+      context,
       `${CacheScope.BASE_USER}:${baseId}:${userId}`,
       updateObj,
     );
@@ -394,17 +478,21 @@ export default class BaseUser {
       },
     );
 
-    // delete list cache to refresh list
+    // delete individual cache and remove from parent list
     await NocoCache.deepDel(
-      `${CacheScope.BASE_USER}:${baseId}:list`,
-      CacheDelDirection.PARENT_TO_CHILD,
+      context,
+      `${CacheScope.BASE_USER}:${baseId}:${userId}`,
+      CacheDelDirection.CHILD_TO_PARENT,
     );
 
     cleanCommandPaletteCacheForUser(userId).catch(() => {
       logger.error('Error cleaning command palette cache');
     });
 
-    await MCPToken.bulkDelete({ fk_user_id: userId }, ncMeta);
+    // Scoped to this base: `bulkDelete` runs at ROOT and matches only the
+    // props given, so `fk_user_id` alone would revoke the user's tokens in
+    // every other base and workspace too.
+    await MCPToken.bulkDelete({ fk_user_id: userId, base_id: baseId }, ncMeta);
     return response;
   }
 
@@ -421,51 +509,114 @@ export default class BaseUser {
 
   static async getProjectsList(
     userId: string,
-    params: any,
+    params: {
+      workspaceId?: string;
+      starred?: boolean;
+      shared?: boolean;
+      recent?: boolean;
+      type?: string;
+    },
     ncMeta = Noco.ncMeta,
   ): Promise<BaseType[]> {
+    const workspaceId = params.workspaceId;
+
     // TODO implement CacheScope.USER_BASE
     const qb = ncMeta
       .knex(MetaTable.PROJECT)
-      .select(`${MetaTable.PROJECT}.id`)
-      .select(`${MetaTable.PROJECT}.title`)
-      .select(`${MetaTable.PROJECT}.prefix`)
-      .select(`${MetaTable.PROJECT}.status`)
-      .select(`${MetaTable.PROJECT}.description`)
-      .select(`${MetaTable.PROJECT}.meta`)
-      .select(`${MetaTable.PROJECT}.order`)
-      .select(`${MetaTable.PROJECT}.color`)
-      .select(`${MetaTable.PROJECT}.is_meta`)
-      .select(`${MetaTable.PROJECT}.created_at`)
-      .select(`${MetaTable.PROJECT}.updated_at`)
+      .select(`${MetaTable.PROJECT}.*`)
       .select(`${MetaTable.PROJECT_USERS}.starred`)
       .select(`${MetaTable.PROJECT_USERS}.roles as project_role`)
-      .select(`${MetaTable.PROJECT_USERS}.updated_at as last_accessed`)
-      .leftJoin(MetaTable.PROJECT_USERS, function () {
-        this.on(
-          `${MetaTable.PROJECT_USERS}.base_id`,
-          `${MetaTable.PROJECT}.id`,
-        );
-        this.andOn(
-          `${MetaTable.PROJECT_USERS}.fk_user_id`,
-          ncMeta.knex.raw('?', [userId]),
-        );
-      })
-      .where(
+      .select(`${MetaTable.PROJECT_USERS}.updated_at as last_accessed`);
+
+    // If workspaceId is provided, also select workspace_role for inheritance
+    if (workspaceId) {
+      qb.select(`${MetaTable.WORKSPACE_USER}.roles as workspace_role`).leftJoin(
+        MetaTable.WORKSPACE_USER,
+        function () {
+          this.on(
+            `${MetaTable.WORKSPACE_USER}.fk_user_id`,
+            ncMeta.knex.raw('?', [userId]),
+          ).andOn(
+            `${MetaTable.WORKSPACE_USER}.fk_workspace_id`,
+            ncMeta.knex.raw('?', [workspaceId]),
+          );
+        },
+      );
+    }
+
+    qb.leftJoin(MetaTable.PROJECT_USERS, function () {
+      this.on(`${MetaTable.PROJECT_USERS}.base_id`, `${MetaTable.PROJECT}.id`);
+      this.andOn(
         `${MetaTable.PROJECT_USERS}.fk_user_id`,
         ncMeta.knex.raw('?', [userId]),
-      )
+      );
+    })
       .where(function () {
         this.where(`${MetaTable.PROJECT}.deleted`, false).orWhereNull(
           `${MetaTable.PROJECT}.deleted`,
         );
       })
-      .where(function () {
-        this.whereNull(`${MetaTable.PROJECT_USERS}.roles`).orWhereNot(
+      .whereNot(`${MetaTable.PROJECT}.deleted`, true);
+
+    if (workspaceId) {
+      // Scope to workspace
+      qb.where(`${MetaTable.PROJECT}.fk_workspace_id`, workspaceId);
+
+      // Include bases where user has access via:
+      // 1. Explicit base role (not NO_ACCESS, not INHERIT, not APP_USER)
+      // 2. OR base role is null/INHERIT and workspace role grants access
+      qb.where(function () {
+        this.where(function () {
+          // Priority 1: explicit base role that is not NO_ACCESS and not INHERIT
+          // (APP_USER hides the base like NO_ACCESS — app access only)
+          this.whereNotNull(`${MetaTable.PROJECT_USERS}.roles`)
+            .andWhere(
+              `${MetaTable.PROJECT_USERS}.roles`,
+              '!=',
+              ProjectRoles.NO_ACCESS,
+            )
+            .andWhere(
+              `${MetaTable.PROJECT_USERS}.roles`,
+              '!=',
+              ProjectRoles.APP_USER,
+            )
+            .andWhere(
+              `${MetaTable.PROJECT_USERS}.roles`,
+              '!=',
+              ProjectRoles.INHERIT,
+            )
+            .andWhere(`${MetaTable.PROJECT_USERS}.roles`, '!=', 'inherit');
+        }).orWhere(function () {
+          // Priority 2: no explicit base role (or INHERIT) — fall through to workspace role
+          this.where(function () {
+            this.whereNull(`${MetaTable.PROJECT_USERS}.roles`)
+              .orWhere(
+                `${MetaTable.PROJECT_USERS}.roles`,
+                '=',
+                ProjectRoles.INHERIT,
+              )
+              .orWhere(`${MetaTable.PROJECT_USERS}.roles`, '=', 'inherit');
+          })
+            .whereNotNull(`${MetaTable.WORKSPACE_USER}.roles`)
+            .andWhere(
+              `${MetaTable.WORKSPACE_USER}.roles`,
+              '!=',
+              WorkspaceUserRoles.NO_ACCESS,
+            );
+        });
+      });
+    } else {
+      // Legacy behavior: require explicit PROJECT_USERS entry
+      qb.where(
+        `${MetaTable.PROJECT_USERS}.fk_user_id`,
+        ncMeta.knex.raw('?', [userId]),
+      ).where(function () {
+        this.whereNull(`${MetaTable.PROJECT_USERS}.roles`).orWhereNotIn(
           `${MetaTable.PROJECT_USERS}.roles`,
-          ProjectRoles.NO_ACCESS,
+          [ProjectRoles.NO_ACCESS, ProjectRoles.APP_USER],
         );
       });
+    }
 
     // filter starred bases
     if (params.starred) {
@@ -488,8 +639,6 @@ export default class BaseUser {
     if (params.recent) {
       qb.orderBy(`${MetaTable.PROJECT_USERS}.updated_at`, 'desc');
     }
-
-    qb.whereNot(`${MetaTable.PROJECT}.deleted`, true);
 
     const baseList = await qb;
 

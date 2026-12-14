@@ -2,7 +2,7 @@ import { PermissionEntity, PermissionKey, ViewTypes } from 'nocodb-sdk'
 import axios from 'axios'
 import type { Api, ColumnType, FormColumnType, FormType, GalleryType, PaginatedType, TableType, ViewType } from 'nocodb-sdk'
 import type { ComputedRef, Ref } from 'vue'
-import { NavigateDir } from '#imports'
+import { NavigateDir } from '~/lib/enums'
 
 const formatData = (list: Record<string, any>[]) =>
   list.map((row) => ({
@@ -49,6 +49,10 @@ export function useViewData(
 
   const formViewData = ref<FormType>()
 
+  // Last form payload known to be on the server, per form view. A save identical to it is skipped:
+  // it changes nothing, but would still land on the undo stack above the user's real last action.
+  const persistedFormPayloads = new Map<string, Record<string, any>>()
+
   const formattedData = ref<Row[]>([])
 
   const excludePageInfo = ref(false)
@@ -57,9 +61,11 @@ export function useViewData(
 
   const { base } = storeToRefs(useBase())
 
-  const { sharedView, fetchSharedViewData, paginationData: sharedPaginationData } = useSharedView()
+  const { fetchSharedViewData, paginationData: sharedPaginationData } = useSharedView()
 
   const { $api } = useNuxtApp()
+
+  const { internalGet } = useInternalBatch()
 
   const {
     sorts,
@@ -68,6 +74,8 @@ export function useViewData(
     fetchTotalRowsWithSearchQuery,
     totalRowsWithSearchQuery,
     totalRowsWithoutSearchQuery,
+    searchCountPending,
+    isLocked,
   } = useSmartsheetStoreOrThrow()
 
   const { isUIAllowed } = useRoles()
@@ -159,9 +167,10 @@ export function useViewData(
     if (!ids?.length || ids?.some((id) => !id)) return
 
     try {
-      aggCommentCount.value = await $api.utils.commentCount({
-        ids,
+      aggCommentCount.value = await internalGet((meta.value as any).fk_workspace_id!, meta.value!.base_id!, {
+        operation: 'commentCount',
         fk_model_id: metaId.value as string,
+        ids,
       })
 
       for (const row of formattedData.value) {
@@ -200,10 +209,19 @@ export function useViewData(
               ...params,
               offset: 0,
               limit: 1,
-              ...(isUIAllowed('sortSync') ? {} : { sortArrJson: stringifyFilterOrSortArr(sorts.value) }),
-              ...(isUIAllowed('filterSync') ? {} : { filterArrJson: stringifyFilterOrSortArr(nestedFilters.value) }),
+              ...(!isUIAllowed('sortSync') || isLocked.value
+                ? {
+                    sortArrJson: stringifyFilterOrSortArr(sorts.value.filter((s: any) => !s.id)),
+                  }
+                : {}),
+              ...(!isUIAllowed('filterSync') || isLocked.value
+                ? {
+                    filterArrJson: stringifyFilterOrSortArr(nestedFilters.value.filter((f: any) => !f.id)),
+                  }
+                : {}),
               where: whereQueryFromUrl.value as string,
               include_row_color: true,
+              include_button_filter_columns: true,
             } as any,
             {
               cancelToken: syncViewCountController.value.token,
@@ -230,7 +248,18 @@ export function useViewData(
 
   const controller = ref()
 
+  // The search box waits for this count before showing it, as it does for the grid's.
   async function loadData(params: Parameters<Api<any>['dbViewRow']['list']>[4] = {}, shouldShowLoading = true) {
+    const isSearchCount = !!fetchTotalRowsWithSearchQuery.value
+    if (isSearchCount) searchCountPending.value++
+    try {
+      return await loadPage(params, shouldShowLoading)
+    } finally {
+      if (isSearchCount) searchCountPending.value--
+    }
+  }
+
+  async function loadPage(params: Parameters<Api<any>['dbViewRow']['list']>[4] = {}, shouldShowLoading = true) {
     if ((!base?.value?.id || !metaId.value || !viewMeta.value?.id) && !isPublic.value) return
 
     if (controller.value) {
@@ -254,11 +283,20 @@ export function useViewData(
             {
               ...queryParams.value,
               ...params,
-              ...(isUIAllowed('sortSync') ? {} : { sortArrJson: stringifyFilterOrSortArr(sorts.value) }),
-              ...(isUIAllowed('filterSync') ? {} : { filterArrJson: stringifyFilterOrSortArr(nestedFilters.value) }),
+              ...(!isUIAllowed('sortSync') || isLocked.value
+                ? {
+                    sortArrJson: stringifyFilterOrSortArr(sorts.value.filter((s: any) => !s.id)),
+                  }
+                : {}),
+              ...(!isUIAllowed('filterSync') || isLocked.value
+                ? {
+                    filterArrJson: stringifyFilterOrSortArr(nestedFilters.value.filter((f: any) => !f.id)),
+                  }
+                : {}),
               where: where?.value,
               ...(excludePageInfo.value ? { excludeCount: 'true' } : {}),
               include_row_color: true,
+              include_button_filter_columns: true,
             } as any,
             {
               cancelToken: controller.value.token,
@@ -277,7 +315,7 @@ export function useViewData(
       if (error?.response?.data?.error === 'FORMULA_ERROR') {
         message.error(await extractSdkResponseErrorMsg(error))
 
-        await tablesStore.reloadTableMeta(metaId.value as string)
+        await tablesStore.reloadTableMeta(metaId.value as string, meta.value?.base_id)
 
         return loadData(params, shouldShowLoading)
       }
@@ -350,8 +388,13 @@ export function useViewData(
 
   async function loadFormView() {
     if (!viewMeta?.value?.id) return
+    // Key the cache by the view requested: the active view can change while this is in flight
+    const formViewId = viewMeta.value.id
     try {
-      const { columns, ...view } = await $api.dbView.formRead(viewMeta.value.id)
+      const { columns, ...view } = await internalGet(base.value!.fk_workspace_id!, base.value!.id!, {
+        operation: 'formViewGet',
+        formViewId,
+      })
       let order = 1
       const fieldById = (columns || []).reduce((o: Record<string, any>, f: Record<string, any>) => {
         if (order < f.order) {
@@ -364,6 +407,7 @@ export function useViewData(
       }, {} as Record<string, FormColumnType>)
 
       formViewData.value = view
+      persistedFormPayloads.set(formViewId, formViewSaveBody(view))
 
       formColumnData.value = meta?.value?.columns
         ?.map((c: ColumnType) => ({
@@ -395,12 +439,44 @@ export function useViewData(
     }
   }
 
+  function formViewSaveBody(view: FormType) {
+    const {
+      source_id: _sourceId,
+      base_id: _baseId,
+      fk_view_id: _fkViewId,
+      fk_workspace_id: _fkWs,
+      created_at: _createdAt,
+      updated_at: _updatedAt,
+      ...body
+    } = view as Record<string, any>
+
+    // Detached copy: the form mutates `formViewData` in place
+    return JSON.parse(JSON.stringify(body)) as Record<string, any>
+  }
+
   async function updateFormView(view: FormType | undefined) {
     if (!viewMeta?.value?.id || !view || !isUIAllowed('viewFieldEdit')) return
 
+    const fkViewId = (view as Record<string, any>).fk_view_id as string | undefined
+    const targetViewId = fkViewId ?? viewMeta.value.id
+    const body = formViewSaveBody(view)
+
+    if (deepCompare(persistedFormPayloads.get(targetViewId), body)) return
+
+    // Recorded before the request so a quick revert to the previous value is not mistaken for a no-op
+    persistedFormPayloads.set(targetViewId, body)
+
     try {
-      await updateViewMeta(viewMeta.value.id, ViewTypes.FORM, view)
+      // Persist against the form view this data actually belongs to (`fk_view_id`),
+      // not the currently-active view. The save is debounced, so it can fire after
+      // the user has switched to another form view of the same table but before that
+      // view's data has finished (re)loading — at that point `viewMeta` already points
+      // at the new view while `view` still holds the previous form's data. Keying off
+      // the data's own `fk_view_id` stops one form's heading/subheading from
+      // overwriting another's. See nocodb/nocodb#14153.
+      await updateViewMeta(targetViewId, ViewTypes.FORM, body)
     } catch (e: any) {
+      persistedFormPayloads.delete(targetViewId)
       return message.error(`${t('msg.error.formViewUpdateFailed')}: ${await extractSdkResponseErrorMsg(e)}`)
     }
   }

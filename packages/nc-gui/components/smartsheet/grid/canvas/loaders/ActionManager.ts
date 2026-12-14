@@ -1,5 +1,6 @@
 import type { Api, ButtonType, TableType } from 'nocodb-sdk'
 import type { UserObject } from 'packages/nc-gui/composables/useUserSync'
+import type { InterfacePageDataApi } from '~/lib/interfaceData'
 
 interface ActionState {
   status: 'loading' | 'success' | 'error' | 'queued'
@@ -20,10 +21,12 @@ interface CellUpdate {
 
 export class ActionManager {
   private api: Api<any>
-  private readonly loadAutomation: (id: string) => Promise<any>
+  private readonly loadScript: (id: string) => Promise<any>
   private readonly generateRows: (columnId: string, rowIds: string[]) => Promise<Array<Record<string, any>>>
   private readonly triggerRefreshCanvas: () => void
   private meta: Ref<TableType>
+  private baseInfo: { baseId: string; workspaceId: string } | null = null
+  private interfaceDataApi: InterfacePageDataApi | undefined
   private readonly getDataCache: (path?: Array<number>) => {
     cachedRows: Ref<Map<number, Row>>
     totalRows: Ref<number>
@@ -33,6 +36,8 @@ export class ActionManager {
   }
 
   private readonly userSync: Ref<UserObject>
+
+  private metas?: Ref<Record<string, TableType>>
 
   private eventBus?: any
 
@@ -47,7 +52,7 @@ export class ActionManager {
 
   constructor(
     api: Api<any>,
-    loadAutomation: (id: string) => Promise<any>,
+    loadScript: (id: string) => Promise<any>,
     generateRows: (columnId: string, rowIds: string[]) => Promise<Array<Record<string, any>>>,
     meta: Ref<TableType>,
     triggerRefreshCanvas: () => void,
@@ -62,7 +67,7 @@ export class ActionManager {
     userSync?: any,
   ) {
     this.api = api
-    this.loadAutomation = loadAutomation
+    this.loadScript = loadScript
     this.generateRows = generateRows
     this.meta = meta
     this.triggerRefreshCanvas = triggerRefreshCanvas
@@ -73,66 +78,84 @@ export class ActionManager {
     this.setupEventListeners()
   }
 
-  private setupEventListeners() {
-    if (!this.eventBus) return
+  setMetas(metas: Ref<Record<string, TableType>>) {
+    this.metas = metas
+  }
 
-    const eventHandlers = {
-      [SmartsheetScriptActions.BULK_ACTION_START]: (payload: any) => {
-        this.activeBulkExecs.set(payload.columnId, true)
-        this.startAnimationLoop()
-      },
-      [SmartsheetScriptActions.BULK_ACTION_END]: (payload: any) => {
-        if (payload.columnId) {
-          this.activeBulkExecs.delete(payload.columnId)
-          this.clearBulkRowStatesForColumn(payload.columnId)
-        }
-      },
-      [SmartsheetScriptActions.BUTTON_ACTION_START]: (payload: any) => {
+  setBaseInfo(baseId: string, workspaceId: string) {
+    this.baseInfo = { baseId, workspaceId }
+  }
+
+  setInterfaceDataApi(interfaceDataApi: InterfacePageDataApi | undefined) {
+    this.interfaceDataApi = interfaceDataApi
+  }
+
+  private eventMap = {
+    [SmartsheetScriptActions.BULK_ACTION_START]: (payload: any) => {
+      this.activeBulkExecs.set(payload.columnId, true)
+      this.startAnimationLoop()
+    },
+    [SmartsheetScriptActions.BULK_ACTION_END]: (payload: any) => {
+      if (payload.columnId) {
+        this.activeBulkExecs.delete(payload.columnId)
+        this.clearBulkRowStatesForColumn(payload.columnId)
+      }
+    },
+    [SmartsheetScriptActions.BUTTON_ACTION_START]: (payload: any) => {
+      this.setBulkRowState(payload.rowId, payload.columnId, {
+        status: 'loading',
+        startTime: Date.now(),
+        stepTitle: payload.stepTitle,
+      })
+    },
+    [SmartsheetScriptActions.BUTTON_ACTION_PROGRESS]: (payload: any) => {
+      console.log('BUTTON_ACTION_PROGRESS', payload)
+      const rowState = this.getBulkRowState(payload.rowId, payload.columnId)
+      if (rowState) {
         this.setBulkRowState(payload.rowId, payload.columnId, {
-          status: 'loading',
-          startTime: Date.now(),
+          ...rowState,
           stepTitle: payload.stepTitle,
         })
-      },
-      [SmartsheetScriptActions.BUTTON_ACTION_PROGRESS]: (payload: any) => {
-        console.log('BUTTON_ACTION_PROGRESS', payload)
-        const rowState = this.getBulkRowState(payload.rowId, payload.columnId)
-        if (rowState) {
-          this.setBulkRowState(payload.rowId, payload.columnId, {
-            ...rowState,
-            stepTitle: payload.stepTitle,
-          })
-        }
-      },
-      [SmartsheetScriptActions.BUTTON_ACTION_COMPLETE]: (payload: any) => {
-        this.setBulkRowState(payload.rowId, payload.columnId, {
-          status: payload.success ? 'success' : 'error',
-          error: payload.error,
-        })
-      },
-      [SmartsheetScriptActions.BUTTON_ACTION_ERROR]: (payload: any) => {
-        this.setBulkRowState(payload.rowId, payload.columnId, {
-          status: 'error',
-          error: payload.error,
-        })
-      },
-      [SmartsheetScriptActions.UPDATE_STEP_TITLE]: (payload: any) => {
-        this.setCurrentStepTitle(payload.pk, payload.fieldId, payload.title)
-      },
-      [SmartsheetScriptActions.START_CELL_UPDATE]: (payload: any) => {
-        this.startCellUpdate(payload.recordId, payload.fieldId, payload.fieldName, payload.scriptId)
-      },
-      [SmartsheetScriptActions.COMPLETE_CELL_UPDATE]: (payload: any) => {
-        this.completeCellUpdate(payload.recordId, payload.fieldId)
-      },
-      [SmartsheetScriptActions.CLEAR_SCRIPT_CELL_UPDATES]: (payload: any) => {
-        this.clearScriptCellUpdates(payload.scriptId)
-      },
-    }
+      }
+    },
+    [SmartsheetScriptActions.BUTTON_ACTION_COMPLETE]: (payload: any) => {
+      this.setBulkRowState(payload.rowId, payload.columnId, {
+        status: payload.success ? 'success' : 'error',
+        error: payload.error,
+      })
+    },
+    [SmartsheetScriptActions.BUTTON_ACTION_ERROR]: (payload: any) => {
+      this.setBulkRowState(payload.rowId, payload.columnId, {
+        status: 'error',
+        error: payload.error,
+      })
+    },
+    [SmartsheetScriptActions.UPDATE_STEP_TITLE]: (payload: any) => {
+      this.setCurrentStepTitle(payload.pk, payload.fieldId, payload.title)
+    },
+    [SmartsheetScriptActions.START_CELL_UPDATE]: (payload: any) => {
+      this.startCellUpdate(payload.recordId, payload.fieldId, payload.fieldName, payload.scriptId)
+    },
+    [SmartsheetScriptActions.COMPLETE_CELL_UPDATE]: (payload: any) => {
+      this.completeCellUpdate(payload.recordId, payload.fieldId)
+    },
+    [SmartsheetScriptActions.CLEAR_SCRIPT_CELL_UPDATES]: (payload: any) => {
+      this.clearScriptCellUpdates(payload.scriptId)
+    },
+  }
 
-    this.eventBus.on((event: string, payload: any) => {
-      eventHandlers[event]?.(payload)
-    })
+  private eventHandler = (event: string, payload: any) => {
+    this.eventMap[event]?.(payload)
+  }
+
+  private setupEventListeners() {
+    if (!this.eventBus) return
+    this.eventBus.on(this.eventHandler)
+  }
+
+  public releaseEventListeners() {
+    if (!this.eventBus) return
+    this.eventBus.off(this.eventHandler)
   }
 
   private getKey(rowId: string, columnId: string): string {
@@ -240,7 +263,7 @@ export class ActionManager {
     this.rafId = requestAnimationFrame(animate)
   }
 
-  private handleUrl(colOptions: any, url: string, allowLocalUrl: boolean = false) {
+  private handleUrl(colOptions: any, url: string, allowLocalUrl = false) {
     if (!url) return
 
     try {
@@ -255,12 +278,17 @@ export class ActionManager {
   private getRecordDisplayValue(row?: Record<string, any>): string {
     if (!row?.row) return ''
 
-    const displayField = this.meta.value?.columns?.find((col) => col.pv || col.pk)
-    if (displayField?.title && row.row[displayField.title]) {
-      return String(row.row[displayField.title])
+    // Display value first — the pk column usually comes first in column order.
+    const displayField = this.meta.value?.columns?.find((col) => col.pv) ?? this.meta.value?.columns?.find((col) => col.pk)
+    if (displayField?.title) {
+      const title = recordTitleOf(row.row, { ...this.meta.value, columns: [displayField] }, this.metas?.value)
+      if (title) return title
     }
 
-    const firstValue = Object.values(row.row).find((val) => val !== null && val !== undefined && val !== '')
+    // objects (link values) would stringify as [object Object]
+    const firstValue = Object.values(row.row).find(
+      (val) => val !== null && val !== undefined && val !== '' && typeof val !== 'object',
+    )
     return firstValue ? String(firstValue) : ''
   }
 
@@ -299,14 +327,66 @@ export class ActionManager {
           const webhookId = colOptions.fk_webhook_id
           if (!webhookId) throw new Error('No webhook configured')
 
+          const triggerButtonHook = this.interfaceDataApi?.triggerButtonHook
+
           for (const rowId of rowIds) {
-            await this.executeAction(rowId, column.id, [], () => this.api.dbTableWebhook.trigger(webhookId, rowId))
+            await this.executeAction(rowId, column.id, [], async () => {
+              if (triggerButtonHook) {
+                return triggerButtonHook({ rowId, columnId: column.columnObj.id! })
+              }
+
+              if (!this.baseInfo) {
+                throw new Error('Base information not available. Call setBaseInfo() first.')
+              }
+
+              return this.api.internal.postOperation(
+                this.baseInfo.workspaceId,
+                this.baseInfo.baseId,
+                {
+                  operation: 'buttonRun',
+                },
+                {
+                  columnId: column.columnObj.id,
+                  rowId,
+                },
+              )
+            })
+          }
+          break
+        }
+
+        case 'workflow': {
+          if (!colOptions.fk_workflow_id) throw new Error('No automation configured')
+
+          const triggerButtonWorkflow = this.interfaceDataApi?.triggerButtonWorkflow
+          if (this.interfaceDataApi && !triggerButtonWorkflow) return
+          if (!triggerButtonWorkflow && !this.baseInfo) {
+            throw new Error('Base information not available. Call setBaseInfo() first.')
+          }
+
+          for (const rowId of rowIds) {
+            await this.executeAction(rowId, column.id, [], async () =>
+              triggerButtonWorkflow
+                ? triggerButtonWorkflow({ rowId, columnId: column.columnObj.id! })
+                : this.api.internal.postOperation(
+                    this.baseInfo!.workspaceId,
+                    this.baseInfo!.baseId,
+                    {
+                      operation: 'buttonRun',
+                    },
+                    {
+                      columnId: column.columnObj.id,
+                      rowId,
+                    },
+                  ),
+            )
           }
           break
         }
 
         case 'script': {
-          const script = await this.loadAutomation(colOptions.fk_script_id)
+          // Interface access to script buttons is decided by `isColumnInvalid`.
+          const script = await this.loadScript(colOptions.fk_script_id)
 
           for (let i = 0; i < rowIds.length; i++) {
             const rowId = rowIds[i]!
@@ -318,6 +398,7 @@ export class ActionManager {
                 pk: rowId,
                 fieldId: column.columnObj.id!,
                 executionId: `${rowId}-${column.columnObj.id!}-${Date.now()}`,
+                tableId: this.meta.value?.id,
               })
 
               addScriptExecution(scriptExecutionId, {
@@ -326,11 +407,13 @@ export class ActionManager {
                 scriptId: script.id!,
                 scriptName: script.title || 'Untitled Script',
                 buttonFieldName: column.columnObj.title || 'Button',
+                ...(this.interfaceDataApi ? { surface: 'interface' as const } : {}),
               })
 
               await pollUntil(() => {
                 const execution = activeExecutions.value.get(scriptExecutionId)
-                return execution?.status === 'finished' || execution?.status === 'error'
+                // A run stopped through `stopExecution` is removed outright.
+                return !execution || execution.status === 'finished' || execution.status === 'error'
               })
             })
           }
@@ -365,6 +448,10 @@ export class ActionManager {
     } catch (e: any) {
       console.error('Error executing button action', e)
     }
+  }
+
+  async executeUploadAction(...args: Parameters<typeof this.executeAction>): Promise<ReturnType<typeof this.executeAction>> {
+    return this.executeAction(...args)
   }
 
   // Public state query methods
@@ -411,16 +498,19 @@ export class ActionManager {
   }
 
   // Cell update methods
+  // Scripts started outside `executeAction` (interface buttons) have no repaint
+  // loop running, so every cell-update change paints itself.
   startCellUpdate(recordId: string, fieldId: string, fieldName: string, scriptExecutionId: string) {
     this.cellUpdates.set(`${recordId}:${fieldId}`, {
       fieldName,
       scriptExecutionId,
       startTime: Date.now(),
     })
+    this.triggerRefreshCanvas()
   }
 
   completeCellUpdate(recordId: string, fieldId: string) {
-    this.cellUpdates.delete(`${recordId}:${fieldId}`)
+    if (this.cellUpdates.delete(`${recordId}:${fieldId}`)) this.triggerRefreshCanvas()
   }
 
   getCellUpdateStartTime(recordId: string, fieldId: string): number | null {
@@ -432,11 +522,14 @@ export class ActionManager {
   }
 
   clearScriptCellUpdates(scriptExecutionId: string) {
+    let cleared = false
     for (const [key, value] of this.cellUpdates.entries()) {
       if (value.scriptExecutionId === scriptExecutionId) {
         this.cellUpdates.delete(key)
+        cleared = true
       }
     }
+    if (cleared) this.triggerRefreshCanvas()
   }
 
   // Bulk execution methods

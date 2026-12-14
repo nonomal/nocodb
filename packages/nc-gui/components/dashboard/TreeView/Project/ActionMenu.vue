@@ -1,5 +1,5 @@
 <script lang="ts" setup>
-import { type SourceType, stringifyRolesObj } from 'nocodb-sdk'
+import { BaseVersion, type SourceType, stringifyRolesObj } from 'nocodb-sdk'
 
 interface Props {
   showBaseOption: (source: SourceType) => boolean
@@ -14,9 +14,10 @@ const emits = defineEmits<Emits>()
 interface Emits {
   (e: 'clickMenu'): void
   (e: 'rename'): void
-  (e: 'openErdView', value: SourceType): void
   (e: 'duplicateProject', base: NcProject): void
+  (e: 'shareBase'): void
   (e: 'openBaseSettings', id: string): void
+  (e: 'openMcpServer', id: string): void
   (e: 'copyProjectInfo'): void
   (e: 'delete'): void
 }
@@ -25,17 +26,31 @@ const base = inject(ProjectInj)!
 
 const { appInfo } = useGlobal()
 
-const { orgRoles, isUIAllowed } = useRoles()
+const { orgRoles, isUIAllowed, environmentRestrictionReason } = useRoles()
 
 const baseRole = computed(() => base.value.project_role || base.value.workspace_role)
+
+const baseDuplicateReason = computed(() =>
+  environmentRestrictionReason('baseDuplicate', {
+    roles: [stringifyRolesObj(orgRoles.value), baseRole.value].join(),
+    base,
+  }),
+)
 
 const isOptionVisible = computed(() => {
   return {
     rename: isUIAllowed('baseRename'),
-    baseDuplicate: isUIAllowed('baseDuplicate', { roles: [stringifyRolesObj(orgRoles.value), baseRole.value].join() }),
+    // Public read-only link to the whole base: a base-level admin act, so it lives
+    // beside Duplicate rather than in the invite-first Share modal.
+    baseShare: isUIAllowed('baseShare', { roles: baseRole.value }),
+    baseDuplicate:
+      isUIAllowed('baseDuplicate', { roles: [stringifyRolesObj(orgRoles.value), baseRole.value].join() }) ||
+      !!baseDuplicateReason.value,
     baseOptions:
       (base.value?.sources?.[0]?.enabled || (base.value?.sources || []).length > 1) &&
       props.showBaseOption(base.value.sources[0]),
+    apiDocs: isUIAllowed('apiDocs'),
+    baseMiscSettings: isUIAllowed('baseMiscSettings'),
     baseDelete: isUIAllowed('baseDelete', { roles: [stringifyRolesObj(orgRoles.value), baseRole.value].join() }),
   }
 })
@@ -52,6 +67,17 @@ const isOptionVisible = computed(() => {
     variant="small"
     @click="emits('clickMenu')"
   >
+    <!-- Copy Base ID -->
+    <NcMenuItemCopyId
+      :id="base.id"
+      :tooltip="$t('labels.clickToCopyBaseID')"
+      :label="
+        $t('labels.baseIdColon', {
+          baseId: base.id,
+        })
+      "
+    />
+
     <NcMenuItem v-if="isUIAllowed('baseRename')" data-testid="nc-sidebar-project-rename" @click="emits('rename')">
       <div v-e="['c:base:rename']" class="flex gap-2 items-center">
         <GeneralIcon icon="rename" />
@@ -59,18 +85,31 @@ const isOptionVisible = computed(() => {
       </div>
     </NcMenuItem>
 
-    <NcMenuItem
+    <NcTooltip
       v-if="isOptionVisible.baseDuplicate"
-      data-testid="nc-sidebar-base-duplicate"
-      @click="emits('duplicateProject', base)"
+      :title="baseDuplicateReason ? $t(baseDuplicateReason) : ''"
+      :disabled="!baseDuplicateReason"
     >
-      <div v-e="['c:base:duplicate']" class="flex gap-2 items-center">
-        <GeneralIcon icon="duplicate" />
-        {{ $t('general.duplicate') }}
+      <NcMenuItem
+        data-testid="nc-sidebar-base-duplicate"
+        :disabled="!!baseDuplicateReason"
+        @click="!baseDuplicateReason && emits('duplicateProject', base)"
+      >
+        <div v-e="['c:base:duplicate']" class="flex gap-2 items-center">
+          <GeneralIcon icon="duplicate" />
+          {{ $t('general.duplicate') }}
+        </div>
+      </NcMenuItem>
+    </NcTooltip>
+
+    <NcMenuItem v-if="isOptionVisible.baseShare" data-testid="nc-sidebar-base-share" @click="emits('shareBase')">
+      <div v-e="['c:base:share-base']" class="flex gap-2 items-center">
+        <GeneralIcon icon="ncGlobe" />
+        {{ $t('activity.shareBase.label') }}
       </div>
     </NcMenuItem>
 
-    <NcDivider v-if="['baseDuplicate', 'baseRename'].some((permission) => isUIAllowed(permission))" />
+    <NcDivider v-if="['baseDuplicate', 'baseRename'].some((permission) => isUIAllowed(permission)) || !!baseDuplicateReason" />
 
     <!-- Copy Project Info -->
     <NcMenuItem v-if="!isEeUI" key="copy" data-testid="nc-sidebar-base-copy-base-info" @click.stop="emits('copyProjectInfo')">
@@ -80,32 +119,28 @@ const isOptionVisible = computed(() => {
       </div>
     </NcMenuItem>
 
-    <!-- ERD View -->
-    <NcMenuItem
-      v-if="base?.sources?.[0]?.enabled"
-      key="erd"
-      data-testid="nc-sidebar-base-relations"
-      @click="emits('openErdView', base?.sources?.[0])"
-    >
-      <div v-e="['c:base:erd']" class="flex gap-2 items-center">
-        <GeneralIcon icon="ncErd" />
-        {{ $t('title.relations') }}
+    <NcMenuItem key="mcp" data-testid="nc-sidebar-mcp-server" @click="emits('openMcpServer', base.id!)">
+      <div v-e="['c:base:mcp-server']" class="flex gap-2 items-center">
+        <GeneralIcon icon="mcp" />
+        {{ $t('title.mcpServer') }}
       </div>
     </NcMenuItem>
 
     <!-- Swagger: Rest APIs -->
     <NcSubMenu
-      v-if="isUIAllowed('apiDocs')"
+      v-if="isOptionVisible.apiDocs && base.version === BaseVersion.V2"
       key="api"
-      v-e="['e:api-docs']"
       data-testid="nc-sidebar-base-rest-apis"
       class="py-0"
       variant="small"
       @click.stop
     >
       <template #title>
-        <GeneralIcon icon="ncCode" class="opacity-80 !max-w-3.9" />
-        {{ $t('activity.account.swagger') }}
+        <!-- v-e sits on the title element: NcSubMenu resolves to a fragment root, so a directive on it never runs -->
+        <div v-e="['e:api-docs']" class="flex flex-row items-center gap-x-2">
+          <GeneralIcon icon="ncCode" class="opacity-80 !max-w-3.9" />
+          {{ $t('activity.account.swagger') }}
+        </div>
       </template>
 
       <NcMenuItem
@@ -124,16 +159,27 @@ const isOptionVisible = computed(() => {
         API v3
       </NcMenuItem>
     </NcSubMenu>
+    <NcMenuItem
+      v-else-if="isOptionVisible.apiDocs"
+      key="api-v3"
+      data-testid="nc-sidebar-base-rest-apis"
+      @click="openLink(`/api/v3/meta/bases/${base.id}/swagger`, appInfo.ncSiteUrl)"
+    >
+      <div v-e="['e:api-docs']" class="flex gap-2 items-center">
+        <GeneralIcon icon="ncCode" class="opacity-80 !max-w-3.9" />
+        {{ $t('activity.account.swagger') }}
+      </div>
+    </NcMenuItem>
 
     <template v-if="isOptionVisible.baseOptions">
       <NcDivider />
       <DashboardTreeViewBaseOptions v-model:base="base" :source="base.sources[0]" />
     </template>
 
-    <NcDivider v-if="['baseMiscSettings', 'baseDelete'].some((permission) => isUIAllowed(permission))" />
+    <NcDivider v-if="isOptionVisible.baseMiscSettings || isOptionVisible.baseDelete" />
 
     <NcMenuItem
-      v-if="isUIAllowed('baseMiscSettings')"
+      v-if="isOptionVisible.baseMiscSettings"
       key="teamAndSettings"
       data-testid="nc-sidebar-base-settings"
       class="nc-sidebar-base-base-settings"

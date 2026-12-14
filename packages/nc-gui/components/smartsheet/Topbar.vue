@@ -1,37 +1,44 @@
 <script lang="ts" setup>
-const router = useRouter()
-const route = router.currentRoute
+const route = useRoute()
 
 const { isUIAllowed } = useRoles()
 
-const { isViewsLoading, openedViewsTab } = storeToRefs(useViewsStore())
+const { isViewsLoading } = storeToRefs(useViewsStore())
 
-const { activeAutomationId } = storeToRefs(useAutomationStore())
+const { activeScriptId } = storeToRefs(useScriptStore())
 
 const { activeDashboardId, isEditingDashboard } = storeToRefs(useDashboardStore())
 
+const { activeWorkflowId } = storeToRefs(useWorkflowStore())
+
+const { activeAgentId } = storeToRefs(useAgentStore())
+
 const isPublic = inject(IsPublicInj, ref(false))
+
+// Form view has no view toolbar, so its Tools entry lives here.
+const isFormView = inject(IsFormInj, ref(false))
 
 const { isMobileMode } = storeToRefs(useConfigStore())
 
 const { appInfo } = useGlobal()
 
-const { toggleExtensionPanel, isPanelExpanded } = useExtensions()
-
 const { toggleActionPanel, isPanelExpanded: isActionPanelExpanded, isViewActionsEnabled } = useActionPane()
 
-const { isFeatureEnabled } = useBetaFeatureToggle()
+const { isPanelExpanded: isChatPanelExpanded } = useChatPanel()
 
-const isSharedBase = computed(() => route.value.params.typeOrId === 'base')
+const { isEEFeatureBlocked, blockWorkflows } = useEeConfig()
 
-const topbarBreadcrumbItemWidth = computed(() => {
-  if (!isSharedBase.value && !isMobileMode.value) {
-    return 'calc(\(100% - 167px - 24px\) / 2)'
-  } else if (isMobileMode.value) {
-    return 'calc(75% - 12px)'
-  } else {
-    return 'calc(\(100% - 12px\) / 2)'
-  }
+const isSharedBase = computed(() => route.params.typeOrId === 'base')
+
+const isSearchInTopbar = inject(SearchInTopbarInj, ref(false))
+
+const smartsheetStore = useSmartsheetStore()
+
+const isViewSearchVisible = computed(() => {
+  if (!isSearchInTopbar.value || !smartsheetStore) return false
+  if (activeScriptId.value || activeDashboardId.value || activeWorkflowId.value || activeAgentId.value) return false
+  const { isGrid, isGallery, isKanban, isList } = smartsheetStore
+  return isGrid.value || isGallery.value || isKanban.value || isList.value
 })
 </script>
 
@@ -43,78 +50,95 @@ const topbarBreadcrumbItemWidth = computed(() => {
     class="nc-table-topbar py-2 border-b-1 border-nc-border-gray-medium flex gap-3 items-center justify-between overflow-hidden relative h-[var(--topbar-height)] max-h-[var(--topbar-height)] min-h-[var(--topbar-height)] md:(px-2) xs:(px-1)"
     style="z-index: 7"
   >
-    <template v-if="isViewsLoading && !activeAutomationId && !activeDashboardId">
+    <template v-if="isViewsLoading && !activeScriptId && !activeDashboardId && !activeWorkflowId && !activeAgentId">
       <a-skeleton-input :active="true" class="!w-44 !h-4 ml-2 !rounded overflow-hidden" />
     </template>
     <template v-else>
+      <!-- Takes the space the right-hand buttons leave and shrinks first, so long names truncate instead of overlapping. -->
       <div
-        class="flex items-center gap-3 min-w-[calc(100%_-_62px)] md:min-w-[300px]"
-        :style="{
-          width: topbarBreadcrumbItemWidth,
-        }"
+        class="nc-topbar-breadcrumb flex items-center gap-3 flex-1 overflow-hidden"
+        :class="isViewSearchVisible ? 'min-w-40' : 'min-w-0'"
       >
         <GeneralOpenLeftSidebarBtn />
-        <LazySmartsheetToolbarViewInfo v-if="!isPublic && !activeAutomationId && !activeDashboardId" />
-        <LazySmartsheetTopbarAutomationInfo v-if="!isPublic && activeAutomationId" />
+        <SmartsheetTopbarSidebarReturn v-if="!isPublic && !isSharedBase" />
+        <LazySmartsheetToolbarViewInfo
+          v-if="!isPublic && !activeScriptId && !activeDashboardId && !activeWorkflowId && !activeAgentId"
+        />
+        <LazySmartsheetTopbarScriptInfo v-if="!isPublic && activeScriptId" />
         <LazySmartsheetTopbarDashboardInfo v-if="!isPublic && activeDashboardId" />
+        <LazySmartsheetTopbarWorkflowInfo v-if="!isPublic && activeWorkflowId" />
+        <LazySmartsheetTopbarAgentInfo v-if="!isPublic && activeAgentId" />
+
+        <div v-if="activeDashboardId || activeWorkflowId || activeAgentId" class="flex-none">
+          <SmartsheetTopbarEditingState />
+        </div>
       </div>
 
-      <div v-if="!isSharedBase && !isMobileMode && !activeAutomationId && !activeDashboardId">
-        <SmartsheetTopbarSelectMode />
-      </div>
-      <div v-else-if="activeDashboardId">
-        <SmartsheetTopbarEditingState />
+      <!-- Both sides grow equally so the box stays centred while they have room; the box shrinks first. -->
+      <div v-if="isViewSearchVisible" class="nc-topbar-search flex items-center min-w-40 max-w-90 flex-[0_100_360px]">
+        <SmartsheetToolbarSearchData topbar />
       </div>
 
-      <div class="flex items-center justify-end gap-2 flex-1">
-        <GeneralApiLoader v-if="!isMobileMode && !activeAutomationId && !activeDashboardId" />
+      <div class="flex items-center justify-end gap-2" :class="isViewSearchVisible ? 'flex-1' : 'flex-none'">
+        <GeneralApiLoader v-if="!isMobileMode && !activeScriptId && !activeDashboardId" />
 
-        <NcButton
+        <!-- Variable Setup Warning -->
+        <SmartsheetTopbarManagedAppSetupWarning v-if="!isSharedBase && !isMobileMode" />
+
+        <!-- Managed App Status -->
+        <LazySmartsheetTopbarManagedAppStatus v-if="!isSharedBase && !isMobileMode" />
+
+        <!-- isEeUI, not appInfo.ee: presence ships on unlicensed on-prem too, where appInfo.ee is false. -->
+        <LazySmartsheetTopbarCollaboratorPresence v-if="!isPublic && !isSharedBase && !isMobileMode && isEeUI" />
+
+        <SmartsheetTopbarAutomate
           v-if="
-            (appInfo.isOnPrem || isEeUI || isFeatureEnabled(FEATURE_FLAG.EXTENSIONS)) &&
+            !isPublic &&
             !isSharedBase &&
-            !activeAutomationId &&
-            !activeDashboardId &&
-            openedViewsTab === 'view' &&
-            !isMobileMode
-          "
-          v-e="['c:extension-toggle']"
-          type="secondary"
-          size="small"
-          class="nc-topbar-extension-btn"
-          :class="{ '!bg-brand-50 !hover:bg-brand-100/70 !text-brand-500': isPanelExpanded }"
-          data-testid="nc-topbar-extension-btn"
-          @click="toggleExtensionPanel"
-        >
-          <div class="flex items-center justify-center min-w-[28.69px]">
-            <GeneralIcon
-              :icon="isPanelExpanded ? 'ncPuzzleSolid' : 'ncPuzzleOutline'"
-              class="w-4 h-4 !stroke-transparent"
-              :class="{ 'border-l-1 border-transparent': isPanelExpanded }"
-            />
-            <span
-              class="overflow-hidden trasition-all duration-200"
-              :class="{ 'w-[0px] invisible': isPanelExpanded, 'ml-1 w-[74px]': !isPanelExpanded }"
-            >
-              {{ $t('general.extensions') }}
-            </span>
-          </div>
-        </NcButton>
-
-        <NcButton
-          v-if="
-            !isSharedBase &&
-            !activeAutomationId &&
-            !activeDashboardId &&
-            openedViewsTab === 'view' &&
             !isMobileMode &&
-            isViewActionsEnabled
+            isEeUI &&
+            !activeScriptId &&
+            !activeDashboardId &&
+            !activeWorkflowId &&
+            !activeAgentId
+          "
+        />
+
+        <SmartsheetTopbarAgents
+          v-if="
+            !isPublic &&
+            !isSharedBase &&
+            !isMobileMode &&
+            isEeUI &&
+            !activeScriptId &&
+            !activeDashboardId &&
+            !activeWorkflowId &&
+            !activeAgentId
+          "
+        />
+
+        <LazySmartsheetTopbarHistory v-if="!isSharedBase && !isMobileMode && isEeUI" />
+
+        <SmartsheetToolbarTableTools
+          v-if="isFormView && !activeScriptId && !activeDashboardId && !activeWorkflowId && !activeAgentId"
+        />
+
+        <NcButton
+          v-if="
+            !isSharedBase &&
+            !activeScriptId &&
+            !activeDashboardId &&
+            !activeWorkflowId &&
+            !activeAgentId &&
+            !isMobileMode &&
+            isViewActionsEnabled &&
+            !isEEFeatureBlocked
           "
           v-e="['c:action-toggle']"
           type="secondary"
           size="small"
           class="nc-topbar-action-btn"
-          :class="{ '!bg-brand-50 !hover:bg-brand-100/70 !text-brand-500': isActionPanelExpanded }"
+          :class="{ '!bg-nc-bg-brand !hover:bg-nc-brand-100/70 !text-nc-content-brand': isActionPanelExpanded }"
           data-testid="nc-topbar-action-btn"
           @click="toggleActionPanel"
         >
@@ -125,8 +149,11 @@ const topbarBreadcrumbItemWidth = computed(() => {
               :class="{ 'border-l-1 border-transparent': isActionPanelExpanded }"
             />
             <span
-              class="overflow-hidden trasition-all duration-200"
-              :class="{ 'w-[0px] invisible': isActionPanelExpanded, 'ml-1 w-[54px]': !isActionPanelExpanded }"
+              class="overflow-hidden transition-all duration-200"
+              :class="{
+                'w-[0px] invisible': isActionPanelExpanded || isChatPanelExpanded,
+                'ml-1 w-[54px]': !isActionPanelExpanded && !isChatPanelExpanded,
+              }"
             >
               {{ $t('general.actions') }}
             </span>
@@ -135,9 +162,16 @@ const topbarBreadcrumbItemWidth = computed(() => {
 
         <div v-if="!isSharedBase" class="flex gap-2 items-center empty:hidden">
           <LazySmartsheetTopbarDashboardState v-if="activeDashboardId && isUIAllowed('dashboardEdit')" />
-          <LazySmartsheetTopbarScriptAction v-if="activeAutomationId && appInfo.ee" />
+          <LazySmartsheetTopbarScriptAction v-if="activeScriptId && appInfo.ee" />
+          <!-- Not `appInfo.ee`: workflows are a capped Free feature on unlicensed
+               on-prem, and this holds the only Publish / revert affordance. -->
+          <LazySmartsheetTopbarWorkflowAction v-if="activeWorkflowId && !blockWorkflows" />
+          <LazySmartsheetTopbarAgentAction v-if="activeAgentId && appInfo.ee" />
         </div>
-        <LazySmartsheetTopbarShareProject v-if="!activeAutomationId" />
+
+        <DashboardMiniSidebarTheme v-if="isSharedBase" placement="bottom" render-as-btn button-class="h-8 w-8" />
+
+        <LazySmartsheetTopbarShareProject v-if="!activeScriptId && !activeWorkflowId && !activeAgentId" />
 
         <div v-if="isSharedBase">
           <LazyGeneralLanguage

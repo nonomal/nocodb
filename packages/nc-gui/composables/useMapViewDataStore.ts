@@ -1,7 +1,7 @@
 import type { ComputedRef, Ref } from 'vue'
 import type { ColumnType, MapType, PaginatedType, TableType, ViewType } from 'nocodb-sdk'
 
-const formatData = (list: Record<string, any>[]) =>
+const formatData = (list: Record<string, any>[] = []) =>
   list.map(
     (row) =>
       ({
@@ -26,11 +26,15 @@ const [useProvideMapViewStore, useMapViewStore] = useInjectionState(
 
     const formattedData = ref<Row[]>([])
 
+    const { t } = useI18n()
+
     const { api } = useApi()
 
     const { base } = storeToRefs(useBase())
 
     const { $api } = useNuxtApp()
+
+    const { internalGet } = useInternalBatch()
 
     const { isUIAllowed } = useRoles()
 
@@ -54,7 +58,7 @@ const [useProvideMapViewStore, useMapViewStore] = useInjectionState(
     async function syncCount() {
       const { count } = await $api.dbViewRow.count(
         NOCO,
-        meta.value?.base_id ?? (base?.value?.title as string),
+        meta.value?.base_id ?? (base?.value?.id as string),
         meta?.value?.id as string,
         viewMeta?.value?.id as string,
       )
@@ -63,29 +67,55 @@ const [useProvideMapViewStore, useMapViewStore] = useInjectionState(
 
     async function loadMapMeta() {
       if (!viewMeta?.value?.id || !meta?.value?.columns) return
-      mapMetaData.value = isPublic.value ? (sharedView.value?.view as MapType) : await $api.dbView.mapRead(viewMeta.value.id)
+      mapMetaData.value = isPublic.value
+        ? (sharedView.value?.view as MapType)
+        : await internalGet(viewMeta.value.fk_workspace_id!, viewMeta.value.base_id!, {
+            operation: 'mapViewGet',
+            mapViewId: viewMeta.value.id,
+          })
 
       geoDataFieldColumn.value =
         (meta.value.columns as ColumnType[]).filter((f) => f.id === mapMetaData.value.fk_geo_data_col_id)[0] || {}
     }
 
+    let loadMapDataSeq = 0
+
     async function loadMapData() {
       if ((!base?.value?.id || !meta.value?.id || !viewMeta.value?.id) && !isPublic?.value) return
 
-      const res = !isPublic.value
-        ? await api.dbViewRow.list('noco', base.value.id!, meta.value!.id!, viewMeta.value!.id!, {
-            ...queryParams.value,
-            ...(isUIAllowed('filterSync') ? {} : { filterArrJson: JSON.stringify(nestedFilters.value) }),
-            where: where?.value,
-          })
-        : await fetchSharedViewData({ sortsArr: sorts.value, filtersArr: nestedFilters.value })
+      const seq = ++loadMapDataSeq
 
-      formattedData.value = formatData(res!.list)
+      const records = await loadMapRecords(
+        (offset, limit) =>
+          !isPublic.value
+            ? api.dbViewRow.list('noco', base.value.id!, meta.value!.id!, viewMeta.value!.id!, {
+                ...queryParams.value,
+                ...(isUIAllowed('filterSync') ? {} : { filterArrJson: JSON.stringify(nestedFilters.value) }),
+                where: where?.value,
+                offset,
+                limit,
+              })
+            : fetchSharedViewData({ sortsArr: sorts.value, filtersArr: nestedFilters.value, offset, limit }),
+        defaultPageSize,
+      )
+
+      // A newer load started while this one paged — drop the stale result
+      if (seq !== loadMapDataSeq) return
+
+      formattedData.value = formatData(records)
     }
 
     async function updateMapMeta(updateObj: Partial<MapType>) {
       if (!viewMeta?.value?.id || !isUIAllowed('dataEdit', { skipSourceCheck: true })) return
-      await $api.dbView.mapUpdate(viewMeta.value.id, updateObj)
+      await $api.internal.postOperation(
+        viewMeta.value.fk_workspace_id!,
+        viewMeta.value.base_id!,
+        {
+          operation: 'mapViewUpdate',
+          viewId: viewMeta.value.id,
+        },
+        updateObj,
+      )
     }
 
     const { getMeta } = useMetas()
@@ -101,6 +131,12 @@ const [useProvideMapViewStore, useMapViewStore] = useInjectionState(
       const row = currentRow.row
       if (currentRow.rowMeta) currentRow.rowMeta.saving = true
       try {
+        // Table meta can be transiently undefined (e.g. cleared during navigation/teardown
+        // while a deferred save fires) — bail gracefully instead of firing a doomed create.
+        if (!(metaValue as TableType)?.columns) {
+          return
+        }
+
         const { missingRequiredColumns, insertObj } = await populateInsertObject({
           meta: metaValue as TableType,
           ltarState,
@@ -108,7 +144,28 @@ const [useProvideMapViewStore, useMapViewStore] = useInjectionState(
           row,
         })
 
-        if (missingRequiredColumns.size) return
+        if (missingRequiredColumns.size) {
+          const missingFields = [...missingRequiredColumns].filter((f): f is string => typeof f === 'string')
+          if (currentRow.rowMeta) {
+            currentRow.rowMeta.saveError = {
+              reason: 'missingRequired',
+              missingFields,
+            }
+          }
+          // Map view has no inline ⚠️ marker (the canvas-only saveError
+          // glyph lives in useCanvasRender), so the toast is the only
+          // user-visible feedback. This path is one-shot per submit; if
+          // it ever gets wired into a retry loop, de-dup against the
+          // previous saveError to avoid the spam useInfiniteData was
+          // refactored around.
+          const fieldList = missingFields.join(', ')
+          message.error(
+            missingFields.length === 1
+              ? t('msg.error.requiredFieldMissing', { fields: fieldList })
+              : t('msg.error.requiredFieldsMissing', { fields: fieldList }),
+          )
+          return
+        }
 
         const insertedData = await $api.dbViewRow.create(
           NOCO,

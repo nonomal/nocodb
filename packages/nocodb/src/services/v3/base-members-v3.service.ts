@@ -8,7 +8,7 @@ import type {
 import type { NcContext, NcRequest } from '~/interface/config';
 import type { ApiV3DataTransformationBuilder } from '~/utils/api-v3-data-transformation.builder';
 import Noco from '~/Noco';
-import { NcError } from '~/helpers/catchError';
+import { NcBaseError, NcError } from '~/helpers/catchError';
 import { BaseUser, User } from '~/models';
 import { builderGenerator } from '~/utils/api-v3-data-transformation.builder';
 import { BaseUsersService } from '~/services/base-users/base-users.service';
@@ -39,11 +39,12 @@ export class BaseMembersV3Service {
         id: 'user_id',
         roles: 'base_role',
         workspace_roles: 'workspace_role',
-        display_name: 'name',
       },
       transformFn(data) {
-        if (!data.name) {
-          data.name = undefined;
+        // Every other member surface, and the spec, call this `display_name`;
+        // this builder alone renamed it to `name`.
+        if (!data.display_name) {
+          data.display_name = undefined;
         }
         return data;
       },
@@ -77,7 +78,7 @@ export class BaseMembersV3Service {
     );
 
     if (param.baseMembers?.length > V3_META_REQUEST_LIMIT) {
-      NcError.get(context).maxInsertLimitExceeded(V3_META_REQUEST_LIMIT);
+      NcError.get(context).maxPayloadLimitExceeded(V3_META_REQUEST_LIMIT);
     }
     const ncMeta = await Noco.ncMeta.startTransaction();
     const userIds = [];
@@ -120,7 +121,9 @@ export class BaseMembersV3Service {
     } catch (e) {
       // on error rollback the transaction and throw the error
       await ncMeta.rollback();
-      throw e;
+      if (e instanceof NcError || e instanceof NcBaseError) throw e;
+      this.logger.error('Error inviting base members', e);
+      NcError.get(context).baseUserError('Bad Request');
     }
     return this.builder().build(
       await BaseUser.getUsersList(context, {
@@ -146,8 +149,9 @@ export class BaseMembersV3Service {
     );
 
     if (param.baseMembers?.length > V3_META_REQUEST_LIMIT) {
-      NcError.get(context).maxInsertLimitExceeded(V3_META_REQUEST_LIMIT);
+      NcError.get(context).maxPayloadLimitExceeded(V3_META_REQUEST_LIMIT);
     }
+    const postCommit: (() => Promise<void>)[] = [];
     const ncMeta = await Noco.ncMeta.startTransaction();
     const userIds = [];
     try {
@@ -164,6 +168,7 @@ export class BaseMembersV3Service {
             },
             userId,
             req: param.req,
+            afterCommit: (fn) => postCommit.push(fn),
           },
           ncMeta,
         );
@@ -173,8 +178,10 @@ export class BaseMembersV3Service {
     } catch (e) {
       // on error rollback the transaction and throw the error
       await ncMeta.rollback();
-      throw e;
+      this.logger.error('Error updating base members', e);
+      NcError.get(context).baseUserError('Bad Request');
     }
+    for (const fn of postCommit) await fn();
     return this.builder().build(
       await BaseUser.getUsersList(context, {
         base_id: param.baseId,

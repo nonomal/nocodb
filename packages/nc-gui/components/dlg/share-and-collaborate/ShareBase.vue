@@ -17,6 +17,8 @@ const { dashboardUrl } = useDashboard()
 
 const { $api, $e } = useNuxtApp()
 
+const { showEEFeatures } = useEeConfig()
+
 const { copy } = useCopy()
 
 const sharedBase = ref<null | ShareBase>(null)
@@ -28,7 +30,7 @@ const { appInfo } = useGlobal()
 const url = computed(() => {
   if (!sharedBase.value || !sharedBase.value.uuid) return ''
 
-  return encodeURI(`${dashboardUrl.value}#/base/${sharedBase.value.uuid}`)
+  return encodeURI(`${dashboardUrl.value}/base/${sharedBase.value.uuid}`)
 })
 
 const loadBase = async () => {
@@ -141,9 +143,9 @@ const copyCustomUrl = async (custUrl = '') => {
 
 <template>
   <div class="flex flex-col py-2 px-3 gap-2 w-full" data-testid="nc-share-base-sub-modal">
-    <div class="flex flex-col w-full p-3 border-1 border-gray-100 rounded-md">
+    <div class="flex flex-col w-full p-3 border-1 border-nc-border-gray-light rounded-md">
       <div class="flex flex-row w-full justify-between">
-        <div class="text-gray-900 font-medium">{{ $t('activity.enablePublicAccess') }}</div>
+        <div class="text-nc-content-gray-emphasis font-medium">{{ $t('activity.enablePublicAccess') }}</div>
         <a-switch
           v-if="!isPrivateBase"
           v-e="['c:share:base:enable:toggle']"
@@ -154,10 +156,10 @@ const copyCustomUrl = async (custUrl = '') => {
         />
         <div v-else class="text-nc-content-gray-muted">{{ $t('labels.sharingRestricted') }}</div>
       </div>
-      <div v-if="isSharedBaseEnabled" class="flex flex-col gap-3 w-full mt-3 border-t-1 pt-3 border-gray-100">
+      <div v-if="isSharedBaseEnabled" class="flex flex-col gap-3 w-full mt-3 border-t-1 pt-3 border-nc-border-gray-light">
         <GeneralCopyUrl v-model:url="url" />
         <DlgShareAndCollaborateCustomUrl
-          v-if="sharedBase?.uuid"
+          v-if="sharedBase?.uuid && showEEFeatures"
           :id="sharedBase.fk_custom_url_id"
           :backend-url="appInfo.ncSiteUrl"
           :copy-custom-url="copyCustomUrl"
@@ -166,9 +168,9 @@ const copyCustomUrl = async (custUrl = '') => {
         />
         <div
           v-if="!appInfo.ee && sharedBase?.role === ShareBaseRole.Editor"
-          class="flex flex-row justify-between bg-gray-50 px-3 py-2 rounded-md"
+          class="flex flex-row justify-between bg-nc-bg-gray-extralight px-3 py-2 rounded-md"
         >
-          <div class="text-black">{{ $t('activity.editingAccess') }}</div>
+          <div class="text-nc-content-gray-extreme">{{ $t('activity.editingAccess') }}</div>
           <a-switch
             v-e="['c:share:base:role:toggle']"
             :loading="isRoleToggleLoading"

@@ -2,12 +2,17 @@ import {
   ButtonActionsType,
   ColumnReqType,
   ColumnType,
+  FormulaType,
   LinkToAnotherRecordType,
+  RollupType,
   TableType,
 } from './Api';
 import { FormulaDataTypes } from './formula/enums';
-import { LongTextAiMetaProp, RelationTypes } from '~/lib/globals';
+import { isRollupColOptions, isRollupFormula } from './formula/rollupFormula';
+import { formulaDateUidt } from './formula/dateOnlyFormula';
+import { LinksVersion, LongTextAiMetaProp, RelationTypes } from '~/lib/globals';
 import { parseProp } from './helperFunctions';
+import { SYNC_SYSTEM_COLUMN_TITLES } from './sync';
 
 enum UITypes {
   ID = 'ID',
@@ -34,6 +39,7 @@ enum UITypes {
   Percent = 'Percent',
   Duration = 'Duration',
   Rating = 'Rating',
+  Colour = 'Colour',
   Formula = 'Formula',
   Rollup = 'Rollup',
   Count = 'Count',
@@ -52,6 +58,9 @@ enum UITypes {
   CreatedBy = 'CreatedBy',
   LastModifiedBy = 'LastModifiedBy',
   Order = 'Order',
+  Deleted = 'Deleted',
+  Meta = 'Meta',
+  UUID = 'UUID',
 }
 
 export const UITypesName = {
@@ -63,6 +72,7 @@ export const UITypesName = {
   [UITypes.SingleLineText]: 'Single line text',
   [UITypes.LongText]: 'Long text',
   RichText: 'Rich text',
+  SmartText: 'Smart Text',
   [UITypes.Attachment]: 'Attachment',
   [UITypes.Checkbox]: 'Checkbox',
   [UITypes.MultiSelect]: 'Multi select',
@@ -81,6 +91,7 @@ export const UITypesName = {
   [UITypes.Percent]: 'Percent',
   [UITypes.Duration]: 'Duration',
   [UITypes.Rating]: 'Rating',
+  [UITypes.Colour]: 'Colour',
   [UITypes.Formula]: 'Formula',
   [UITypes.Rollup]: 'Rollup',
   [UITypes.Count]: 'Count',
@@ -98,6 +109,9 @@ export const UITypesName = {
   [UITypes.User]: 'User',
   [UITypes.CreatedBy]: 'Created by',
   [UITypes.LastModifiedBy]: 'Last modified by',
+  [UITypes.Deleted]: 'Deleted',
+  [UITypes.Meta]: 'Row Meta',
+  [UITypes.UUID]: 'UUID',
   AIButton: 'AI Button',
   AIPrompt: 'AI Text',
 };
@@ -137,6 +151,7 @@ export const UITypesSearchTerms = {
     'formatted text',
     'styled text',
     'html text',
+    'Smart text',
   ],
   [UITypes.Attachment]: ['Attachment', 'file', 'document', 'image', 'upload'],
   [UITypes.Checkbox]: ['Checkbox', 'yes/no', 'true/false', 'completed', 'done'],
@@ -190,6 +205,15 @@ export const UITypesSearchTerms = {
     'hours worked',
   ],
   [UITypes.Rating]: ['Rating', 'stars', 'score', 'review', 'feedback'],
+  [UITypes.Colour]: [
+    'Colour',
+    'Color',
+    'hex',
+    'rgb',
+    'visual',
+    'palette',
+    'swatch',
+  ],
   [UITypes.Formula]: [
     'Formula',
     'calculation',
@@ -229,6 +253,13 @@ export const UITypesSearchTerms = {
     'last updated by',
     'who changed',
   ],
+  [UITypes.UUID]: [
+    'UUID',
+    'unique identifier',
+    'globally unique',
+    'GUID',
+    'universally unique identifier',
+  ],
   AIButton: ['AI Button', 'AI action', 'smart button'],
   AIPrompt: ['AI Text', 'AI Prompt', 'AI field', 'smart field'],
 };
@@ -240,6 +271,10 @@ export const columnTypeName = (column?: ColumnType) => {
     case UITypes.LongText: {
       if (parseProp(column.meta)?.richMode) {
         return UITypesName.RichText;
+      }
+
+      if (parseProp(column.meta)?.smartMode) {
+        return UITypesName.SmartText;
       }
 
       if (parseProp(column.meta)[LongTextAiMetaProp]) {
@@ -289,6 +324,7 @@ export const FieldNameFromUITypes: Record<UITypes, string> = {
   [UITypes.Percent]: 'Percent',
   [UITypes.Duration]: 'Duration',
   [UITypes.Rating]: 'Rating',
+  [UITypes.Colour]: 'Colour',
   [UITypes.Formula]: 'Formula',
   [UITypes.Rollup]: '{RollupFunction}({FieldName}) from {TableName}',
   [UITypes.Count]: 'Count',
@@ -307,6 +343,9 @@ export const FieldNameFromUITypes: Record<UITypes, string> = {
   [UITypes.CreatedBy]: 'Created by',
   [UITypes.LastModifiedBy]: 'Last modified by',
   [UITypes.Order]: 'Order',
+  [UITypes.Deleted]: 'Deleted',
+  [UITypes.Meta]: 'Row Meta',
+  [UITypes.UUID]: 'UUID',
 };
 
 export const numericUITypes = [
@@ -320,6 +359,7 @@ export const numericUITypes = [
   UITypes.Year,
   UITypes.Links,
   UITypes.ID,
+  UITypes.AutoNumber,
 ];
 
 export function isNumericCol(
@@ -329,6 +369,16 @@ export function isNumericCol(
     | ColumnReqType
     | ColumnType
 ) {
+  // a formula rollup is numeric only when its result is
+  if (
+    typeof col === 'object' &&
+    col?.uidt === UITypes.Rollup &&
+    'colOptions' in col &&
+    isRollupColOptions(col.colOptions) &&
+    isRollupFormula(col.colOptions)
+  ) {
+    return col.colOptions.parsed_tree?.dataType === FormulaDataTypes.NUMERIC;
+  }
   return numericUITypes.includes(
     <UITypes>(typeof col === 'object' ? col?.uidt : col)
   );
@@ -367,6 +417,30 @@ export function isAIPromptCol(col: ColumnReqType | ColumnType) {
   );
 }
 
+/** Field types a form never shows; AI prompt fields are hidden too (`isFormHiddenColumn`) */
+export const FORM_HIDDEN_UI_TYPES: readonly UITypes[] = [
+  UITypes.Rollup,
+  UITypes.Lookup,
+  UITypes.Formula,
+  UITypes.QrCode,
+  UITypes.Barcode,
+  UITypes.Button,
+  UITypes.SpecificDBType,
+  UITypes.CreatedTime,
+  UITypes.LastModifiedTime,
+  UITypes.CreatedBy,
+  UITypes.LastModifiedBy,
+  UITypes.Meta,
+  UITypes.UUID,
+  UITypes.AutoNumber,
+];
+
+export function isFormHiddenColumn(col: ColumnReqType | ColumnType) {
+  return (
+    FORM_HIDDEN_UI_TYPES.includes(col.uidt as UITypes) || !!isAIPromptCol(col)
+  );
+}
+
 export function isCreatedOrLastModifiedTimeCol(
   col:
     | UITypes
@@ -377,6 +451,46 @@ export function isCreatedOrLastModifiedTimeCol(
   return [UITypes.CreatedTime, UITypes.LastModifiedTime].includes(
     <UITypes>(typeof col === 'object' ? col?.uidt : col)
   );
+}
+
+export interface LastModifiedTimeColMeta {
+  /** absent or 'all' → track every editable field (aliases updated_at) */
+  fields_mode?: 'all' | 'specific';
+}
+
+function hasSpecificFieldsMeta(col: { meta?: any }): boolean {
+  return (
+    (parseProp((col as any)?.meta) as LastModifiedTimeColMeta)?.fields_mode ===
+    'specific'
+  );
+}
+
+export function isFieldTrackingLmtCol(
+  col: { readonly uidt: UITypes | string; meta?: any } | ColumnType
+): boolean {
+  return col?.uidt === UITypes.LastModifiedTime && hasSpecificFieldsMeta(col);
+}
+
+export function isFieldTrackingLmbCol(
+  col: { readonly uidt: UITypes | string; meta?: any } | ColumnType
+): boolean {
+  return col?.uidt === UITypes.LastModifiedBy && hasSpecificFieldsMeta(col);
+}
+
+/**
+ * Whether a column may be selected as a tracked field of a
+ * field-tracking LastModifiedTime column: any user-editable field,
+ * including links, but no derived (lookup/rollup/formula/…),
+ * auto-generated (pk/autonumber/uuid) or system columns — those are
+ * never directly edited, so they never receive per-field entries in
+ * the row-meta column.
+ */
+export function isAllowedLmtTrackedField(col: ColumnType): boolean {
+  if (!col || col.system) return false;
+  if (col.uidt === UITypes.Meta) return false;
+  if (isLinksOrLTAR(col)) return true;
+  if (isReadOnlyColumn(col)) return false;
+  return !isVirtualCol(col);
 }
 
 export function isCreatedOrLastModifiedByCol(
@@ -403,6 +517,18 @@ export function isOrderCol(
   );
 }
 
+export function isDeletedCol(
+  col:
+    | UITypes
+    | { readonly uidt: UITypes | string }
+    | ColumnReqType
+    | ColumnType
+) {
+  return [UITypes.Deleted].includes(
+    <UITypes>(typeof col === 'object' ? col?.uidt : col)
+  );
+}
+
 export function isActionButtonCol(
   col: (ColumnReqType | ColumnType) & {
     colOptions?: any;
@@ -422,10 +548,19 @@ export function isHiddenCol(
   col: (ColumnReqType | ColumnType) & {
     colOptions?: any;
     system?: number | boolean;
+    title?: string;
   },
   tableMeta: Partial<TableType>
 ) {
   if (!col.system) return false;
+
+  if (
+    tableMeta?.synced &&
+    col.title &&
+    SYNC_SYSTEM_COLUMN_TITLES.includes(col.title)
+  ) {
+    return true;
+  }
 
   // hide belongs to column in mm tables only
   if (col.uidt === UITypes.LinkToAnotherRecord) {
@@ -436,7 +571,11 @@ export function isHiddenCol(
     return col.colOptions?.type === RelationTypes.HAS_MANY;
   }
 
-  if (col.uidt === UITypes.Order) {
+  if (
+    col.uidt === UITypes.Order ||
+    col.uidt === UITypes.Meta ||
+    col.uidt === UITypes.Deleted
+  ) {
     return true;
   }
 
@@ -451,6 +590,189 @@ export function isLinksOrLTAR(
   return [UITypes.LinkToAnotherRecord, UITypes.Links].includes(
     <UITypes>(typeof colOrUidt === 'object' ? colOrUidt?.uidt : colOrUidt)
   );
+}
+
+// Alias for isLinksOrLTAR
+export const isLTARType = isLinksOrLTAR;
+
+/**
+ * True when the column is a custom-built link (created via `is_custom_link`
+ * on column creation — the framework persists this as `meta.custom = true`).
+ * Currently emitted by the sync framework when wiring synced-table relations.
+ */
+export function isCustomLink(col: ColumnType | { meta?: any }): boolean {
+  return parseProp((col as { meta?: any })?.meta)?.custom === true;
+}
+
+export function isLinkV2(
+  col:
+    | ColumnType
+    | { uidt: UITypes | string; colOptions?: any }
+    | UITypes
+    | string
+) {
+  // Strings and simple UIType values cannot be determined as v2 without colOptions
+  if (typeof col === 'string' || typeof col !== 'object') {
+    return false;
+  }
+
+  // Check colOptions.version if available
+  if (col.colOptions) {
+    return (
+      isLinksOrLTAR(col) &&
+      (col.colOptions as LinkToAnotherRecordType)?.version == LinksVersion.V2
+    );
+  }
+
+  // Fallback: check v2-only relation types on colOptions-less objects
+  // These types only exist in v2 so their presence is definitive
+  if ('colOptions' in col && !col.colOptions) {
+    return false;
+  }
+
+  return false;
+}
+
+export function isMMOrMMLike(
+  col:
+    | ColumnType
+    | { uidt: UITypes | string; colOptions?: any; type?: RelationTypes }
+): boolean {
+  if (typeof col === 'object' && isLinksOrLTAR(col)) {
+    if (col.colOptions) {
+      const opts = col.colOptions as LinkToAnotherRecordType;
+      // V2 relations are all junction-table-based (MM-like)
+      // Use == for version check since DB may store as string "2" not number 2
+      if (opts.version == LinksVersion.V2) {
+        return true;
+      }
+      // Traditional MANY_TO_MANY
+      return opts.type === RelationTypes.MANY_TO_MANY;
+    }
+
+    // colOptions not loaded — check type on column root
+    // (set during column creation in the UI before colOptions exists)
+    if ('type' in col && col.type) {
+      return (
+        col.type === RelationTypes.MANY_TO_MANY ||
+        col.type === RelationTypes.ONE_TO_MANY ||
+        col.type === RelationTypes.MANY_TO_ONE
+      );
+    }
+  }
+  return false;
+}
+
+// Returns true for V2 relations that have single-record semantics
+// (MO, OO, BT) — they use junction tables but should return one record, not an array
+export function isBtLikeV2Junction(
+  col:
+    | ColumnType
+    | { uidt: UITypes | string; colOptions?: any; type?: RelationTypes }
+): boolean {
+  if (typeof col === 'object' && isLinksOrLTAR(col) && col.colOptions) {
+    const opts = col.colOptions as LinkToAnotherRecordType;
+    // Use != for version check since DB may store as string "2" not number 2
+    if (opts.version != LinksVersion.V2) return false;
+    return [
+      RelationTypes.MANY_TO_ONE,
+      RelationTypes.ONE_TO_ONE,
+      RelationTypes.BELONGS_TO,
+    ].includes(opts.type as RelationTypes);
+  }
+  return false;
+}
+
+/**
+ * True for a link that holds at most one related record and carries its foreign key on this
+ * side: Belongs-To (bt), One-to-One (oo, the side with the FK) and Many-to-One (mo), for
+ * LinkToAnotherRecord and Links V2. Needs `colOptions`; returns false when they are not loaded.
+ * V1 `Links` render as a count, so they never qualify.
+ * Unlike `isLinkToOneRecord`, it rejects the side of a V1 one-to-one without the FK.
+ */
+export function isSingleRecordLinkColumn(
+  col:
+    | ColumnType
+    | { uidt?: UITypes | string; colOptions?: any; meta?: any }
+    | null
+    | undefined
+): boolean {
+  if (!col || typeof col !== 'object' || !isLinksOrLTAR(col as ColumnType)) {
+    return false;
+  }
+  const opts = (col as ColumnType).colOptions as
+    | LinkToAnotherRecordType
+    | undefined;
+  if (!opts) return false;
+
+  if (opts.version == LinksVersion.V2) {
+    return isBtLikeV2Junction(col as ColumnType);
+  }
+
+  if (col.uidt !== UITypes.LinkToAnotherRecord) return false;
+  if (opts.type === RelationTypes.BELONGS_TO) return true;
+  // V1 one-to-one keeps its FK on one side only; `meta.bt` marks that side.
+  return (
+    opts.type === RelationTypes.ONE_TO_ONE &&
+    !!parseProp((col as { meta?: any }).meta)?.bt
+  );
+}
+
+/**
+ * True for a link whose Lookup yields one record per row: V2 bt/oo/mo, V1 bt and either side
+ * of a V1 one-to-one. hm/mm look up as counts or nested arrays.
+ * Unlike `isSingleRecordLinkColumn`, it accepts the side of a V1 one-to-one without the FK.
+ */
+export function isLinkToOneRecord(col: ColumnType | null | undefined): boolean {
+  if (!col || !isLinksOrLTAR(col) || !col.colOptions) return false;
+
+  const opts = col.colOptions as LinkToAnotherRecordType;
+  if (opts.version == LinksVersion.V2) return isBtLikeV2Junction(col);
+
+  return (
+    col.uidt === UITypes.LinkToAnotherRecord &&
+    (opts.type === RelationTypes.BELONGS_TO ||
+      opts.type === RelationTypes.ONE_TO_ONE)
+  );
+}
+
+/**
+ * Whether an LTAR/Links column resolves to an array of related records (`[]`
+ * when unlinked) vs a single record / null (object-shape).
+ *
+ * This is the single source of truth for the rule, used by:
+ *   - V3 record-transform `recordsV2ToV3` (decides unlinked-shape: `[]` vs `null`)
+ *   - EE BaseModel `preProcessMssqlRows` (decides LTAR bucket: array vs object)
+ *
+ * Priority order:
+ *   1. `isBtLikeV2Junction` — V2 MO / OO / BT-through-junction. These have
+ *      `colOptions.type === MANY_TO_MANY` on the wire (so `isMMOrMMLike`
+ *      would say true) but semantically return a single record. Caught first.
+ *   2. `isMMOrMMLike` — V2 (anything else) and V1 MANY_TO_MANY → array.
+ *   3. V1 HAS_MANY → array.
+ *   4. V1 MANY_TO_MANY → array.
+ *   5. V1 ONE_TO_ONE with `meta.bt` unset → OO-forward → array;
+ *      with `meta.bt` set → BT-style → object.
+ *   6. Default → object.
+ */
+export function isArrayShapeLtar(
+  col:
+    | ColumnType
+    | {
+        uidt: UITypes | string;
+        colOptions?: any;
+        type?: RelationTypes;
+        meta?: any;
+      }
+): boolean {
+  if (isBtLikeV2Junction(col)) return false;
+  if (isMMOrMMLike(col)) return true;
+  const relType = (col as any).colOptions?.type as RelationTypes | undefined;
+  if (relType === RelationTypes.HAS_MANY) return true;
+  if (relType === RelationTypes.MANY_TO_MANY) return true;
+  if (relType === RelationTypes.ONE_TO_ONE && !(col as any).meta?.bt)
+    return true;
+  return false;
 }
 
 export function isSelfLinkCol(
@@ -470,16 +792,38 @@ export const getEquivalentUIType = ({
 }: {
   formulaColumn: ColumnType;
 }): void | UITypes => {
-  switch ((formulaColumn?.colOptions as any)?.parsed_tree?.dataType) {
+  const parsedTree = (formulaColumn?.colOptions as FormulaType | undefined)
+    ?.parsed_tree;
+  switch (parsedTree?.dataType) {
     case FormulaDataTypes.NUMERIC:
       return UITypes.Number;
     case FormulaDataTypes.DATE:
-      return UITypes.DateTime;
+      return formulaDateUidt(parsedTree);
     case FormulaDataTypes.LOGICAL:
     case FormulaDataTypes.COND_EXP:
     case FormulaDataTypes.BOOLEAN:
       return UITypes.Checkbox;
   }
+};
+
+/**
+ * The date type a rollup returns: `min`/`max` over a date field gives that
+ * date. Undefined for every other rollup, which stays numeric.
+ */
+export const resolveRollupResultUidt = (
+  rollupFunction: RollupType['rollup_function'] | string,
+  targetUidt: UITypes | string
+): UITypes.Date | UITypes.DateTime | undefined => {
+  if (rollupFunction !== 'min' && rollupFunction !== 'max') return undefined;
+  switch (targetUidt) {
+    case UITypes.Date:
+      return UITypes.Date;
+    case UITypes.DateTime:
+    case UITypes.CreatedTime:
+    case UITypes.LastModifiedTime:
+      return UITypes.DateTime;
+  }
+  return undefined;
 };
 
 export const isSelectTypeCol = (
@@ -489,6 +833,17 @@ export const isSelectTypeCol = (
     <UITypes>(typeof colOrUidt === 'object' ? colOrUidt?.uidt : colOrUidt)
   );
 };
+
+export const isInUIType = <T extends UITypes>(
+  colOrUidt: ColumnType | { uidt: UITypes | string } | UITypes | string,
+  types: T | readonly T[]
+): colOrUidt is (ColumnType & { uidt: T }) | { uidt: T } | T => {
+  const uidt = <UITypes>(
+    (typeof colOrUidt === 'object' ? colOrUidt?.uidt : colOrUidt)
+  );
+  return Array.isArray(types) ? types.includes(uidt as T) : uidt === types;
+};
+
 export default UITypes;
 
 export const readonlyMetaAllowedTypes = [
@@ -498,12 +853,13 @@ export const readonlyMetaAllowedTypes = [
   UITypes.Button,
   UITypes.Barcode,
   UITypes.QrCode,
+  UITypes.UUID,
 ];
 
 export const partialUpdateAllowedTypes = [
-  // Single/Multi select is disabled for now since it involves updating type in some cases
-  // UITypes.SingleSelect,
-  // UITypes.MultiSelect,
+  // Option color/order only; titles stay locked (see columns.service)
+  UITypes.SingleSelect,
+  UITypes.MultiSelect,
   UITypes.Checkbox,
   UITypes.Number,
   UITypes.Decimal,
@@ -541,14 +897,26 @@ export const getUITypesForFormulaDataType = (
     case FormulaDataTypes.COND_EXP:
       return [UITypes.Checkbox];
     case FormulaDataTypes.STRING:
-      return [UITypes.Email, UITypes.URL, UITypes.PhoneNumber];
+      return [
+        UITypes.Email,
+        UITypes.URL,
+        UITypes.PhoneNumber,
+        UITypes.SingleSelect,
+      ];
     default:
       return [];
   }
 };
 
-export const isSupportedDisplayValueColumn = (column: Partial<ColumnType>) => {
+export const isSupportedDisplayValueColumn = (
+  column: Partial<ColumnType>,
+  // The display value picker allows a single-record link; the link's own custom display column
+  // and view-level callers keep the scalar-only rule.
+  { allowSingleRecordLink = false }: { allowSingleRecordLink?: boolean } = {}
+) => {
   if (!column?.uidt) return false;
+
+  if (allowSingleRecordLink && isSingleRecordLinkColumn(column)) return true;
 
   switch (column.uidt) {
     case UITypes.SingleLineText:
@@ -564,17 +932,17 @@ export const isSupportedDisplayValueColumn = (column: Partial<ColumnType>) => {
     case UITypes.Percent:
     case UITypes.Duration:
     case UITypes.Decimal:
+    case UITypes.AutoNumber:
     case UITypes.Formula: {
       return true;
     }
     case UITypes.LongText: {
-      if (
-        parseProp(column.meta)?.richMode ||
-        parseProp(column.meta)[LongTextAiMetaProp]
-      ) {
-        return false;
-      }
-      return true;
+      // Long Text and its variants (RichText, SmartText, AI) render poorly in
+      // the single-line surfaces that consume the display value (LTAR chips,
+      // breadcrumbs, audit lines, search). Block as a new selection. Existing
+      // PV columns of this type are honoured by the backend service and not
+      // forced off — this only gates *new* selections.
+      return false;
     }
 
     default: {
@@ -692,6 +1060,36 @@ export const durationOptions = [
     example: '(e.g. 3.45.678, 1:23:40.000)',
     regex: /(\d+)?(?::(\d+))?(?::(\d+))?(?:.(\d{0,4})?)?/,
   },
+  {
+    id: 5,
+    title: 'd h',
+    example: '(e.g. 1d 2h, 2h)',
+    regex: /^(?:(\d+)d\s*)?(?:(\d+)h?)?$/i,
+  },
+  {
+    id: 6,
+    title: 'd h:mm',
+    example: '(e.g. 1d 2:30, 2:30)',
+    regex: /^(?:(\d+)d\s*)?(?:(\d+)(?::(\d+))?)?$/,
+  },
+  {
+    id: 7,
+    title: 'd h:mm:ss',
+    example: '(e.g. 1d 2:30:45, 2:30:45)',
+    regex: /^(?:(\d+)d\s*)?(?:(\d+)(?::(\d+))?(?::(\d+))?)?$/,
+  },
+  {
+    id: 8,
+    title: 'd h m',
+    example: '(e.g. 1d 2h 30m, 2h 30m)',
+    regex: /^(?:(\d+)d\s*)?(?:(\d+)h\s*)?(?:(\d+)m?)?$/i,
+  },
+  {
+    id: 9,
+    title: 'd h m s',
+    example: '(e.g. 1d 2h 30m 45s, 2h 30m 45s)',
+    regex: /^(?:(\d+)d\s*)?(?:(\d+)h\s*)?(?:(\d+)m\s*)?(?:(\d+)s?)?$/i,
+  },
 ];
 
 /**
@@ -714,6 +1112,8 @@ export const isReadOnlyColumn = (column: ColumnType): boolean => {
       UITypes.Barcode,
       UITypes.QrCode,
       UITypes.ForeignKey,
+      UITypes.UUID,
+      UITypes.AutoNumber,
     ].includes(column.uidt as UITypes) ||
     // Check if the column is a system-generated user tracking field (CreatedBy, LastModifiedBy)
     isCreatedOrLastModifiedByCol(column) ||
@@ -721,17 +1121,43 @@ export const isReadOnlyColumn = (column: ColumnType): boolean => {
     isCreatedOrLastModifiedTimeCol(column) ||
     // Check if the column is used for row ordering
     isOrderCol(column) ||
+    isDeletedCol(column) ||
     // if primary key and auto generated then treat as readonly
     (column.pk && (column.ai || parseProp(column.meta)?.ag))
   );
 };
 
 /**
+ * Determines whether a given column is an AutoNumber field.
+ *
+ * @param {ColumnType} column - The column to check.
+ * @returns {boolean} - Returns `true` if the column is an AutoNumber field.
+ */
+export const isAutoNumber = (column: ColumnType): boolean =>
+  column.uidt === UITypes.AutoNumber;
+
+/**
+ * Whether a column's value is produced by the DB or backend without user
+ * input — AutoNumber (PG BIGSERIAL), UUID (gen_random_uuid()), and any
+ * future auto-filled identity fields.
+ *
+ * These columns are `readonly: true` but are locally owned (not pulled
+ * from an external sync). Used to exempt them from synced-column
+ * predicates and to disable operations like duplicate/paste/clear that
+ * don't make sense for auto-generated values.
+ *
+ * To add a new auto-generated type, extend this membership list — every
+ * call site benefits automatically.
+ */
+export const isAutoGeneratedColumn = (column: ColumnType): boolean =>
+  column.uidt === UITypes.AutoNumber || column.uidt === UITypes.UUID;
+
+/**
  * Determines whether a given column type represents a Date or DateTime field.
  *
  * @param column - The column type to check.
  * @returns `true` if the column is a Date, DateTime, CreatedTime, or LastModifiedTime field;
- *          `true` if it is a Formula column that evaluates to DateTime;
+ *          `true` if it is a Formula column that evaluates to a date;
  *          otherwise, `false`.
  */
 export const isDateOrDateTimeCol = (column: ColumnType) => {
@@ -747,9 +1173,9 @@ export const isDateOrDateTimeCol = (column: ColumnType) => {
     return true;
   }
 
-  // If the column is a Formula, determine if its evaluated type is DateTime
   if (column.uidt === UITypes.Formula) {
-    return getEquivalentUIType({ formulaColumn: column }) === UITypes.DateTime;
+    const uidt = getEquivalentUIType({ formulaColumn: column });
+    return uidt === UITypes.Date || uidt === UITypes.DateTime;
   }
 
   return false;
@@ -766,3 +1192,13 @@ export const customLinkSupportedTypes: UITypes[] = [
   UITypes.ID,
   UITypes.ForeignKey,
 ];
+
+// column types that are not shown in the GUI
+export const hiddenColumnTypes: UITypes[] = [
+  UITypes.Meta,
+  UITypes.Deleted,
+  UITypes.Order,
+];
+
+// Re-export LinksVersion from globals for backward compatibility
+export { LinksVersion } from '~/lib/globals';

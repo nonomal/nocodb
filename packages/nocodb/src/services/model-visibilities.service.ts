@@ -6,7 +6,9 @@ import type { UIAclEvent } from '~/services/app-hooks/interfaces';
 import { AppHooksService } from '~/services/app-hooks/app-hooks.service';
 import { validatePayload } from '~/helpers';
 import { NcError } from '~/helpers/catchError';
+import { assertNotLaneInstance } from '~/helpers/environmentGuards';
 import { Base, Model, ModelRoleVisibility, View } from '~/models';
+import { viewWithoutShareSecrets } from '~/helpers/publicViewSecrets';
 
 @Injectable()
 export class ModelVisibilitiesService {
@@ -20,6 +22,8 @@ export class ModelVisibilitiesService {
       req: NcRequest;
     },
   ) {
+    await assertNotLaneInstance(context);
+
     validatePayload(
       'swagger.json#/components/schemas/VisibilityRuleReq',
       param.visibilityRule,
@@ -51,7 +55,7 @@ export class ModelVisibilitiesService {
               });
             }
           } else {
-            await dataInDb.delete(context);
+            await dataInDb.delete();
           }
         } else if (d.disabled[role]) {
           await ModelRoleVisibility.insert(context, {
@@ -110,7 +114,7 @@ export class ModelVisibilitiesService {
     const result = await models.reduce(async (_obj, model) => {
       const obj = await _obj;
 
-      const views = await model.getViews(context);
+      const views = await model.getViews();
       for (const view of views) {
         obj[view.id] = {
           ptn: model.table_name,
@@ -119,7 +123,7 @@ export class ModelVisibilitiesService {
           tn: view.title,
           _tn: view.title,
           table_meta: model.meta,
-          ...view,
+          ...viewWithoutShareSecrets(view, false),
           disabled: { ...defaultDisabled },
         };
       }

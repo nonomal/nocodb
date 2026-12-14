@@ -1,7 +1,9 @@
+import { MAX_CALENDAR_RANGES } from 'nocodb-sdk';
 import type { BoolType, MetaType } from 'nocodb-sdk';
 import type { CalendarType } from 'nocodb-sdk';
 import type { NcContext } from '~/interface/config';
 import { extractProps } from '~/helpers/extractProps';
+import { NcError } from '~/helpers/ncError';
 import { prepareForDb, prepareForResponse } from '~/utils/modelUtils';
 import NocoCache from '~/cache/NocoCache';
 import Noco from '~/Noco';
@@ -36,6 +38,7 @@ export default class CalendarView implements CalendarType {
     let view =
       viewId &&
       (await NocoCache.get(
+        context,
         `${CacheScope.CALENDAR_VIEW}:${viewId}`,
         CacheGetType.TYPE_OBJECT,
       ));
@@ -56,10 +59,16 @@ export default class CalendarView implements CalendarType {
         },
       );
       const calendarRange = await CalendarRange.read(context, viewId, ncMeta);
-      if (view && calendarRange) {
-        view.calendar_range = calendarRange.ranges;
+      if (view) {
+        // Normalise to [] so a range-less calendar reads the same here as
+        // it does on the cache-hit branch above.
+        view.calendar_range = calendarRange ? calendarRange.ranges : [];
       }
-      await NocoCache.set(`${CacheScope.CALENDAR_VIEW}:${viewId}`, view);
+      await NocoCache.set(
+        context,
+        `${CacheScope.CALENDAR_VIEW}:${viewId}`,
+        view,
+      );
     }
 
     return view && new CalendarView(view);
@@ -97,6 +106,13 @@ export default class CalendarView implements CalendarType {
     const updateObj = extractProps(body, ['fk_cover_image_col_id', 'meta']);
 
     if (body.calendar_range) {
+      if (body.calendar_range.length > MAX_CALENDAR_RANGES) {
+        NcError.get(context).badRequest(
+          `A calendar view can have at most ${MAX_CALENDAR_RANGES} date ranges`,
+        );
+      }
+      // Validate before the delete below so a bad payload keeps old ranges.
+      await CalendarRange.validateRanges(context, body.calendar_range, ncMeta);
       await ncMeta.metaDelete(
         context.workspace_id,
         context.base_id,
@@ -106,7 +122,7 @@ export default class CalendarView implements CalendarType {
         },
       );
       // if calendar range is updated, delete cache
-      await NocoCache.del(`${CacheScope.CALENDAR_VIEW}:${calendarId}`);
+      await NocoCache.del(context, `${CacheScope.CALENDAR_VIEW}:${calendarId}`);
       await CalendarRange.bulkInsert(
         context,
         body.calendar_range.map((range) => {
@@ -132,6 +148,7 @@ export default class CalendarView implements CalendarType {
 
     // update cache
     await NocoCache.update(
+      context,
       `${CacheScope.CALENDAR_VIEW}:${calendarId}`,
       prepareForResponse(updateObj),
     );

@@ -16,9 +16,13 @@ const emit = defineEmits(['update:value', 'navigateToIntegrations', 'onSubmit'])
 
 const vModel = useVModel(props, 'value', emit)
 
+const { t } = useI18n()
+
 const { submitBtnLabel, saving } = toRefs(props)
 
 const meta = inject(MetaInj, ref())
+
+const { appInfo } = useGlobal()
 
 const workspaceStore = useWorkspace()
 const { activeWorkspaceId } = storeToRefs(workspaceStore)
@@ -68,7 +72,7 @@ const isAlreadyGenerated = ref(false)
 
 const isLoadingViewData = ref(false)
 
-const inputFieldPlaceholder = 'Enter prompt here...\n\n eg : Categorise this {Notes}'
+const inputFieldPlaceholder = t('placeholder.aiButtonPromptExample')
 
 const displayField = computed(() => meta.value?.columns?.find((c) => c?.pv) || meta.value?.columns?.[0] || null)
 
@@ -117,7 +121,8 @@ const availableFields = computed(() => {
     (c) =>
       c.title &&
       !c.system &&
-      ![UITypes.ID, UITypes.Button, UITypes.Links].includes(c.uidt) &&
+      (!vModel.value?.id || c.id !== vModel.value.id) &&
+      ![UITypes.ID, UITypes.Button, UITypes.Links, UITypes.LinkToAnotherRecord].includes(c.uidt) &&
       (isEdit.value ? column.value?.id !== c.id : true),
   )
 })
@@ -134,8 +139,9 @@ const outputFieldOptions = computed(() => {
     (c) =>
       !c.system &&
       !c.pk &&
+      !c.readonly &&
       c.id !== column.value?.id &&
-      ![UITypes.Attachment, UITypes.Button, UITypes.Links].includes(c.uidt) &&
+      ![UITypes.Attachment, UITypes.Button, UITypes.Links, UITypes.LinkToAnotherRecord].includes(c.uidt) &&
       !isReadOnlyVirtualCell(c),
   )
 })
@@ -333,7 +339,7 @@ onBeforeUnmount(() => {
           <!-- Todo: add docs link -->
           <NcButton size="small" type="secondary" @click.stop="navigateTo('/', { open: navigateToBlankTargetOpenOption })">
             <template #icon>
-              <GeneralIcon icon="externalLink" class="text-gray-600" />
+              <GeneralIcon icon="externalLink" class="text-nc-content-gray-subtle2" />
             </template>
 
             {{ $t('activity.goToDocs') }}
@@ -347,6 +353,7 @@ onBeforeUnmount(() => {
             :label="submitBtnLabel.label"
             :loading-label="submitBtnLabel.loadingLabel"
             :loading="saving"
+            theme="ai"
             @click.stop="emit('onSubmit')"
           >
             {{ submitBtnLabel.label }}
@@ -355,7 +362,7 @@ onBeforeUnmount(() => {
             </template>
           </NcButton>
           <NcButton size="small" type="text" @click.stop="isOpenConfigModal = false">
-            <GeneralIcon icon="close" class="text-gray-600" />
+            <GeneralIcon icon="close" class="text-nc-content-gray-subtle2" />
           </NcButton>
         </div>
 
@@ -368,7 +375,12 @@ onBeforeUnmount(() => {
                   <div class="text-base text-nc-content-gray font-bold flex-1">
                     {{ $t('general.configure') }}
                   </div>
-                  <div class="-my-1.5">
+                  <div
+                    class="-my-1.5"
+                    :class="{
+                      hidden: appInfo.env !== 'development' && appInfo.ee,
+                    }"
+                  >
                     <AiSettings
                       v-model:fk-integration-id="vModel.fk_integration_id"
                       v-model:model="vModel.model"
@@ -394,10 +406,9 @@ onBeforeUnmount(() => {
               >
                 <a-form-item class="!my-0" v-bind="validateInfos.formula_raw">
                   <div class="flex flex-col gap-2">
-                    <div class="font-bold">Input Prompt</div>
+                    <div class="font-bold">{{ $t('labels.inputPrompt') }}</div>
                     <div class="text-small leading-[18px] text-nc-content-gray-subtle2">
-                      Include at least one field in your prompt. Optionally, specify how the field's data should guide the AI's
-                      response and the format for the output.
+                      {{ $t('msg.info.aiButtonInputPromptHelp') }}
                     </div>
                   </div>
                   <div class="nc-prompt-input-wrapper bg-nc-bg-gray-light rounded-lg w-full mt-2">
@@ -405,23 +416,29 @@ onBeforeUnmount(() => {
                       v-model="vModel.formula_raw"
                       :options="availableFields"
                       :placeholder="inputFieldPlaceholder"
-                      prompt-field-tag-class-name="!bg-nc-bg-gray-medium !text-nc-content-gray"
+                      prompt-field-tag-class-name="!text-nc-content-purple-dark font-weight-500"
+                      suggestion-icon-class-name="!text-nc-content-purple-medium"
                     />
                     <div class="rounded-b-lg flex items-center gap-2 p-1">
                       <GeneralIcon icon="info" class="!text-nc-content-purple-medium h-4 w-4" />
-                      <span class="text-xs text-nc-content-gray-subtle2"
-                        >Mention fields using curly braces, e.g.
-                        <span class="text-nc-content-purple-dark">{Field name}</span>.</span
+                      <i18n-t
+                        keypath="msg.info.mentionFieldsUsingCurlyBraces"
+                        tag="span"
+                        class="text-xs text-nc-content-gray-subtle2"
                       >
+                        <template #fieldName>
+                          <span class="text-nc-content-purple-dark">{Field name}</span>
+                        </template>
+                      </i18n-t>
                     </div>
                   </div>
                 </a-form-item>
 
                 <a-form-item v-bind="validateInfos.output_column_ids" class="!mb-0 !mt-7">
                   <div class="flex flex-col gap-2">
-                    <div class="font-bold">Choose Output Fields To Be Generated by AI</div>
+                    <div class="font-bold">{{ $t('labels.chooseOutputFieldsForAi') }}</div>
                     <div class="text-small leading-[18px] text-nc-content-gray-subtle2">
-                      Choose the fields where the AI-generated data will be applied.
+                      {{ $t('msg.info.aiButtonOutputFieldsHelp') }}
                     </div>
                     <NcDropdown
                       v-model:visible="isOpenSelectOutputFieldDropdown"
@@ -431,7 +448,7 @@ onBeforeUnmount(() => {
                       <NcButton size="small" type="secondary" @click.stop>
                         <div class="flex items-center gap-2">
                           <GeneralIcon icon="plus" class="!text-current" />
-                          Select fields
+                          {{ $t('labels.selectFields') }}
                         </div>
                       </NcButton>
 
@@ -440,7 +457,7 @@ onBeforeUnmount(() => {
                           v-model:value="outputColumnIds"
                           v-model:open="isOpenSelectOutputFieldDropdown"
                           :list="outputFieldOptions"
-                          search-input-placeholder="Search"
+                          :search-input-placeholder="$t('general.search')"
                           option-label-key="title"
                           option-value-key="id"
                           :close-on-select="false"
@@ -448,9 +465,10 @@ onBeforeUnmount(() => {
                           is-multi-select
                           show-search-always
                           container-class-name="!max-h-[171px]"
+                          theme="ai"
                         >
                           <template #listItem="{ option, isSelected }">
-                            <NcCheckbox :checked="isSelected" />
+                            <NcCheckbox :checked="isSelected" theme="ai" />
 
                             <div class="inline-flex items-center gap-2 flex-1 truncate">
                               <SmartsheetHeaderIcon
@@ -468,8 +486,8 @@ onBeforeUnmount(() => {
                             </div>
                           </template>
                           <template #headerExtraRight>
-                            <NcBadge :border="false" color="brand"
-                              >{{ outputColumnIds.length }}
+                            <NcBadge :border="false" color="ai">
+                              {{ outputColumnIds.length }}
                               {{ $t(`objects.${outputColumnIds?.length === 1 ? 'field' : 'fields'}`) }}
                             </NcBadge>
                           </template>
@@ -505,18 +523,18 @@ onBeforeUnmount(() => {
             <!-- Right side -->
             <div
               ref="previewPanelDom"
-              class="h-full w-1/2 bg-[#FCF8FF] flex flex-col relative"
+              class="h-full w-1/2 bg-[#FCF8FF] dark:bg-nc-bg-gray-extralight flex flex-col relative"
               @scroll.passive="checkScrollTopMoreThanZero"
             >
               <div class="border-b-1 border-b-nc-border-gray-medium py-2.5 w-full">
                 <div class="flex items-center mx-auto px-6 w-full max-w-[568px]">
-                  <div class="text-base text-nc-content-gray font-bold flex-1">Test Data Generation</div>
+                  <div class="text-base text-nc-content-gray font-bold flex-1">{{ $t('title.testDataGeneration') }}</div>
                 </div>
               </div>
               <div class="flex flex-col gap-6 h-[calc(100%_-_45px)] nc-scrollbar-thin py-6">
                 <div v-if="aiError" class="nc-ai-button-config-right-section">
                   <div class="py-3 pl-3 pr-2 flex items-center gap-3 bg-nc-bg-red-light rounded-lg w-full">
-                    <GeneralIcon icon="ncInfoSolid" class="flex-none !text-nc-content-red-dark w-4 h-4" />
+                    <GeneralIcon icon="ncInfoSolid" class="flex-none !text-red-700 w-4 h-4" />
 
                     <div class="text-sm text-nc-content-gray-subtle flex-1 max-w-[calc(100%_-_24px)]">
                       <NcTooltip class="truncate" show-on-truncate-only>
@@ -530,8 +548,8 @@ onBeforeUnmount(() => {
                 </div>
 
                 <div class="nc-ai-button-config-right-section">
-                  <div class="px-3 py-1 text-nc-content-gray-subtle2 text-sm">Input fields</div>
-                  <div class="flex-1 flex border-1 bg-white border-nc-border-gray-medium rounded-xl mt-2 w-full">
+                  <div class="px-3 py-1 text-nc-content-gray-subtle2 text-sm">{{ $t('labels.inputFields') }}</div>
+                  <div class="flex-1 flex border-1 bg-nc-bg-default border-nc-border-gray-medium rounded-xl mt-2 w-full">
                     <a-collapse
                       v-model:active-key="expansionInputPanel"
                       ghost
@@ -570,7 +588,7 @@ onBeforeUnmount(() => {
                                   type="text"
                                   class="flex-1 children:children:w-full !font-bold !text-sm"
                                   :class="{
-                                    '!text-gray-900 !bg-gray-100': isOpenSelectRecordDropdown,
+                                    '!text-nc-content-gray-emphasis !bg-nc-bg-gray-light': isOpenSelectRecordDropdown,
                                   }"
                                   @click.stop
                                 >
@@ -593,7 +611,7 @@ onBeforeUnmount(() => {
                                       class="!leading-6"
                                     />
                                   </NcTooltip>
-                                  <div v-else class="flex-1 flex items-center gap-2">- Select Record -</div>
+                                  <div v-else class="flex-1 flex items-center gap-2">{{ $t('labels.selectRecord') }}</div>
                                   <GeneralLoader v-if="isLoadingViewData && !isOpenSelectRecordDropdown" size="regular" />
                                   <GeneralIcon
                                     v-else
@@ -609,7 +627,7 @@ onBeforeUnmount(() => {
                                     class="min-w-[500px] max-w-[576px] min-h-[296px] relative flex flex-col items-center justify-center gap-2 min-h-25 text-nc-content-brand"
                                   >
                                     <GeneralLoader size="large" class="flex-none" />
-                                    Loading records
+                                    {{ $t('general.loadingRecords') }}
                                   </div>
                                   <NcList
                                     v-else
@@ -617,7 +635,7 @@ onBeforeUnmount(() => {
                                     v-model:open="isOpenSelectRecordDropdown"
                                     :list="sampleRecords"
                                     show-search-always
-                                    search-input-placeholder="Search records"
+                                    :search-input-placeholder="$t('placeholder.searchRecords')"
                                     :item-height="60"
                                     class="!w-auto min-w-[550px] max-w-[550px]"
                                     container-class-name="!px-0 !pb-0"
@@ -641,7 +659,7 @@ onBeforeUnmount(() => {
                         </template>
 
                         <div v-if="!inputColumns.length" class="flex-1 flex text-nc-content-gray-muted text-small leading-[18px]">
-                          No input fields selected
+                          {{ $t('msg.info.noInputFieldsSelected') }}
                         </div>
                         <div v-else class="flex flex-col gap-4 w-full">
                           <LazySmartsheetRow :key="selectedRecordPk" :row="selectedRecord.row">
@@ -674,7 +692,7 @@ onBeforeUnmount(() => {
                                     v-if="isVirtualCol(field)"
                                     :model-value="selectedRecord?.row?.row?.[field.title]"
                                     class="mt-0 nc-input nc-cell"
-                                    :class="[`nc-form-input-${field.title?.replaceAll(' ', '')}`, { readonly: field?.read_only }]"
+                                    :class="[`nc-form-input-${toSafeClassName(field.title)}`, { readonly: field?.read_only }]"
                                     :column="field"
                                     :read-only="true"
                                   />
@@ -683,7 +701,7 @@ onBeforeUnmount(() => {
                                     v-else
                                     :model-value="selectedRecord?.row?.row?.[field.title]"
                                     class="nc-input truncate"
-                                    :class="[`nc-form-input-${field.title?.replaceAll(' ', '')}`, { readonly: field?.read_only }]"
+                                    :class="[`nc-form-input-${toSafeClassName(field.title)}`, { readonly: field?.read_only }]"
                                     :column="field"
                                     :edit-enabled="true"
                                     :read-only="true"
@@ -708,24 +726,26 @@ onBeforeUnmount(() => {
                   <NcTooltip :disabled="!!(selectedRecordPk && outputColumnIds.length && inputColumns.length)">
                     <template #title>
                       <div class="flex flex-col gap-2 py-1 px-0.5">
-                        <div class="text-[10px] leading-[14px] text-gray-300 uppercase mb-1">Preview checklist</div>
+                        <div class="text-[10px] leading-[14px] text-nc-content-brand-hover uppercase mb-1">
+                          {{ $t('labels.previewChecklist') }}
+                        </div>
 
                         <div class="flex gap-2">
                           <div
-                            class="h-4 w-4 rounded-full grid place-items-center children:(h-3.5 w-3.5 flex-none)"
+                            class="h-4 w-4 flex-none rounded-full grid place-items-center children:(h-3.5 w-3.5 flex-none)"
                             :class="
                               inputColumns.length
                                 ? 'bg-nc-bg-green-dark text-nc-content-green-dark'
                                 : 'bg-nc-bg-red-dark text-nc-content-red-dark'
                             "
                           >
-                            <GeneralIcon :icon="inputColumns.length ? 'check' : 'ncX'" />
+                            <GeneralIcon :icon="inputColumns.length ? 'check' : 'ncX'" class="flex-none" />
                           </div>
-                          <div>Use at least 1 Field in your Input prompt</div>
+                          <div>{{ $t('msg.info.aiButtonChecklistUseField') }}</div>
                         </div>
                         <div class="flex gap-2">
                           <div
-                            class="h-4 w-4 rounded-full grid place-items-center children:(h-3.5 w-3.5 flex-none)"
+                            class="h-4 w-4 flex-none rounded-full grid place-items-center children:(h-3.5 w-3.5 flex-none)"
                             :class="
                               outputColumnIds.length
                                 ? 'bg-nc-bg-green-dark text-nc-content-green-dark'
@@ -734,11 +754,11 @@ onBeforeUnmount(() => {
                           >
                             <GeneralIcon :icon="outputColumnIds.length ? 'check' : 'ncX'" />
                           </div>
-                          <div>Choose at least 1 Output Field</div>
+                          <div>{{ $t('msg.info.aiButtonChecklistChooseOutput') }}</div>
                         </div>
                         <div class="flex gap-2">
                           <div
-                            class="h-4 w-4 rounded-full grid place-items-center children:(h-3.5 w-3.5 flex-none)"
+                            class="h-4 w-4 flex-none rounded-full grid place-items-center children:(h-3.5 w-3.5 flex-none)"
                             :class="
                               selectedRecordPk
                                 ? 'bg-nc-bg-green-dark text-nc-content-green-dark'
@@ -747,14 +767,14 @@ onBeforeUnmount(() => {
                           >
                             <GeneralIcon :icon="selectedRecordPk ? 'check' : 'ncX'" />
                           </div>
-                          <div>Select sample record</div>
+                          <div>{{ $t('msg.info.aiButtonChecklistSelectRecord') }}</div>
                         </div>
                       </div>
                     </template>
                     <NcButton
                       size="small"
                       theme="ai"
-                      type="primary"
+                      type="secondary"
                       class="nc-ai-button-test-generate"
                       :disabled="aiLoading || !selectedRecordPk || !outputColumnIds.length || !inputColumns.length"
                       :loading="aiLoading && generatingPreview"
@@ -770,11 +790,11 @@ onBeforeUnmount(() => {
                         {{
                           aiLoading && generatingPreview
                             ? isAlreadyGenerated
-                              ? 'Re-generating data'
-                              : 'Generating data'
+                              ? $t('labels.regeneratingData')
+                              : $t('labels.generatingData')
                             : isAlreadyGenerated
-                            ? 'Re-generate data'
-                            : 'Generate data'
+                            ? $t('labels.regenerateData')
+                            : $t('labels.generateData')
                         }}
                       </div>
                     </NcButton>
@@ -795,7 +815,7 @@ onBeforeUnmount(() => {
                 </div>
                 <div class="nc-ai-button-config-right-section">
                   <div
-                    class="flex-1 flex border-1 bg-white border-nc-border-gray-medium rounded-xl w-full"
+                    class="flex-1 flex border-1 bg-nc-bg-default border-nc-border-gray-medium rounded-xl w-full"
                     :class="{
                       'nc-is-already-generated': isAlreadyGenerated,
                     }"
@@ -812,7 +832,7 @@ onBeforeUnmount(() => {
                           v-if="!outputColumnIds.length"
                           class="flex-1 flex text-nc-content-gray-muted text-small leading-[18px]"
                         >
-                          No output fields selected
+                          {{ $t('msg.info.noOutputFieldsSelected') }}
                         </div>
                         <div v-else class="flex flex-col gap-4 w-full">
                           <LazySmartsheetRow :row="previewOutputRow">
@@ -847,7 +867,7 @@ onBeforeUnmount(() => {
                                     v-if="isVirtualCol(field)"
                                     :model-value="previewOutputRow.row[field.title]"
                                     class="mt-0 nc-input nc-cell"
-                                    :class="[`nc-form-input-${field.title?.replaceAll(' ', '')}`, { readonly: field?.read_only }]"
+                                    :class="[`nc-form-input-${toSafeClassName(field.title)}`, { readonly: field?.read_only }]"
                                     :column="field"
                                     :read-only="true"
                                   />
@@ -856,7 +876,7 @@ onBeforeUnmount(() => {
                                     v-else
                                     v-model="previewOutputRow.row[field.title]"
                                     class="nc-input truncate"
-                                    :class="[`nc-form-input-${field.title?.replaceAll(' ', '')}`, { readonly: field?.read_only }]"
+                                    :class="[`nc-form-input-${toSafeClassName(field.title)}`, { readonly: field?.read_only }]"
                                     :column="field"
                                     :edit-enabled="true"
                                     :read-only="true"
@@ -901,12 +921,12 @@ onBeforeUnmount(() => {
 
 .nc-prompt-input-wrapper {
   @apply border-1 border-nc-border-gray-medium;
-  box-shadow: 0px 0px 4px 0px rgba(0, 0, 0, 0.08);
+  box-shadow: 0px 0px 4px 0px rgba(var(--rgb-base), 0.08);
 }
 
 .nc-ai-button-options-preview {
   @apply rounded-lg border-1 border-nc-border-gray-medium;
-  box-shadow: 0px 0px 4px 0px rgba(0, 0, 0, 0.08);
+  box-shadow: 0px 0px 4px 0px rgba(var(--rgb-base), 0.08);
 }
 
 .nc-ai-button-config-left-section {
@@ -968,9 +988,13 @@ onBeforeUnmount(() => {
   @apply !rounded-lg;
   transition: all 0.3s;
 
+  &:has(.nc-cell-currency) {
+    @apply h-8;
+  }
+
   &.nc-readonly-div-data-cell,
   &.nc-system-field {
-    @apply !border-gray-200;
+    @apply !border-nc-border-gray-medium;
 
     .nc-cell,
     .nc-virtual-cell {
@@ -980,7 +1004,7 @@ onBeforeUnmount(() => {
 
   &.nc-readonly-div-data-cell:focus-within,
   &.nc-system-field:focus-within {
-    @apply !border-gray-200;
+    @apply !border-nc-border-gray-medium;
   }
 
   &:focus-within:not(.nc-readonly-div-data-cell):not(.nc-system-field) {
@@ -1002,12 +1026,12 @@ onBeforeUnmount(() => {
     }
     :deep(.nc-virtual-cell-qrcode) {
       img {
-        @apply !h-[84px] border-1 border-solid border-gray-200 rounded;
+        @apply !h-[84px] border-1 border-solid border-nc-border-gray-medium rounded;
       }
     }
     :deep(.nc-virtual-cell-barcode) {
       .nc-barcode-container {
-        @apply border-1 rounded-lg border-gray-200 h-[64px] max-w-full p-2;
+        @apply border-1 rounded-lg border-nc-border-gray-medium h-[64px] max-w-full p-2;
         svg {
           @apply !h-full;
         }
@@ -1015,8 +1039,17 @@ onBeforeUnmount(() => {
     }
   }
 }
+
+:deep(.nc-data-cell > .nc-cell-longtext) {
+  .long-text-wrapper {
+    & > div {
+      @apply max-h-50 nc-scrollbar-thin;
+    }
+  }
+}
+
 .nc-data-cell:focus-within {
-  @apply !border-1 !border-purple-500;
+  @apply !border-1 !border-nc-border-purple;
 }
 :deep(.nc-system-field input) {
   @apply bg-transparent;

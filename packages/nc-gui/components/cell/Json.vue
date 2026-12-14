@@ -1,5 +1,13 @@
 <script setup lang="ts">
+import { defineAsyncComponent } from 'vue'
 import NcModal from '../nc/Modal.vue'
+
+const props = defineProps<Props>()
+
+const emits = defineEmits<Emits>()
+
+// Define Monaco Editor as an async component
+const MonacoEditor = defineAsyncComponent(() => import('~/components/monaco/Editor.vue'))
 
 type ModelValueType = string | Record<string, any> | undefined | null
 
@@ -10,10 +18,6 @@ interface Props {
 interface Emits {
   (event: 'update:modelValue', model: string | null): void
 }
-
-const props = defineProps<Props>()
-
-const emits = defineEmits<Emits>()
 
 const { showNull } = useGlobal()
 
@@ -30,6 +34,8 @@ const canvasSelectCell = inject(CanvasSelectCellInj, null)
 const isEditColumn = inject(EditColumnInj, ref(false))
 
 const isForm = inject(IsFormInj, ref(false))
+
+const column = inject(ColumnInj)
 
 const readOnly = inject(ReadonlyInj, ref(false))
 
@@ -185,20 +191,32 @@ const stopPropagation = (event: MouseEvent) => {
   event.stopPropagation()
 }
 
+const listners: Array<'click' | 'mousedown' | 'mouseup'> = ['click', 'mousedown', 'mouseup']
+
+const addListeners = (element: HTMLDivElement) => {
+  listners.forEach((listener) => {
+    element.addEventListener(listener, stopPropagation)
+  })
+}
+
+const removeListeners = (element: HTMLDivElement) => {
+  listners.forEach((listener) => {
+    element.removeEventListener(listener, stopPropagation)
+  })
+}
+
 watch(inputWrapperRef, () => {
   if (!isEditColumn.value) return
 
   // stop event propogation in edit to prevent close edit modal on clicking expanded modal overlay
   const modal = document.querySelector('.nc-json-expanded-modal') as HTMLElement
 
-  if (isExpanded.value && modal?.parentElement) {
-    modal.parentElement.addEventListener('click', stopPropagation)
-    modal.parentElement.addEventListener('mousedown', stopPropagation)
-    modal.parentElement.addEventListener('mouseup', stopPropagation)
-  } else if (modal?.parentElement) {
-    modal.parentElement.removeEventListener('click', stopPropagation)
-    modal.parentElement.removeEventListener('mousedown', stopPropagation)
-    modal.parentElement.removeEventListener('mouseup', stopPropagation)
+  if (!modal?.parentElement) return
+
+  removeListeners(modal.parentElement as HTMLDivElement)
+
+  if (isExpanded.value) {
+    addListeners(modal.parentElement as HTMLDivElement)
   }
 })
 
@@ -272,7 +290,15 @@ onUnmounted(() => {
     class="relative"
     :class="{ 'json-modal min-w-80': isExpanded, 'min-h-6 flex items-center': !isExpanded }"
   >
-    <div v-if="isExpanded" class="flex flex-col w-full" @mousedown.stop @mouseup.stop @click.stop>
+    <!-- `data-nc-overlay-field`: the form's edit guard ties this teleported editor to its field. -->
+    <div
+      v-if="isExpanded"
+      class="flex flex-col w-full"
+      :data-nc-overlay-field="isForm ? column?.title : undefined"
+      @mousedown.stop
+      @mouseup.stop
+      @click.stop
+    >
       <div class="flex flex-row justify-between items-center -mt-2 pb-3 nc-json-action" @mousedown.stop>
         <NcButton type="secondary" size="xsmall" class="!w-7 !h-7 !min-w-[fit-content]" @click.stop="closeJSONEditor">
           <component :is="iconMap.minimize" class="w-4 h-4" />
@@ -287,25 +313,36 @@ onUnmounted(() => {
         <div v-else></div>
       </div>
 
-      <LazyMonacoEditor
-        ref="inputWrapperRef"
-        :model-value="localValue ?? null"
-        class="min-w-full w-[40rem] resize overflow-auto expanded-editor"
-        :hide-minimap="true"
-        :disable-deep-compare="true"
-        :auto-focus="true"
-        :read-only="readOnly"
-        @update:model-value="localValue = $event"
-        @keydown.enter.stop
-        @keydown.alt.stop
-      />
+      <Suspense>
+        <template #default>
+          <MonacoEditor
+            ref="inputWrapperRef"
+            :model-value="localValue ?? null"
+            class="min-w-full w-[40rem] resize overflow-auto expanded-editor"
+            :hide-minimap="true"
+            :disable-deep-compare="true"
+            :auto-focus="true"
+            :read-only="readOnly"
+            :monaco-config="{
+              wordWrap: 'on',
+              wrappingStrategy: 'advanced',
+            }"
+            @update:model-value="localValue = $event"
+            @keydown.enter.stop
+            @keydown.alt.stop
+          />
+        </template>
+        <template #fallback>
+          <MonacoLoading class="min-w-full w-[40rem] expanded-editor" />
+        </template>
+      </Suspense>
 
-      <span v-if="error" class="nc-cell-field text-xs w-full py-1 text-red-500">
+      <span v-if="error" class="nc-cell-field text-xs w-full py-1 text-nc-content-red-medium">
         {{ error.toString() }}
       </span>
     </div>
     <span v-else-if="ncIsNull(vModel) && showNull" class="nc-cell-field nc-null uppercase">{{ $t('general.null') }}</span>
-    <LazyCellClampedText
+    <CellClampedText
       v-else
       :value="!ncIsUndefined(vModel) && !ncIsNull(vModel) ? stringifyProp(vModel) : ''"
       :lines="rowHeight"
@@ -341,12 +378,11 @@ onUnmounted(() => {
 .nc-expanded-cell .nc-cell-json .nc-cell-field {
   margin: 4px 0;
 }
-.nc-expand-col-JSON.nc-expanded-form-row .nc-cell-json {
-  min-height: 34px;
-  @apply !flex items-center max-w-full;
-  & > div {
-    @apply !max-w-full w-full;
-  }
+// Fill the field so the text isn't clamped short and the expand button sits on the right edge;
+// width 0 keeps a long value from widening the field past its neighbours.
+.nc-expanded-cell .nc-cell-json > div {
+  width: 0;
+  min-width: 100%;
 }
 
 .nc-default-value-wrapper,

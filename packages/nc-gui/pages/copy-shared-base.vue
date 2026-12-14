@@ -1,13 +1,26 @@
 <script lang="ts" setup>
 const route = useRoute()
 
-const { sharedBaseId } = useCopySharedBase()
+const { sharedBaseId, isUseThisTemplate, options, sourceUrl } = useCopySharedBase()
 
 const { forcedProjectId } = storeToRefs(useBase())
 
 onMounted(() => {
-  sharedBaseId.value = route.query.base as string
+  isUseThisTemplate.value = false
+
+  options.value.includeData = true
+  options.value.includeViews = true
+  options.value.includeInterfaces = true
+
+  // An explicit `?source=<origin>` wins over the origin of a full URL in `base`.
+  const { uuid, origin } = parseSharedBaseParam(route.query.base as string)
+
+  sharedBaseId.value = uuid
+
+  sourceUrl.value = (route.query.source as string) || origin || null
+
   if (forcedProjectId?.value) forcedProjectId.value = undefined
+
   navigateTo(`/`)
 })
 </script>

@@ -20,6 +20,7 @@ import type {
   FilterOptions,
   FilterVerificationResult,
   IFieldHandler,
+  SortOptions,
 } from './field-handler.interface';
 import type { Knex } from 'knex';
 import type { Filter } from '~/models';
@@ -46,12 +47,16 @@ import { YearGeneralHandler } from '~/db/field-handler/handlers/year/year.genera
 import { UserGeneralHandler } from '~/db/field-handler/handlers/user/user.general.handler';
 import { DurationGeneralHandler } from '~/db/field-handler/handlers/duration/duration.general.handler';
 import { CheckboxSqliteHandler } from '~/db/field-handler/handlers/checkbox/checkbox.sqlite.handler';
+import { CheckboxMssqlHandler } from '~/db/field-handler/handlers/checkbox/checkbox.mssql.handler';
 import { LongTextGeneralHandler } from '~/db/field-handler/handlers/long-text/long-text.general.handler';
+import { LongTextMysqlHandler } from '~/db/field-handler/handlers/long-text/long-text.mysql.handler';
 import { SingleLineTextGeneralHandler } from '~/db/field-handler/handlers/single-line-text/single-line-text.general.handler';
+import { LongTextPgHandler } from '~/db/field-handler/handlers/long-text/long-text.pg.handler';
 import { ComputedFieldHandler } from '~/db/field-handler/handlers/computed';
 import { DateTimeSQLiteHandler } from '~/db/field-handler/handlers/date-time/date-time.sqlite.handler';
 import { DateTimeMySQLHandler } from '~/db/field-handler/handlers/date-time/date-time.mysql.handler';
 import { DateTimePGHandler } from '~/db/field-handler/handlers/date-time/date-time.pg.handler';
+import { DateTimeMssqlHandler } from '~/db/field-handler/handlers/date-time/date-time.mssql.handler';
 import { DecimalMysqlHandler } from '~/db/field-handler/handlers/decimal/decimal.mysql.handler';
 import { DecimalSqliteHandler } from '~/db/field-handler/handlers/decimal/decimal.sqlite.handler';
 import { NumberPgHandler } from '~/db/field-handler/handlers/number/number.pg.handler';
@@ -60,17 +65,42 @@ import { NumberSqliteHandler } from '~/db/field-handler/handlers/number/number.s
 import { RatingMysqlHandler } from '~/db/field-handler/handlers/rating/rating.mysql.handler';
 import { RatingPgHandler } from '~/db/field-handler/handlers/rating/rating.pg.handler';
 import { RatingSqliteHandler } from '~/db/field-handler/handlers/rating/rating.sqlite.handler';
+import { ColourGeneralHandler } from '~/db/field-handler/handlers/colour/colour.general.handler';
 import { PercentMysqlHandler } from '~/db/field-handler/handlers/percent/percent.mysql.handler';
 import { PercentPgHandler } from '~/db/field-handler/handlers/percent/percent.pg.handler';
 import { PercentSqliteHandler } from '~/db/field-handler/handlers/percent/percent.sqlite.handler';
 import { UserPgHandler } from '~/db/field-handler/handlers/user/user.pg.handler';
 import { UserSqliteHandler } from '~/db/field-handler/handlers/user/user.sqlite.handler';
+import { GenericPgFieldHandler } from '~/db/field-handler/handlers/generic.pg';
+import { GenericSqliteFieldHandler } from '~/db/field-handler/handlers/generic.sqlite';
+import { MultiSelectMysqlHandler } from '~/db/field-handler/handlers/multi-select/multi-select.mysql.handler';
+import {
+  CreatedByGeneralHandler,
+  CreatedByPgHandler,
+  CreatedBySqliteHandler,
+  LastModifiedByGeneralHandler,
+  LastModifiedByPgHandler,
+  LastModifiedBySqliteHandler,
+} from '~/db/field-handler/handlers/user/created-modified-by.handlers';
 import { PhoneNumberGeneralHandler } from '~/db/field-handler/handlers/phone-number/phone-number.general.handler';
 import { Column } from '~/models';
 import { JsonPgHandler } from '~/db/field-handler/handlers/json/json.pg.handler';
+import { JsonMssqlHandler } from '~/db/field-handler/handlers/json/json.mssql.handler';
 import { DecimalPgHandler } from '~/db/field-handler/handlers/decimal/decimal.pg.handler';
 import { EmailGeneralHandler } from '~/db/field-handler/handlers/email/email.general.handler';
+import { UrlGeneralHandler } from '~/db/field-handler/handlers/url/url.general.handler';
 import { AttachmentGeneralHandler } from '~/db/field-handler/handlers/attachment/attachment.general.handler';
+import { TimeGeneralHandler } from '~/db/field-handler/handlers/time/time.general.handler';
+import { TimeMysqlHandler } from '~/db/field-handler/handlers/time/time.mysql.handler';
+import { TimeMssqlHandler } from '~/db/field-handler/handlers/time/time.mssql.handler';
+import { UuidPgHandler } from '~/db/field-handler/handlers/uuid/uuid.pg.handler';
+import { UuidMssqlHandler } from '~/db/field-handler/handlers/uuid/uuid.mssql.handler';
+import { CheckboxOracleHandler } from '~/db/field-handler/handlers/checkbox/checkbox.oracle.handler';
+import { DateTimeOracleHandler } from '~/db/field-handler/handlers/date-time/date-time.oracle.handler';
+import { TimeOracleHandler } from '~/db/field-handler/handlers/time/time.oracle.handler';
+import { LongTextOracleHandler } from '~/db/field-handler/handlers/long-text/long-text.oracle.handler';
+import { JsonOracleHandler } from '~/db/field-handler/handlers/json/json.oracle.handler';
+import { AttachmentOracleHandler } from '~/db/field-handler/handlers/attachment/attachment.oracle.handler';
 
 const CLIENT_DEFAULT = '_default';
 
@@ -100,19 +130,31 @@ const HANDLER_REGISTRY: Partial<
   },
   [UITypes.LongText]: {
     [CLIENT_DEFAULT]: LongTextGeneralHandler,
+    [ClientType.PG]: LongTextPgHandler,
+    [ClientType.MYSQL]: LongTextMysqlHandler,
+    [ClientType.ORACLE]: LongTextOracleHandler,
   },
   [UITypes.Attachment]: {
     [CLIENT_DEFAULT]: AttachmentGeneralHandler,
+    [ClientType.ORACLE]: AttachmentOracleHandler,
   },
   [UITypes.Checkbox]: {
     [CLIENT_DEFAULT]: CheckboxGeneralHandler,
     [ClientType.SQLITE]: CheckboxSqliteHandler,
+    [ClientType.MSSQL]: CheckboxMssqlHandler,
+    [ClientType.ORACLE]: CheckboxOracleHandler,
   },
   [UITypes.MultiSelect]: {
     [CLIENT_DEFAULT]: MultiSelectGeneralHandler,
+    [ClientType.PG]: GenericPgFieldHandler,
+    [ClientType.MYSQL]: MultiSelectMysqlHandler,
+    [ClientType.SQLITE]: GenericSqliteFieldHandler,
   },
   [UITypes.SingleSelect]: {
     [CLIENT_DEFAULT]: SingleSelectGeneralHandler,
+    [ClientType.PG]: GenericPgFieldHandler,
+    [ClientType.MYSQL]: MultiSelectMysqlHandler,
+    [ClientType.SQLITE]: GenericSqliteFieldHandler,
   },
   [UITypes.Date]: {
     [CLIENT_DEFAULT]: DateGeneralHandler,
@@ -120,7 +162,12 @@ const HANDLER_REGISTRY: Partial<
   [UITypes.Year]: {
     [CLIENT_DEFAULT]: YearGeneralHandler,
   },
-  [UITypes.Time]: {},
+  [UITypes.Time]: {
+    [CLIENT_DEFAULT]: TimeGeneralHandler,
+    [ClientType.MYSQL]: TimeMysqlHandler,
+    [ClientType.MSSQL]: TimeMssqlHandler,
+    [ClientType.ORACLE]: TimeOracleHandler,
+  },
   [UITypes.PhoneNumber]: {
     [CLIENT_DEFAULT]: PhoneNumberGeneralHandler,
   },
@@ -129,7 +176,12 @@ const HANDLER_REGISTRY: Partial<
     [CLIENT_DEFAULT]: EmailGeneralHandler,
   },
   [UITypes.URL]: {
+    [CLIENT_DEFAULT]: UrlGeneralHandler,
+  },
+  [UITypes.UUID]: {
     [CLIENT_DEFAULT]: GenericFieldHandler,
+    [ClientType.PG]: UuidPgHandler,
+    [ClientType.MSSQL]: UuidMssqlHandler,
   },
   [UITypes.Number]: {
     [CLIENT_DEFAULT]: NumberGeneralHandler,
@@ -151,8 +203,8 @@ const HANDLER_REGISTRY: Partial<
   },
   [UITypes.Percent]: {
     [CLIENT_DEFAULT]: PercentGeneralHandler,
-    [ClientType.PG]: PercentMysqlHandler,
-    [ClientType.MYSQL]: PercentPgHandler,
+    [ClientType.PG]: PercentPgHandler,
+    [ClientType.MYSQL]: PercentMysqlHandler,
     [ClientType.SQLITE]: PercentSqliteHandler,
   },
   [UITypes.Duration]: {
@@ -160,9 +212,12 @@ const HANDLER_REGISTRY: Partial<
   },
   [UITypes.Rating]: {
     [CLIENT_DEFAULT]: RatingGeneralHandler,
-    [ClientType.PG]: RatingMysqlHandler,
-    [ClientType.MYSQL]: RatingPgHandler,
+    [ClientType.PG]: RatingPgHandler,
+    [ClientType.MYSQL]: RatingMysqlHandler,
     [ClientType.SQLITE]: RatingSqliteHandler,
+  },
+  [UITypes.Colour]: {
+    [CLIENT_DEFAULT]: ColourGeneralHandler,
   },
   [UITypes.Formula]: {
     [CLIENT_DEFAULT]: FormulaGeneralHandler,
@@ -175,18 +230,32 @@ const HANDLER_REGISTRY: Partial<
     [ClientType.PG]: DateTimePGHandler,
     [ClientType.MYSQL]: DateTimeMySQLHandler,
     [ClientType.SQLITE]: DateTimeSQLiteHandler,
+    [ClientType.MSSQL]: DateTimeMssqlHandler,
+    [ClientType.ORACLE]: DateTimeOracleHandler,
   },
   [UITypes.CreatedTime]: {
-    [CLIENT_DEFAULT]: ComputedFieldHandler,
+    [CLIENT_DEFAULT]: DateTimeGeneralHandler,
+    [ClientType.PG]: DateTimePGHandler,
+    [ClientType.MYSQL]: DateTimeMySQLHandler,
+    [ClientType.SQLITE]: DateTimeSQLiteHandler,
+    [ClientType.MSSQL]: DateTimeMssqlHandler,
+    [ClientType.ORACLE]: DateTimeOracleHandler,
   },
   [UITypes.LastModifiedTime]: {
-    [CLIENT_DEFAULT]: ComputedFieldHandler,
+    [CLIENT_DEFAULT]: DateTimeGeneralHandler,
+    [ClientType.PG]: DateTimePGHandler,
+    [ClientType.MYSQL]: DateTimeMySQLHandler,
+    [ClientType.SQLITE]: DateTimeSQLiteHandler,
+    [ClientType.MSSQL]: DateTimeMssqlHandler,
+    [ClientType.ORACLE]: DateTimeOracleHandler,
   },
   [UITypes.AutoNumber]: {},
   [UITypes.Geometry]: {},
   [UITypes.JSON]: {
     [ClientType.PG]: JsonPgHandler,
     [ClientType.MYSQL]: JsonMySqlHandler,
+    [ClientType.MSSQL]: JsonMssqlHandler,
+    [ClientType.ORACLE]: JsonOracleHandler,
     [CLIENT_DEFAULT]: JsonGeneralHandler,
   },
   [UITypes.SpecificDBType]: {},
@@ -208,10 +277,14 @@ const HANDLER_REGISTRY: Partial<
     [ClientType.SQLITE]: UserSqliteHandler,
   },
   [UITypes.CreatedBy]: {
-    [CLIENT_DEFAULT]: ComputedFieldHandler,
+    [CLIENT_DEFAULT]: CreatedByGeneralHandler,
+    [ClientType.PG]: CreatedByPgHandler,
+    [ClientType.SQLITE]: CreatedBySqliteHandler,
   },
   [UITypes.LastModifiedBy]: {
-    [CLIENT_DEFAULT]: ComputedFieldHandler,
+    [CLIENT_DEFAULT]: LastModifiedByGeneralHandler,
+    [ClientType.PG]: LastModifiedByPgHandler,
+    [ClientType.SQLITE]: LastModifiedBySqliteHandler,
   },
 };
 
@@ -298,7 +371,7 @@ export class FieldHandler implements IFieldHandler {
   async applyFilters(filters: Filter[], options: FilterOptions = {}) {
     const model = options.baseModel?.model ?? this.info.baseModel.model;
     if (!model.columns) {
-      await model.getColumns(options.context ?? this.info.context);
+      await model.getColumns();
     }
     const qbHandlers: {
       handler: FilterOperationResult;
@@ -306,7 +379,11 @@ export class FieldHandler implements IFieldHandler {
       logicalOps?: string;
     }[] = [];
     let index = 0;
-    for (const filter of filters) {
+    for (const filter of filters ?? []) {
+      // a null/undefined entry carries no condition — skip it
+      if (!filter) {
+        continue;
+      }
       if (filter.is_group) {
         qbHandlers.push({
           handler: await this.applyFilterGroup(filter, options),
@@ -322,6 +399,11 @@ export class FieldHandler implements IFieldHandler {
             options.context,
             filter.fk_column_id,
           );
+        }
+        // Skip filters whose column was deleted — defense-in-depth against
+        // orphaned filter rows that weren't cleaned up on column deletion.
+        if (!column) {
+          continue;
         }
         qbHandlers.push({
           handler: await this.applyFilter(filter, column, options),
@@ -368,6 +450,32 @@ export class FieldHandler implements IFieldHandler {
     });
   }
 
+  /**
+   * Dispatch ORDER BY for a column through the type's handler. Each handler
+   * decides how its column should be sorted (User by display name, Formula
+   * by compiled SQL, etc.). Falls back to GenericFieldHandler.applySort
+   * (plain `qb.orderBy(column_name)`) when no type-specific handler is
+   * registered.
+   */
+  async applySort(
+    qb: Knex.QueryBuilder,
+    column: Column,
+    direction: 'asc' | 'desc',
+    options: SortOptions = {},
+  ): Promise<void> {
+    const knex = options.knex ?? this.info.knex;
+    const dbClient = (knex.clientType?.() ??
+      knex.client.config.client) as ClientType;
+    const handler =
+      this.getHandler(column.uidt, dbClient) ?? new GenericFieldHandler();
+    return handler.applySort(qb, column, direction, {
+      knex,
+      context: this.info.context,
+      baseModel: this.info.baseModel,
+      ...options,
+    });
+  }
+
   async verifyFilter(
     filter: Filter,
     column: Column,
@@ -388,13 +496,25 @@ export class FieldHandler implements IFieldHandler {
     const context = options.context ?? this.info.context;
     const model = baseModel.model;
     if (!model.columns) {
-      await model.getColumns(context);
+      await model.getColumns();
     }
     const traverseResult: FilterVerificationResult[] = [];
     await this.traverseFilters(filters, async (filter: Filter) => {
       let column = model.columns.find((col) => col.id === filter.fk_column_id);
       if (!column) {
         column = await this.getRelatedColumnById(context, filter.fk_column_id);
+      }
+      // Fail verification if the filter's column was deleted. This blocks the
+      // query rather than silently skipping — critical because filters may be
+      // RLS policies, and skipping those would leak restricted rows.
+      if (!column) {
+        traverseResult.push({
+          isValid: false,
+          errors: [
+            `Filter references a non-existent field (fk_column_id: ${filter.fk_column_id})`,
+          ],
+        });
+        return;
       }
       traverseResult.push(
         await this.verifyFilter(filter, column, {
@@ -434,7 +554,11 @@ export class FieldHandler implements IFieldHandler {
     handler: <T>(filter: Filter) => Promise<void | T>,
   ) {
     return Promise.all(
-      (filters ?? []).map(async (filter) => {
+      (Array.isArray(filters) ? filters : []).map(async (filter) => {
+        // a null/undefined entry carries no condition — skip it
+        if (!filter) {
+          return;
+        }
         // somehow filters is an array of array
         if (Array.isArray(filter)) {
           return this.traverseFilters(filter, handler);
@@ -463,6 +587,7 @@ export class FieldHandler implements IFieldHandler {
       metaService?: MetaService;
       logger?: Logger;
       baseModel?: IBaseModelSqlV2;
+      skipLengthLimit?: boolean;
     };
   }): Promise<{ value: any }> {
     const baseModel = params.options?.baseModel ?? this.info.baseModel;
@@ -531,13 +656,11 @@ export class FieldHandler implements IFieldHandler {
     // can be executed when awaited
   }): Promise<void> {
     const baseModel = params.options?.baseModel ?? this.info.baseModel;
-    const context =
-      params.options?.context ?? this.info.context ?? baseModel.context;
     const knex = baseModel.dbDriver;
     const dbClientType = (knex.clientType?.() ??
       knex.client.config.client) as ClientType;
     const data = Array.isArray(params.data) ? params.data : [params.data];
-    for (const column of (await baseModel.model.getColumns(context)).concat(
+    for (const column of (await baseModel.model.getColumns()).concat(
       params.options?.additionalColumns || [],
     )) {
       const handler = this.getHandler(column.uidt, dbClientType);

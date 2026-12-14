@@ -1,4 +1,10 @@
 // https://www.postgresql.org/docs/9.5/datatype.html
+import {
+  LOCALE_NUMBER_DIGITS,
+  LOCALE_NUMBER_REGEX,
+  NEGATIVE_REGEX,
+  sqlRegex,
+} from '~/db/sql-client/lib/pg/numericShape';
 
 const pgQueries = {
   columnList: {
@@ -240,9 +246,96 @@ AND t.table_name=?;`,
   BEGIN
     RETURN to_timestamp(value, format);
     EXCEPTION
-      WHEN others THEN RETURN NULL;  
+      WHEN others THEN RETURN NULL;
+  END;
+  $$ LANGUAGE plpgsql;
+CREATE OR REPLACE FUNCTION nc_iso_to_timestamp_safe(value text, keep_wall_time boolean) RETURNS TIMESTAMP AS $$
+  BEGIN
+    -- An offset (Z / +05:30) is honoured, landing in the session zone the app writes DateTime in.
+    -- keep_wall_time (Date targets) ignores it: ::timestamp drops the offset, so the date stays as written.
+    IF NOT keep_wall_time AND value ~* '\\d(\\.\\d+){0,1}\\s*(z|[+-]\\d{2}(:{0,1}\\d{2}){0,1})$' THEN
+      RETURN value::timestamptz::timestamp;
+    END IF;
+    RETURN value::timestamp;
+    EXCEPTION
+      WHEN others THEN RETURN NULL;
   END;
   $$ LANGUAGE plpgsql;`,
+      paramsHints: [],
+    },
+  },
+  // Text that is not valid JSON becomes NULL instead of failing the conversion.
+  jsonConversionFunction: {
+    default: {
+      sql: `CREATE OR REPLACE FUNCTION nc_to_json_safe(value text) RETURNS JSON AS $$
+  BEGIN
+    RETURN value::json;
+    EXCEPTION
+      WHEN others THEN RETURN NULL;
+  END;
+  $$ LANGUAGE plpgsql IMMUTABLE;`,
+      paramsHints: [],
+    },
+  },
+  // Mirrors the SDK's normalizeLocaleNumericString: a number is read by its own
+  // shape, and the locale's group character only settles a lone separator that
+  // could be one group (`1.234`).
+  localeNumberFunction: {
+    default: {
+      sql: `CREATE OR REPLACE FUNCTION nc_parse_locale_number(value text, locale_decimal text, locale_group text) RETURNS DECIMAL AS $$
+  DECLARE
+    compact text;
+    negative boolean;
+    dec text;
+    dec_at int;
+    digits text;
+  BEGIN
+    value := replace(value, chr(8722), '-');
+    -- Plain scientific notation (1e3).
+    IF value ~ '^\\s*[+-]{0,1}(\\d+(\\.\\d*){0,1}|\\.\\d+)[eE][+-]{0,1}\\d{1,3}\\s*$' THEN
+      RETURN value::decimal;
+    END IF;
+    -- Only a number with an optional sign, currency symbol/code or %; dates,
+    -- words and JSON are not numbers.
+    IF value !~ '${sqlRegex(LOCALE_NUMBER_REGEX)}' THEN
+      RETURN NULL;
+    END IF;
+    negative := value ~ '${NEGATIVE_REGEX}';
+    -- A symbol ending in a period (Rs., kr.) is not a decimal point.
+    compact := regexp_replace(
+      substring(regexp_replace(value, '^[^0-9]*[A-Za-z]\\.', '') FROM '${sqlRegex(
+        LOCALE_NUMBER_DIGITS,
+      )}'), '[^0-9.,]', '', 'g');
+    IF compact = '' THEN RETURN NULL; END IF;
+
+    IF position('.' IN compact) > 0 AND position(',' IN compact) > 0 THEN
+      -- both present: the later one separates the fraction
+      dec := CASE WHEN position('.' IN reverse(compact)) < position(',' IN reverse(compact)) THEN '.' ELSE ',' END;
+    ELSIF position('.' IN compact) > 0 OR position(',' IN compact) > 0 THEN
+      dec := CASE WHEN position('.' IN compact) > 0 THEN '.' ELSE ',' END;
+      IF length(compact) - length(replace(compact, dec, '')) > 1 THEN
+        dec := NULL; -- repeated: grouping
+      ELSIF compact ~ ('\\' || dec || '[0-9]{3}$')
+        AND split_part(compact, dec, 1) ~ '^[1-9][0-9]{0,2}$'
+        AND dec = locale_group THEN
+        dec := NULL; -- could be one group, and is the locale's group character
+      END IF;
+    END IF;
+
+    IF dec IS NULL THEN
+      digits := regexp_replace(compact, '[.,]', '', 'g');
+    ELSE
+      dec_at := length(compact) - position(dec IN reverse(compact)) + 1;
+      digits := regexp_replace(left(compact, dec_at - 1), '[.,]', '', 'g')
+        || '.' || regexp_replace(substr(compact, dec_at + 1), '[.,]', '', 'g');
+    END IF;
+
+    IF negative THEN digits := '-' || digits; END IF;
+    RETURN digits::decimal;
+  EXCEPTION WHEN others THEN
+    RETURN NULL;
+  END;
+  $$ LANGUAGE plpgsql IMMUTABLE;`,
       paramsHints: [],
     },
   },

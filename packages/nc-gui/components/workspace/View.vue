@@ -1,7 +1,9 @@
 <script lang="ts" setup>
 import { useTitle } from '@vueuse/core'
-import { PlanFeatureTypes, PlanTitles } from 'nocodb-sdk'
+import { PlanFeatureTypes } from 'nocodb-sdk'
 
+// The org admin panel's view of one workspace. On the workspace itself these
+// panes live on the settings page (`WorkspaceSettingsShell`).
 const props = defineProps<{
   workspaceId?: string
 }>()
@@ -11,21 +13,30 @@ const route = router.currentRoute
 
 const { t } = useI18n()
 
-const { hideSidebar } = storeToRefs(useSidebarStore())
+const { hideSidebar, isLeftSidebarOpen } = storeToRefs(useSidebarStore())
 
-const { isUIAllowed, isBaseRolesLoaded } = useRoles()
+const { isUIAllowed, isBaseRolesLoaded, loadRoles } = useRoles()
+
+const isAdminPanel = inject(IsAdminPanelInj, ref(false))
+
+const { isMobileMode } = useGlobal()
 
 const workspaceStore = useWorkspace()
 
-const { loadRoles } = useRoles()
 const { activeWorkspace: _activeWorkspace, workspaces, deletingWorkspace } = storeToRefs(workspaceStore)
 const { loadCollaborators, loadWorkspace } = workspaceStore
-const { appInfo } = useGlobal()
 
 const orgStore = useOrg()
 const { orgId, org } = storeToRefs(orgStore)
 
-const { isWsAuditEnabled, handleUpgradePlan, isPaymentEnabled, getFeature } = useEeConfig()
+const {
+  isWsAuditEnabled,
+  handleUpgradePlan,
+  blockTeamsManagement,
+  blockWorkspaceSso,
+  showUpgradeToUseWorkspaceSso,
+  getMinPlanTitleForFeature,
+} = useEeConfig()
 
 const currentWorkspace = computedAsync(async () => {
   if (deletingWorkspace.value) return
@@ -43,6 +54,8 @@ const currentWorkspace = computedAsync(async () => {
   return ws
 })
 
+const { hasTeamsEditPermission, wsTabVisibility } = useWorkspaceTabVisibility(currentWorkspace, { isAdminPanel })
+
 const tab = computed({
   get() {
     return route.value.query?.tab ?? 'collaborators'
@@ -52,13 +65,18 @@ const tab = computed({
       return handleUpgradePlan({
         title: t('upgrade.upgradeToAccessWsAudit'),
         content: t('upgrade.upgradeToAccessWsAuditSubtitle', {
-          plan: PlanTitles.ENTERPRISE,
+          plan: getMinPlanTitleForFeature(PlanFeatureTypes.FEATURE_AUDIT_WORKSPACE),
         }),
         limitOrFeature: PlanFeatureTypes.FEATURE_AUDIT_WORKSPACE,
+        triggerSource: 'ws-home-audit',
       })
     }
 
-    if (tab === 'collaborators' && isUIAllowed('workspaceCollaborators')) {
+    if (tab === 'sso' && showUpgradeToUseWorkspaceSso({ triggerSource: 'ws-home-sso' })) {
+      return
+    }
+
+    if (['collaborators', 'teams'].includes(tab) && isUIAllowed('workspaceCollaborators')) {
       loadCollaborators({} as any, props.workspaceId)
     }
 
@@ -66,21 +84,12 @@ const tab = computed({
   },
 })
 
-const isWorkspaceSsoAvail = computed(() => {
-  if (isEeUI && appInfo.value?.isCloud && getFeature(PlanFeatureTypes.FEATURE_SSO)) {
-    return true
-  }
-  return false
-})
-
 watch(
   () => currentWorkspace.value?.title,
-  (title) => {
-    if (!title) return
+  (wsTitle) => {
+    if (!wsTitle) return
 
-    const capitalizedTitle = title.charAt(0).toUpperCase() + title.slice(1)
-
-    useTitle(capitalizedTitle)
+    useTitle(wsTitle.charAt(0).toUpperCase() + wsTitle.slice(1))
   },
   {
     immediate: true,
@@ -98,13 +107,18 @@ onMounted(() => {
 })
 
 watch(
-  () => route.value.query?.tab,
+  () => tab.value,
   async (newTab) => {
     await until(() => isBaseRolesLoaded.value).toBeTruthy()
 
-    if (!isUIAllowed('workspaceCollaborators')) {
+    if (!isAdminPanel.value && !isUIAllowed('workspaceCollaborators') && isEeUI) {
       tab.value = 'settings'
-    } else if (!isWsAuditEnabled.value && newTab === 'audits') {
+    } else if (
+      (!isWsAuditEnabled.value && newTab === 'audits') ||
+      // blockTeamsManagement deliberately absent: a blocked plan now renders the
+      // upgrade card on the teams tab rather than being bounced to collaborators
+      ((!isEeUI || !hasTeamsEditPermission.value) && newTab === 'teams')
+    ) {
       tab.value = 'collaborators'
     }
   },
@@ -123,21 +137,29 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div v-if="currentWorkspace" class="flex w-full flex-col nc-workspace-settings">
+  <div v-if="currentWorkspace" class="flex w-full flex-col nc-workspace-settings h-full overflow-hidden">
     <div
       v-if="!props.workspaceId"
       class="min-w-0 p-2 h-[var(--topbar-height)] border-b-1 border-nc-border-gray-medium flex items-center gap-2"
     >
-      <div class="flex-1 nc-breadcrumb nc-no-negative-margin pl-1 nc-workspace-title">
-        <div class="nc-breadcrumb-item capitalize">
+      <GeneralOpenLeftSidebarBtn v-if="isMobileMode && !isLeftSidebarOpen" />
+      <div
+        class="flex-1 nc-breadcrumb nc-no-negative-margin pl-1 nc-workspace-title"
+        :class="{
+          'max-w-[calc(100%_-_52px)]': isMobileMode,
+        }"
+      >
+        <div class="nc-breadcrumb-item capitalize truncate">
           {{ currentWorkspace?.title }}
         </div>
         <GeneralIcon icon="ncSlash1" class="nc-breadcrumb-divider" />
 
-        <h1 class="nc-breadcrumb-item active">
+        <h1 class="nc-breadcrumb-item active truncate">
           {{ $t('title.teamAndSettings') }}
         </h1>
       </div>
+
+      <GeneralHideLeftSidebarBtn v-if="isMobileMode && isLeftSidebarOpen" />
     </div>
     <template v-else>
       <div class="nc-breadcrumb px-2">
@@ -174,11 +196,11 @@ onBeforeUnmount(() => {
       </NcPageHeader>
     </template>
 
-    <NcTabs v-model:active-key="tab">
+    <NcTabs v-model:active-key="tab" class="flex-1 min-h-0">
       <template #leftExtra>
         <div class="w-3"></div>
       </template>
-      <template v-if="isUIAllowed('workspaceCollaborators')">
+      <template v-if="wsTabVisibility.collaborators">
         <a-tab-pane key="collaborators" class="w-full h-full">
           <template #tab>
             <div class="tab-title">
@@ -187,51 +209,95 @@ onBeforeUnmount(() => {
             </div>
           </template>
 
-          <WorkspaceCollaboratorsList :workspace-id="currentWorkspace.id" />
+          <WorkspaceCollaboratorsList :workspace-id="currentWorkspace.id" :is-active="tab === 'collaborators'" />
         </a-tab-pane>
-      </template>
-      <template
-        v-if="isEeUI && !props.workspaceId && !currentWorkspace?.fk_org_id && isPaymentEnabled && isUIAllowed('workspaceBilling')"
-      >
-        <a-tab-pane key="billing" class="w-full">
+
+        <a-tab-pane v-if="wsTabVisibility.teams" key="teams" class="w-full h-full">
           <template #tab>
-            <div class="tab-title" data-testid="nc-workspace-settings-tab-billing">
-              <GeneralIcon icon="ncDollarSign" class="flex-none h-4 w-4" />
-              {{ $t('general.billing') }}
+            <div class="tab-title">
+              <GeneralIcon icon="ncBuilding" class="h-4 w-4" />
+              {{ $t('general.teams') }}
+              <LazyPaymentUpgradeBadge :feature="PlanFeatureTypes.FEATURE_TEAM_MANAGEMENT" remove-click />
             </div>
           </template>
 
-          <PaymentBillingPage />
+          <PaymentUpgradeFeatureCard
+            v-if="blockTeamsManagement"
+            :feature="PlanFeatureTypes.FEATURE_TEAM_MANAGEMENT"
+            :title="$t('labels.baseNav.upgradeTitleTeams')"
+            :detail="$t('labels.baseNav.upgradeDescTeams')"
+            icon="ncBuilding"
+            trigger-source="ws-teams-page"
+          />
+          <WorkspaceTeams v-else :workspace-id="currentWorkspace.id" :is-active="tab === 'teams'" />
         </a-tab-pane>
       </template>
+      <template v-if="!isMobileMode">
+        <template v-if="wsTabVisibility.billing">
+          <a-tab-pane key="billing" class="w-full">
+            <template #tab>
+              <div class="tab-title" data-testid="nc-workspace-settings-tab-billing">
+                <GeneralIcon icon="ncDollarSign" class="flex-none h-4 w-4" />
+                {{ $t('general.billing') }}
+              </div>
+            </template>
 
-      <template v-if="isEeUI && !props.workspaceId && isWsAuditEnabled && isUIAllowed('workspaceAuditList')">
-        <a-tab-pane key="audits" class="w-full">
-          <template #tab>
-            <div class="tab-title" data-testid="nc-workspace-settings-tab-audits">
-              <GeneralIcon icon="audit" class="h-4 w-4" />
-              {{ $t('title.audits') }}
-            </div>
-          </template>
-          <WorkspaceAudits v-if="isWsAuditEnabled" />
-          <div v-else>&nbsp;</div>
-        </a-tab-pane>
+            <PaymentBillingPage />
+          </a-tab-pane>
+        </template>
+
+        <template v-if="wsTabVisibility.usage">
+          <a-tab-pane key="usage" class="w-full">
+            <template #tab>
+              <div class="tab-title" data-testid="nc-workspace-settings-tab-usage">
+                <GeneralIcon icon="ncBarChart2" class="flex-none h-4 w-4" />
+                {{ $t('general.usage') }}
+              </div>
+            </template>
+
+            <WorkspaceUsage :workspace-id="currentWorkspace.id" />
+          </a-tab-pane>
+        </template>
+
+        <template v-if="wsTabVisibility.audits">
+          <a-tab-pane key="audits" class="w-full">
+            <template #tab>
+              <div class="tab-title" data-testid="nc-workspace-settings-tab-audits">
+                <GeneralIcon icon="audit" class="h-4 w-4" />
+                {{ $t('title.audits') }}
+                <LazyPaymentUpgradeBadge
+                  :feature="PlanFeatureTypes.FEATURE_AUDIT_WORKSPACE"
+                  :feature-enabled-callback="() => isWsAuditEnabled"
+                  remove-click
+                />
+              </div>
+            </template>
+            <WorkspaceAudits v-if="isWsAuditEnabled" />
+            <div v-else>&nbsp;</div>
+          </a-tab-pane>
+        </template>
+
+        <template v-if="wsTabVisibility.sso">
+          <a-tab-pane key="sso" class="w-full">
+            <template #tab>
+              <div class="tab-title" data-testid="nc-workspace-settings-tab-sso">
+                <GeneralIcon icon="sso" class="flex-none h-4 w-4" />
+                {{ $t('title.sso') }}
+                <LazyPaymentUpgradeBadge
+                  :feature="PlanFeatureTypes.FEATURE_SSO"
+                  :feature-enabled-callback="() => !blockWorkspaceSso"
+                  remove-click
+                />
+              </div>
+            </template>
+
+            <WorkspaceSso v-if="!blockWorkspaceSso" class="!h-[calc(100vh-92px)]" />
+            <div v-else>&nbsp;</div>
+          </a-tab-pane>
+        </template>
       </template>
 
-      <template v-if="isWorkspaceSsoAvail && !currentWorkspace?.fk_org_id && isUIAllowed('workspaceSSO')">
-        <a-tab-pane key="sso" class="w-full">
-          <template #tab>
-            <div class="tab-title" data-testid="nc-workspace-settings-tab-billing">
-              <GeneralIcon icon="sso" class="flex-none h-4 w-4" />
-              {{ $t('title.sso') }}
-            </div>
-          </template>
-
-          <WorkspaceSso class="!h-[calc(100vh_-_92px)]" />
-        </a-tab-pane>
-      </template>
-
-      <a-tab-pane key="settings" class="w-full">
+      <a-tab-pane v-if="wsTabVisibility.settings" key="settings" class="w-full">
         <template #tab>
           <div class="tab-title" data-testid="nc-workspace-settings-tab-settings">
             <GeneralIcon icon="ncSettings" class="h-4 w-4" />
@@ -256,6 +322,10 @@ onBeforeUnmount(() => {
 
 :deep(.ant-tabs-tab) {
   @apply pt-2 pb-3;
+}
+
+:deep(.ant-tabs-tab + .ant-tabs-tab) {
+  @apply !ml-3;
 }
 
 .ant-tabs-content-top {

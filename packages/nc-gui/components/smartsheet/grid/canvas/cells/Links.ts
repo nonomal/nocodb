@@ -2,7 +2,23 @@ import { isBoxHovered, renderSingleLineText, renderTagLabel } from '../utils/can
 
 export const LinksCellRenderer: CellRenderer = {
   render: (ctx, props) => {
-    const { column, value, x, y, width, height, padding, t, spriteLoader, mousePosition, readonly, setCursor, selected } = props
+    const {
+      column,
+      value,
+      x,
+      y,
+      width,
+      height,
+      padding,
+      t,
+      spriteLoader,
+      mousePosition,
+      readonly,
+      setCursor,
+      selected,
+      getColor,
+      isSimpleLinkRecordList,
+    } = props
 
     const parsedValue = +value || 0
 
@@ -24,7 +40,7 @@ export const LinksCellRenderer: CellRenderer = {
         text,
         maxWidth: width - padding * 2 - 20,
         fontFamily: '500 13px Inter',
-        fillStyle: 'rgb(67, 81, 232)',
+        fillStyle: getColor('rgb(67, 81, 232)', themeV4Colors.brand['500']),
         height,
       })
 
@@ -36,7 +52,7 @@ export const LinksCellRenderer: CellRenderer = {
         text,
         maxWidth: width - padding * 2 - 20,
         fontFamily: '500 13px Inter',
-        fillStyle: 'rgb(67, 81, 232)',
+        fillStyle: getColor('rgb(67, 81, 232)', themeV4Colors.brand['500']),
         height,
         underline: selected && isHoverOverText,
       })
@@ -45,13 +61,17 @@ export const LinksCellRenderer: CellRenderer = {
         setCursor('pointer')
       }
 
-      if (selected && !readonly) {
+      // Simple link picker (interface inline edit) reads as a select — a chevron on
+      // hover/selection, in readonly too (there it opens the linked-records browse,
+      // like the classic expand button)
+      const isCellHovered = isBoxHovered({ x, y, width, height }, mousePosition)
+      if (isSimpleLinkRecordList ? selected || isCellHovered : selected && !readonly) {
         spriteLoader.renderIcon(ctx, {
-          icon: 'ncPlus',
+          icon: isSimpleLinkRecordList ? 'chevronDown' : 'ncPlus',
           x: x + width - 16 - padding,
           y: y + 7,
           size: 16,
-          color: '#374151',
+          color: getColor(themeV4Colors.gray[isSimpleLinkRecordList ? '500' : '700']),
         })
 
         if (isBoxHovered({ x: x + width - 16 - padding, y: y + 7, width: 16, height: 16 }, mousePosition)) {

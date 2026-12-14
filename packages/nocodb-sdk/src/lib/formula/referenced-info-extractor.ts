@@ -5,7 +5,7 @@ import {
   BinaryExpressionNode,
   CallExpressionNode,
   ParsedFormulaNode,
-} from './operators';
+} from './types';
 import { ReferencedInfo } from './types';
 import { arrFlatMap } from '../arrayHelpers';
 
@@ -50,21 +50,22 @@ const filterReferencedInfoByUidt = ({
   defaultUidt: UITypes;
   isPureOperation?: boolean;
 }): ReferencedInfo => {
-  const referencedColumn =
-    referencedInfo.referencedColumn &&
-    allowedUidts.includes(referencedInfo.referencedColumn.uidt as UITypes) &&
-    (isPureOperation ||
-      !IMPURE_OPR_UIDT_MAP.has(referencedInfo.referencedColumn.uidt as UITypes))
-      ? referencedInfo.referencedColumn
-      : undefined;
+  let referencedColumn = referencedInfo.referencedColumn;
+  if (referencedColumn && !isPureOperation) {
+    referencedColumn =
+      allowedUidts.includes(referencedInfo.referencedColumn.uidt as UITypes) &&
+      !IMPURE_OPR_UIDT_MAP.has(referencedInfo.referencedColumn.uidt as UITypes)
+        ? referencedInfo.referencedColumn
+        : undefined;
+  }
   let uidtCandidates =
     referencedInfo.uidtCandidates?.filter((uidt) =>
       allowedUidts.includes(uidt)
     ) ?? [];
   if (!isPureOperation) {
-    uidtCandidates = uidtCandidates.map((c) =>
-      IMPURE_OPR_UIDT_MAP.get(c as UITypes) ?? c
-    ).filter(k => k);
+    uidtCandidates = uidtCandidates
+      .map((c) => IMPURE_OPR_UIDT_MAP.get(c as UITypes) ?? c)
+      .filter((k) => k);
   }
   return {
     ...referencedInfo,
@@ -108,8 +109,9 @@ export const getReferencedInfoFromArgs = (
   } = { isPureOperation: false }
 ): ReferencedInfo => {
   let referencedColumn: { id: string; uidt: string };
-  let invalidForReferenceColumn = nodes
-    .some(c => c.invalidForReferenceColumn);
+  let invalidForReferenceColumn = nodes.some(
+    (c) => c.invalidForReferenceColumn
+  );
   const referencedColumns = invalidForReferenceColumn
     ? []
     : nodes.map((k) => k.referencedColumn).filter((k) => k);
@@ -119,8 +121,7 @@ export const getReferencedInfoFromArgs = (
   } else if (uniqueLength > 1) {
     invalidForReferenceColumn = true;
   }
-  const uidtCandidates = arrFlatMap(nodes
-    .map((k) => k.uidtCandidates));
+  const uidtCandidates = arrFlatMap(nodes.map((k) => k.uidtCandidates));
   const referencedInfo = {
     referencedColumn,
     uidtCandidates,
@@ -252,6 +253,9 @@ export const extractCallExpressionReferencedInfo = ({
     case 'ROUNDDOWN':
     case 'ROUNDUP':
     case 'JSON_EXTRACT':
+    case 'SUBSTITUTE':
+    case 'TEXTBEFORE':
+    case 'TEXTAFTER':
     case 'SUBSTR': {
       nodeArgs = nodeArgs.slice(0, 1);
       break;
@@ -272,6 +276,8 @@ export const extractCallExpressionReferencedInfo = ({
     case 'YEAR':
     case 'HOUR':
     case 'WEEKDAY':
+    case 'WEEKNUM':
+    case 'WORKDAY_DIFF':
     case 'LEN':
     case 'DATESTR':
     case 'AND':
@@ -280,6 +286,19 @@ export const extractCallExpressionReferencedInfo = ({
     case 'COUNTA':
     case 'COUNT':
     case 'COUNTALL':
+    case 'MINUTE':
+    case 'SECOND':
+    case 'NOT':
+    case 'IS_SAME':
+    case 'IS_AFTER':
+    case 'IS_BEFORE':
+    case 'FROMNOW':
+    case 'TONOW':
+    case 'DATETIME_PARSE':
+    case 'FIND':
+    case 'TEXTSPLIT':
+    case 'ARRAYJOIN':
+    case 'ARRAYCOUNT':
     case 'SEARCH': {
       nodeArgs = [];
       break;
@@ -292,6 +311,48 @@ export const extractCallExpressionReferencedInfo = ({
       nodeArgs = nodeArgs.slice(0, 1);
       isPureOperation = true;
       break;
+    }
+
+    // keeps a field's display only when every array comes from that same field
+    case 'ARRAYFLATTEN': {
+      const uniqueReferencedColumnIds = arrUniq(
+        nodeArgs.map((n) => n.referencedColumn?.id)
+      );
+      if (
+        nodeArgs.some((n) => !n.referencedColumn?.id) ||
+        uniqueReferencedColumnIds.length !== 1
+      ) {
+        return {
+          uidtCandidates: [UITypes.SingleLineText],
+          invalidForReferenceColumn: true,
+        } as ReferencedInfo;
+      }
+      isPureOperation = true;
+      break;
+    }
+
+    // a date with no time: shown as one, never as midnight in some timezone
+    case 'TODAY': {
+      return {
+        uidtCandidates: [UITypes.Date],
+        invalidForReferenceColumn: true,
+      } as ReferencedInfo;
+    }
+
+    // always a plain date: borrow the start date's display only from a Date field
+    case 'WORKDAY': {
+      const info = getReferencedInfoFromArgs(
+        nodeArgs.slice(0, 1),
+        parsedTree.dataType,
+        { isPureOperation: true }
+      );
+      const isDateRef = info.referencedColumn?.uidt === UITypes.Date;
+      return {
+        ...info,
+        referencedColumn: isDateRef ? info.referencedColumn : undefined,
+        invalidForReferenceColumn: info.invalidForReferenceColumn || !isDateRef,
+        uidtCandidates: [UITypes.Date],
+      } as ReferencedInfo;
     }
 
     case 'IF': {

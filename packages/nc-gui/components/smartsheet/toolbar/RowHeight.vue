@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { type GridType, ViewTypes } from 'nocodb-sdk'
+import { type GridType, type ListType, ViewTypes } from 'nocodb-sdk'
 
 const rowHeightOptions: { icon: keyof typeof iconMap; heightClass: string }[] = [
   {
@@ -20,6 +20,8 @@ const rowHeightOptions: { icon: keyof typeof iconMap; heightClass: string }[] = 
   },
 ]
 
+const { t } = useI18n()
+
 const { isSharedBase } = storeToRefs(useBase())
 
 const viewStore = useViewsStore()
@@ -32,46 +34,76 @@ const isPublic = inject(IsPublicInj, ref(false))
 
 const isLocked = inject(IsLockedInj, ref(false))
 
-const { isUIAllowed } = useRoles()
+const { canUpdateViewMeta } = useViewColumnsOrThrow()
 
-const { addUndo, defineViewScope } = useUndoRedo()
+const { isList } = useSmartsheetStoreOrThrow()
+
+const listViewStore = isList.value ? useListViewStoreOrThrow() : undefined
+
+const _isListConfigured = computed(
+  () => (listViewStore?.isConfigured.value ?? false) && (listViewStore?.levels.value?.length ?? 0) > 1,
+)
 
 const open = ref(false)
 
-const updateRowHeight = async (rh: number, undo = false) => {
+const viewType = computed(() => (isList.value ? ViewTypes.LIST : ViewTypes.GRID))
+
+const currentRowHeight = computed(() => {
+  if (isList.value) {
+    return (view.value?.view as ListType)?.row_height
+  }
+  return (view.value?.view as GridType)?.row_height
+})
+
+const updateRowHeight = async (rh: number) => {
   if (isLocked.value) return
 
   if (view.value?.id) {
-    if (rh === (view.value.view as GridType).row_height) return
-    if (!undo) {
-      addUndo({
-        redo: {
-          fn: (r: number) => updateRowHeight(r, true),
-          args: [rh],
-        },
-        undo: {
-          fn: (r: number) => updateRowHeight(r, true),
-          args: [(view.value.view as GridType).row_height || 0],
-        },
-        scope: defineViewScope({ view: view.value }),
-      })
-    }
+    if (rh === currentRowHeight.value) return
 
     try {
-      if (!isPublic.value && !isSharedBase.value && isUIAllowed('viewCreateOrEdit')) {
-        await updateViewMeta(view.value.id, ViewTypes.GRID, {
+      await updateViewMeta(
+        view.value.id,
+        viewType.value,
+        {
           row_height: rh,
-        })
-      }
+        },
+        {
+          skipNetworkCall: isPublic.value || isSharedBase.value || !canUpdateViewMeta.value,
+        },
+      )
 
       open.value = false
     } catch (e: any) {
-      message.error((await extractSdkResponseErrorMsg(e)) || 'There was an error while updating view!')
+      message.error((await extractSdkResponseErrorMsg(e)) || t('msg.error.errorWhileUpdatingView'))
     }
   }
 }
 
+const _wrapHeaders = computed({
+  get: () => {
+    if (!isList.value || !listViewStore?.selectedLevel.value) return false
+    return !!listViewStore.selectedLevel.value.wrap_headers
+  },
+  set: async (val: boolean) => {
+    if (isLocked.value || !view.value?.id || !isList.value || !listViewStore?.selectedLevel.value) return
+
+    const updatedLevels = listViewStore.levels.value.map((l) =>
+      l.id === listViewStore!.selectedLevel.value?.id ? { ...l, wrap_headers: val } : { ...l },
+    )
+    await listViewStore.saveLevelConfiguration({ levels: updatedLevels })
+  },
+})
+
 useMenuCloseOnEsc(open)
+
+useRowHeightCommands({
+  view,
+  isDisabled: computed(() => isPublic.value || isLocked.value),
+  options: rowHeightOptions,
+  current: currentRowHeight,
+  update: updateRowHeight,
+})
 </script>
 
 <template>
@@ -86,6 +118,7 @@ useMenuCloseOnEsc(open)
       <NcButton
         v-e="['c:row-height']"
         class="nc-height-menu-btn nc-toolbar-btn !border-0 !h-7 !px-1.5 !min-w-7"
+        :aria-label="$t('objects.rowHeight')"
         size="small"
         type="secondary"
         :show-as-disabled="isLocked"
@@ -116,11 +149,24 @@ useMenuCloseOnEsc(open)
             </div>
             <component
               :is="iconMap.check"
-              v-if="i === 0 ? !(view?.view as GridType).row_height: (view?.view as GridType).row_height === i"
+              v-if="i === 0 ? !currentRowHeight : currentRowHeight === i"
               class="text-primary w-4 h-4"
             />
           </div>
         </div>
+        <!--        <template v-if="isList">
+          <div class="border-t border-nc-border-gray-medium">
+            <SmartsheetToolbarListLevelSelector v-if="_isListConfigured" class="py-2" />
+            <div class="flex items-center px-2">
+              <NcSwitch v-model:checked="_wrapHeaders" size="small" class="nc-switch" :disabled="isLocked">
+                <div class="text-sm text-nc-content-gray">
+                  {{ $t('labels.wrapHeaders') || 'Wrap headers' }}
+                </div>
+              </NcSwitch>
+            </div>
+          </div>
+        </template> -->
+
         <GeneralLockedViewFooter v-if="isLocked" class="-mx-1.5 -mb-1.5" @on-open="open = false" />
       </div>
     </template>

@@ -10,6 +10,11 @@ import {
 } from '~/utils/globals';
 import NocoCache from '~/cache/NocoCache';
 import { extractProps } from '~/helpers/extractProps';
+import {
+  getModelContext,
+  setModelContext,
+  throwMissingContext,
+} from '~/helpers/modelContext';
 
 export default class ModelRoleVisibility implements ModelRoleVisibilityType {
   id?: string;
@@ -25,11 +30,24 @@ export default class ModelRoleVisibility implements ModelRoleVisibilityType {
     Object.assign(this, body);
   }
 
+  get context(): NcContext {
+    const ctx = getModelContext(this);
+    if (ctx) return ctx;
+    if (this.fk_workspace_id && this.base_id) {
+      return {
+        workspace_id: this.fk_workspace_id,
+        base_id: this.base_id,
+      } as NcContext;
+    }
+    throwMissingContext('ModelRoleVisibility');
+  }
+
   static async list(
     context: NcContext,
     baseId,
   ): Promise<ModelRoleVisibility[]> {
     const cachedList = await NocoCache.getList(
+      context,
       CacheScope.MODEL_ROLE_VISIBILITY,
       [baseId],
     );
@@ -42,13 +60,16 @@ export default class ModelRoleVisibility implements ModelRoleVisibilityType {
         MetaTable.MODEL_ROLE_VISIBILITY,
       );
       await NocoCache.setList(
+        context,
         CacheScope.MODEL_ROLE_VISIBILITY,
         [baseId],
         data,
         ['fk_view_id', 'role'],
       );
     }
-    return data?.map((baseData) => new ModelRoleVisibility(baseData));
+    return data?.map((baseData) =>
+      setModelContext(new ModelRoleVisibility(baseData), context),
+    );
   }
 
   static async get(
@@ -60,6 +81,7 @@ export default class ModelRoleVisibility implements ModelRoleVisibilityType {
       args.fk_view_id &&
       args.role &&
       (await NocoCache.get(
+        context,
         `${CacheScope.MODEL_ROLE_VISIBILITY}:${args.fk_view_id}:${args.role}`,
         CacheGetType.TYPE_OBJECT,
       ));
@@ -80,11 +102,14 @@ export default class ModelRoleVisibility implements ModelRoleVisibilityType {
         },
       );
       await NocoCache.set(
+        context,
         `${CacheScope.MODEL_ROLE_VISIBILITY}:${args.fk_view_id}:${args.role}`,
         data,
       );
     }
-    return data && new ModelRoleVisibility(data);
+    const instance = data && new ModelRoleVisibility(data);
+    if (instance) setModelContext(instance, context);
+    return instance;
   }
 
   static async update(
@@ -109,6 +134,7 @@ export default class ModelRoleVisibility implements ModelRoleVisibilityType {
     );
 
     await NocoCache.update(
+      context,
       `${CacheScope.MODEL_ROLE_VISIBILITY}:${fk_view_id}:${role}`,
       {
         disabled: body.disabled,
@@ -118,9 +144,9 @@ export default class ModelRoleVisibility implements ModelRoleVisibilityType {
     return res;
   }
 
-  async delete(context: NcContext, ncMeta = Noco.ncMeta) {
+  async delete(ncMeta = Noco.ncMeta) {
     return await ModelRoleVisibility.delete(
-      context,
+      this.context,
       this.fk_view_id,
       this.role,
       ncMeta,
@@ -142,10 +168,31 @@ export default class ModelRoleVisibility implements ModelRoleVisibilityType {
       },
     );
     await NocoCache.deepDel(
+      context,
       `${CacheScope.MODEL_ROLE_VISIBILITY}:${fk_view_id}:${role}`,
       CacheDelDirection.CHILD_TO_PARENT,
     );
     return res;
+  }
+
+  static async deleteByBaseId(
+    context: NcContext,
+    baseId: string,
+    ncMeta = Noco.ncMeta,
+  ) {
+    const rows = await ncMeta.metaList2(
+      context.workspace_id,
+      context.base_id,
+      MetaTable.MODEL_ROLE_VISIBILITY,
+      {
+        condition: { base_id: baseId },
+      },
+    );
+
+    // reuse the per-row delete so the per-(view,role) cache is evicted
+    for (const row of rows) {
+      await this.delete(context, row.fk_view_id, row.role, ncMeta);
+    }
   }
 
   static async insert(
@@ -161,7 +208,7 @@ export default class ModelRoleVisibility implements ModelRoleVisibilityType {
       'source_id',
     ]);
 
-    const view = await View.get(context, body.fk_view_id, ncMeta);
+    const view = await View.get(context, body.fk_view_id, false, ncMeta);
 
     if (!insertObj.source_id) {
       insertObj.source_id = view.source_id;
@@ -186,6 +233,7 @@ export default class ModelRoleVisibility implements ModelRoleVisibilityType {
     ).then(async (modelRoleVisibility) => {
       const key = `${CacheScope.MODEL_ROLE_VISIBILITY}:${body.fk_view_id}:${body.role}`;
       await NocoCache.appendToList(
+        context,
         CacheScope.MODEL_ROLE_VISIBILITY,
         [context.base_id],
         key,

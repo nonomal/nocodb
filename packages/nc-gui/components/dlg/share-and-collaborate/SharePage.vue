@@ -1,6 +1,16 @@
 <script lang="ts" setup>
+/**
+ * When the host names the thing being shared, the first row becomes the design's
+ * header (icon slot + title + subtitle + toggle). Without it the row falls back
+ * to the long-standing "Enable Public Viewing" label.
+ */
 import type { ColumnType, KanbanType, ViewType } from 'nocodb-sdk'
-import { ViewTypes } from 'nocodb-sdk'
+import { NC_VIEW_PASSWORD_PROTECTED_SENTINEL, PlanFeatureTypes, ViewTypes } from 'nocodb-sdk'
+import { PreFilledMode } from '#imports'
+
+defineProps<{
+  heading?: { title: string; subtitle?: string }
+}>()
 
 const { view: _view, $api } = useSmartsheetStoreOrThrow()
 const { $e } = useNuxtApp()
@@ -9,9 +19,11 @@ const { appInfo } = useGlobal()
 
 const { dashboardUrl } = useDashboard()
 
+const { showEEFeatures, getMinPlanTitleForFeature } = useEeConfig()
+
 const viewStore = useViewsStore()
 
-const { metas } = useMetas()
+const { getMetaByKey } = useMetas()
 
 const { isPrivateBase } = storeToRefs(useBase())
 
@@ -25,6 +37,7 @@ const isUpdating = ref({
   download: false,
   customUrl: false,
   language: false,
+  allowSync: false,
 })
 
 const activeView = computed<(ViewType & { meta: object & Record<string, any> }) | undefined>({
@@ -61,6 +74,12 @@ const isPublicShared = computed(() => {
 
 const isReadOnly = computed(() => {
   return isLocked.value || restrictedSharing.value
+})
+
+const isFormRequireSigninEnabled = computed(() => {
+  if (activeView.value?.type !== ViewTypes.FORM) return false
+  const formMeta = parseProp((activeView.value as any)?.view?.meta)
+  return !!formMeta?.require_signin
 })
 
 const url = computed(() => {
@@ -107,19 +126,34 @@ const passwordProtected = computed(() => {
   return !!activeView.value?.password || passwordProtectedLocal.value
 })
 
-const password = computed({
-  get: () => (passwordProtected.value ? activeView.value?.password ?? '' : ''),
-  set: async (value) => {
-    if (!activeView.value) return
-
-    activeView.value = {
-      ...(activeView.value as any),
-      password: passwordProtected.value ? value : null,
-    }
-
-    updateSharedView()
-  },
+/**
+ * `true` when the backend has confirmed a password is stored for this view.
+ * The actual hash never reaches the frontend — we receive the sentinel
+ * `NC_VIEW_PASSWORD_PROTECTED_SENTINEL` instead and render a masked state.
+ */
+const hasStoredPassword = computed(() => {
+  const value = activeView.value?.password
+  return typeof value === 'string' && value.length > 0
 })
+
+/**
+ * `true` when the stored value is a legacy plaintext password (set before
+ * the GHSA-mpp2 bcrypt migration and never re-saved). The backend passes
+ * these through unmasked so the owner can still read the original value.
+ * Once the owner changes it, the password gets bcrypt-hashed and the UI
+ * migrates to the masked locked state.
+ */
+const isLegacyPlaintextPassword = computed(() => {
+  const value = activeView.value?.password
+  return typeof value === 'string' && value.length > 0 && value !== NC_VIEW_PASSWORD_PROTECTED_SENTINEL
+})
+
+// Local buffer for first-time password entry (after toggling the switch on).
+// Once the password is saved, the field switches to a "locked" state and
+// further edits go through the dedicated change-password modal.
+const newPasswordDraft = ref('')
+
+const isChangePasswordModalOpen = ref(false)
 
 const viewTheme = computed({
   get: () => !!activeView.value?.meta.withTheme,
@@ -135,22 +169,71 @@ const viewTheme = computed({
 })
 
 const togglePasswordProtected = async () => {
-  passwordProtectedLocal.value = !passwordProtected.value
   if (!activeView.value) return
   if (isUpdating.value.password) return
 
+  const wasProtected = passwordProtected.value
+
   isUpdating.value.password = true
   try {
-    if (passwordProtected.value) {
+    if (wasProtected) {
+      // Turning OFF — clear stored password. Persist first; only flip local
+      // state on confirmed success so a backend failure doesn't leave the UI
+      // claiming the password was removed when the hash is still stored.
+      const prevPassword = (activeView.value as any).password
+      const ok = await updateSharedView({ password: null })
+      if (!ok) {
+        // Restore so the toggle/text reflect the still-stored password.
+        activeView.value = { ...(activeView.value as any), password: prevPassword }
+        return
+      }
+      passwordProtectedLocal.value = false
+      newPasswordDraft.value = ''
       activeView.value = { ...(activeView.value as any), password: null }
     } else {
-      activeView.value = { ...(activeView.value as any), password: '' }
+      // Turning ON — open the toggle locally; backend stays unchanged until
+      // the user actually enters a password. Don't send a password update
+      // until then (sentinel handling ensures we never re-save the mask).
+      passwordProtectedLocal.value = true
     }
-
-    await updateSharedView()
   } finally {
     isUpdating.value.password = false
   }
+}
+
+const saveNewPassword = async (newValue: string): Promise<boolean> => {
+  if (!activeView.value) return false
+  const trimmed = (newValue ?? '').trim()
+  if (!trimmed) return false
+  if (isUpdating.value.password) return false
+
+  isUpdating.value.password = true
+  try {
+    const ok = await updateSharedView({ password: trimmed })
+    if (!ok) return false
+    // Backend echoes the sentinel back on the next read; reflect that locally
+    // so the UI immediately switches to the masked/locked state.
+    activeView.value = {
+      ...(activeView.value as any),
+      password: NC_VIEW_PASSWORD_PROTECTED_SENTINEL,
+    }
+    newPasswordDraft.value = ''
+    passwordProtectedLocal.value = false
+    return true
+  } finally {
+    isUpdating.value.password = false
+  }
+}
+
+const openChangePasswordModal = () => {
+  if (isReadOnly.value) return
+  isChangePasswordModalOpen.value = true
+}
+
+const onPasswordChanged = async (newValue: string) => {
+  const ok = await saveNewPassword(newValue)
+  // Keep the modal open on failure so the user can retry without losing input.
+  if (ok) isChangePasswordModalOpen.value = false
 }
 
 const withLanguage = computed({
@@ -198,6 +281,59 @@ const surveyMode = computed({
 
     activeView.value.meta = { ...activeView.value.meta, surveyMode: survey }
     saveSurveyMode()
+  },
+})
+
+const themeOptions = [
+  { label: 'Light', value: 'light' },
+  { label: 'Dark', value: 'dark' },
+  { label: 'System', value: 'system' },
+]
+
+const themeSetLocal = ref(false)
+
+const themeSet = computed(() => {
+  return !!activeView.value?.meta?.defaultTheme || themeSetLocal.value
+})
+
+const toggleThemeSet = async () => {
+  themeSetLocal.value = !themeSet.value
+  if (!activeView.value) return
+  if (isUpdating.value.language) return
+
+  isUpdating.value.language = true
+  try {
+    if (!themeSetLocal.value) {
+      activeView.value = { ...(activeView.value as any), meta: { ...activeView.value.meta, defaultTheme: null } }
+    } else {
+      activeView.value = { ...(activeView.value as any), meta: { ...activeView.value.meta, defaultTheme: 'light' } }
+    }
+
+    await updateSharedView()
+  } finally {
+    isUpdating.value.language = false
+  }
+}
+
+const defaultTheme = computed({
+  get: () => {
+    if (!activeView.value?.meta) return null
+
+    if (typeof activeView.value?.meta === 'string') {
+      activeView.value.meta = JSON.parse(activeView.value.meta)
+    }
+
+    return (activeView.value?.meta as any)?.defaultTheme
+  },
+  set: (theme) => {
+    if (!activeView.value?.meta) return
+
+    if (typeof activeView.value?.meta === 'string') {
+      activeView.value.meta = JSON.parse(activeView.value.meta)
+    }
+
+    activeView.value.meta = { ...(activeView.value.meta as any), defaultTheme: theme }
+    updateSharedView()
   },
 })
 
@@ -256,29 +392,70 @@ function sharedViewUrl(withPrefill = true) {
     case ViewTypes.CALENDAR:
       viewType = 'calendar'
       break
+    case ViewTypes.LIST:
+      viewType = 'list'
+      break
+    case ViewTypes.TIMELINE:
+      viewType = 'timeline'
+      break
+    case ViewTypes.GANTT:
+      viewType = 'gantt'
+      break
     default:
       viewType = 'view'
   }
 
-  return `${encodeURI(`${dashboardUrl.value}#/nc/${viewType}/${activeView.value.uuid}${surveyMode.value ? '/survey' : ''}`)}${
-    withPrefill && preFillFormSearchParams.value ? `?${preFillFormSearchParams.value}` : ''
-  }`
+  const baseUrl = `${dashboardUrl.value}/nc/${viewType}/${activeView.value.uuid}${surveyMode.value ? '/survey' : ''}`
+  const queryParams = []
+
+  // Add prefill parameters
+  if (withPrefill && preFillFormSearchParams.value) {
+    queryParams.push(preFillFormSearchParams.value)
+  }
+
+  // Add theme parameter if defaultTheme is set
+  // Use 'nc-theme' to avoid conflicts with user form fields named 'theme'
+  if (defaultTheme.value) {
+    queryParams.push(`nc-theme=${defaultTheme.value}`)
+  }
+
+  return `${encodeURI(baseUrl)}${queryParams.length > 0 ? `?${queryParams.join('&')}` : ''}`
 }
 
 const toggleViewShare = async () => {
   if (!activeView.value?.id) return
 
   if (activeView.value?.uuid) {
-    await $api.dbViewShare.delete(activeView.value.id)
+    // Get meta using base_id from activeView
+    const meta = getMetaByKey(activeView.value.base_id, activeView.value.fk_model_id)
+    await $api.internal.postOperation(
+      meta!.fk_workspace_id!,
+      meta!.base_id!,
+      {
+        operation: 'shareViewDelete',
+        viewId: activeView.value.id,
+      },
+      {},
+    )
 
     activeView.value = { ...activeView.value, uuid: undefined, password: undefined }
   } else {
-    const response = await $api.dbViewShare.create(activeView.value.id)
+    // Get meta using base_id from activeView
+    const meta = getMetaByKey(activeView.value.base_id, activeView.value.fk_model_id)
+    const response = await $api.internal.postOperation(
+      meta!.fk_workspace_id!,
+      meta!.base_id!,
+      {
+        operation: 'shareView',
+        viewId: activeView.value.id,
+      },
+      {},
+    )
     activeView.value = { ...activeView.value, ...(response as any) }
 
     if (activeView.value!.type === ViewTypes.KANBAN) {
       // extract grouping column meta
-      const groupingFieldColumn = metas.value[viewStore.activeView!.fk_model_id].columns!.find(
+      const groupingFieldColumn = getMetaByKey(viewStore.activeView!.base_id, viewStore.activeView!.fk_model_id)?.columns!.find(
         (col: ColumnType) => col.id === ((viewStore.activeView!.view! as KanbanType).fk_grp_col_id! as string),
       )
 
@@ -292,6 +469,8 @@ const toggleViewShare = async () => {
 const toggleShare = async () => {
   if (isUpdating.value.public) return
 
+  // NcSwitch has several roots, so a v-e on it never fires
+  $e('c:share:view:enable:toggle')
   isUpdating.value.public = true
   try {
     return await toggleViewShare()
@@ -299,6 +478,24 @@ const toggleShare = async () => {
     message.error(await extractSdkResponseErrorMsg(e))
   } finally {
     isUpdating.value.public = false
+  }
+}
+
+const allowSync = computed(() => !!(activeView.value as any)?.allow_sync)
+
+const toggleAllowSync = async () => {
+  if (!activeView.value?.id) return
+  if (isUpdating.value.allowSync) return
+
+  const next = !allowSync.value
+  isUpdating.value.allowSync = true
+  try {
+    await viewStore.updateView(activeView.value.id, { allow_sync: next } as any)
+    $e(`a:view:share:${next ? 'enable' : 'disable'}-allow-sync`)
+  } catch (e: any) {
+    message.error(await extractSdkResponseErrorMsg(e))
+  } finally {
+    isUpdating.value.allowSync = false
   }
 }
 
@@ -323,25 +520,37 @@ async function saveTheme() {
   $e(`a:view:share:${viewTheme.value ? 'enable' : 'disable'}-theme`)
 }
 
-async function updateSharedView(custUrl = undefined) {
-  try {
-    if (!activeView.value?.meta) return
-    const meta = activeView.value.meta
+async function updateSharedView(arg?: { password?: string | null; custUrl?: string | null }) {
+  if (!activeView.value?.meta) return false
+  const meta = activeView.value.meta
 
-    const res = await $api.dbViewShare.update(activeView.value.id!, {
-      meta,
-      password: activeView.value.password,
-      ...(custUrl !== undefined ? { custom_url_path: custUrl ?? null } : {}),
-    })
+  const custUrl = arg?.custUrl
+
+  try {
+    // Get meta using base_id from activeView
+    const metaInfo = getMetaByKey(activeView.value.base_id, activeView.value.fk_model_id)
+    const res = await $api.internal.postOperation(
+      metaInfo!.fk_workspace_id!,
+      metaInfo!.base_id!,
+      {
+        operation: 'shareViewUpdate',
+        viewId: activeView.value.id!,
+      },
+      {
+        meta,
+        ...(arg?.password !== undefined ? { password: arg.password } : {}),
+        ...(custUrl !== undefined ? { custom_url_path: custUrl ?? null } : {}),
+      },
+    )
 
     if (custUrl !== undefined) {
       activeView.value.fk_custom_url_id = res.fk_custom_url_id
     }
+    return true
   } catch (e: any) {
     message.error(await extractSdkResponseErrorMsg(e))
+    return false
   }
-
-  return true
 }
 
 async function savePreFilledMode() {
@@ -358,41 +567,61 @@ const copyCustomUrl = async (custUrl = '') => {
 </script>
 
 <template>
-  <div class="flex flex-col py-2 px-3 mb-1">
-    <div class="flex flex-col w-full mt-2.5 px-3 py-2.5 border-gray-200 border-1 rounded-md gap-y-2">
-      <div class="flex flex-row w-full justify-between py-0.5">
-        <div class="text-gray-900 font-medium">
-          {{ $t('activity.enabledPublicViewing') }}
+  <div class="nc-share-page flex flex-col gap-3">
+    <!-- Sits above every other option so it reads as a property of the shared form, not of survey mode -->
+    <NcAlert
+      v-if="isFormRequireSigninEnabled"
+      type="info"
+      show-icon
+      class="!p-3 !gap-3"
+      :message="$t('msg.info.formRequiresSignin')"
+      message-class="!text-sm !font-semibold !text-nc-content-gray-emphasis"
+      data-testid="nc-share-form-require-signin-banner"
+    >
+      <template #icon>
+        <GeneralIcon icon="ncInfoSolid" class="w-5 h-5" />
+      </template>
+    </NcAlert>
+    <div class="flex items-start gap-3">
+      <slot name="icon" />
+      <div class="flex-1 min-w-0 flex flex-col">
+        <div class="text-bodyDefault font-semibold text-nc-content-gray-emphasis">
+          {{ heading?.title || $t('activity.enabledPublicViewing') }}
         </div>
-        <a-switch
-          v-if="!restrictedSharing"
-          v-e="['c:share:view:enable:toggle']"
-          :checked="isPublicShared"
-          :disabled="isLocked"
-          :loading="isUpdating.public"
-          class="share-view-toggle !mt-0.25"
-          data-testid="share-view-toggle"
-          @click="toggleShare"
-        />
-        <div v-else class="text-nc-content-gray-muted">{{ $t('labels.sharingRestricted') }}</div>
+        <div v-if="heading?.subtitle" class="text-bodySm text-nc-content-gray-subtle2">{{ heading.subtitle }}</div>
       </div>
-      <template v-if="isPublicShared">
-        <div class="mt-0.5 border-t-1 border-gray-100 pt-3">
-          <GeneralCopyUrl v-model:url="url" />
-        </div>
+      <NcSwitch
+        v-if="!restrictedSharing"
+        :checked="isPublicShared"
+        :disabled="isLocked"
+        :loading="isUpdating.public"
+        size="medium"
+        class="share-view-toggle !mt-0.25"
+        data-testid="share-view-toggle"
+        @click="toggleShare"
+      />
+      <div v-else class="text-nc-content-gray-muted">{{ $t('labels.sharingRestricted') }}</div>
+    </div>
+    <template v-if="isPublicShared">
+      <div class="rounded-xl border-1 border-nc-border-gray-medium bg-nc-bg-gray-extralight px-3 py-2.5">
+        <GeneralCopyUrl v-model:url="url" />
+      </div>
 
+      <DlgShareAndCollaborateSharedLinkNotice />
+
+      <div class="nc-share-options">
         <DlgShareAndCollaborateCustomUrl
-          v-if="activeView"
+          v-if="activeView && showEEFeatures"
           :id="activeView.fk_custom_url_id"
           :backend-url="appInfo.ncSiteUrl"
           :copy-custom-url="copyCustomUrl"
           :search-query="preFillFormSearchParams && activeView?.type === ViewTypes.FORM ? `?${preFillFormSearchParams}` : ''"
           :disabled="isReadOnly"
-          @update-custom-url="updateSharedView"
+          @update-custom-url="(custUrl) => updateSharedView({ custUrl })"
         />
-        <div class="flex flex-col justify-between mt-1 py-2 px-3 bg-gray-50 rounded-md">
+        <div class="nc-share-option">
           <div class="flex flex-row items-center justify-between">
-            <div class="flex text-black">
+            <div class="flex text-nc-content-gray-extreme">
               {{ $t('activity.restrictAccessWithPassword') }}
             </div>
             <a-switch
@@ -407,28 +636,108 @@ const copyCustomUrl = async (custUrl = '') => {
             />
           </div>
           <Transition mode="out-in" name="layout">
-            <div v-if="passwordProtected" class="flex gap-2 mt-2 w-2/3">
-              <a-input-password
-                v-model:value="password"
-                :placeholder="$t('placeholder.password.enter')"
-                class="!rounded-lg !py-1 !bg-white"
-                data-testid="nc-modal-share-view__password"
-                size="small"
-                type="password"
-                :readonly="isReadOnly"
-              />
+            <div v-if="passwordProtected" class="flex flex-col gap-2 mt-2">
+              <!-- Legacy plaintext password (pre-bcrypt migration) — show as-is so the owner can still read it -->
+              <div v-if="isLegacyPlaintextPassword" class="flex items-center gap-2">
+                <a-input-password
+                  :value="activeView?.password"
+                  class="!rounded-lg !py-1 !bg-nc-bg-default flex-1"
+                  data-testid="nc-share-view-password-legacy"
+                  size="small"
+                  readonly
+                  autocomplete="off"
+                  name="nc-share-view-password-legacy"
+                />
+                <NcButton
+                  v-e="['c:share:view:password:change-open']"
+                  :disabled="isReadOnly"
+                  data-testid="nc-share-view-password-change-btn"
+                  size="small"
+                  type="secondary"
+                  @click="openChangePasswordModal"
+                >
+                  {{ $t('labels.changePassword') }}
+                </NcButton>
+              </div>
+              <!-- Stored password (bcrypt-hashed): show masked locked state + dedicated change action -->
+              <div v-else-if="hasStoredPassword" class="flex items-center gap-2">
+                <div
+                  class="flex-1 flex items-center gap-2 px-3 py-1.5 rounded-lg bg-nc-bg-default border-1 border-nc-border-gray-medium"
+                  data-testid="nc-share-view-password-locked"
+                >
+                  <GeneralIcon icon="ncLock" class="text-nc-content-gray-subtle !w-3.5 !h-3.5" />
+                  <span class="text-nc-content-gray-subtle text-bodySm tracking-widest">••••••••</span>
+                </div>
+                <NcButton
+                  v-e="['c:share:view:password:change-open']"
+                  :disabled="isReadOnly"
+                  data-testid="nc-share-view-password-change-btn"
+                  size="small"
+                  type="secondary"
+                  @click="openChangePasswordModal"
+                >
+                  {{ $t('labels.changePassword') }}
+                </NcButton>
+              </div>
+              <!-- First-time entry: inline input + explicit Save button -->
+              <div v-else class="flex flex-col gap-1.5">
+                <div class="flex items-center gap-2">
+                  <a-input-password
+                    v-model:value="newPasswordDraft"
+                    :placeholder="$t('placeholder.password.enter')"
+                    class="!rounded-lg !py-1 !bg-nc-bg-default flex-1"
+                    data-testid="nc-modal-share-view__password"
+                    size="small"
+                    type="password"
+                    autocomplete="new-password"
+                    name="nc-share-view-password-new"
+                    :readonly="isReadOnly"
+                    @press-enter="saveNewPassword(newPasswordDraft)"
+                  />
+                  <NcButton
+                    v-e="['c:share:view:password:save-new']"
+                    :disabled="!newPasswordDraft.trim() || isReadOnly"
+                    :loading="isUpdating.password"
+                    data-testid="nc-share-view-password-save-btn"
+                    size="small"
+                    type="primary"
+                    @click="saveNewPassword(newPasswordDraft)"
+                  >
+                    {{ $t('general.save') }}
+                  </NcButton>
+                </div>
+                <span class="text-bodySm text-nc-content-gray-subtle leading-snug">
+                  {{ $t('msg.info.viewPasswordNotVisibleAfterSave') }}
+                </span>
+              </div>
             </div>
           </Transition>
         </div>
+
         <div
           v-if="
             activeView &&
-            [ViewTypes.GRID, ViewTypes.KANBAN, ViewTypes.GALLERY, ViewTypes.MAP, ViewTypes.CALENDAR].includes(activeView.type)
+            [
+              ViewTypes.GRID,
+              ViewTypes.KANBAN,
+              ViewTypes.GALLERY,
+              ViewTypes.MAP,
+              ViewTypes.CALENDAR,
+              ViewTypes.LIST,
+              ViewTypes.TIMELINE,
+              ViewTypes.GANTT,
+            ].includes(activeView.type)
           "
-          class="flex flex-col justify-between gap-y-3 mt-1 py-2 px-3 bg-gray-50 rounded-md"
+          class="nc-share-option gap-y-3"
         >
           <div class="flex flex-row items-center justify-between">
-            <div class="flex text-black">{{ $t('activity.allowDownload') }}</div>
+            <div class="text-nc-content-gray-extreme flex items-center space-x-1">
+              <div>{{ $t('activity.allowDownload') }}</div>
+              <NcTooltip class="flex items-center">
+                <template #title>{{ $t('msg.info.allowDownloadDescription') }}</template>
+                <GeneralIcon icon="info" class="flex-none text-gray-400 cursor-pointer" />
+              </NcTooltip>
+            </div>
             <a-switch
               v-model:checked="allowCSVDownload"
               v-e="['c:share:view:allow-csv-download:toggle']"
@@ -441,10 +750,50 @@ const copyCustomUrl = async (custUrl = '') => {
           </div>
         </div>
 
-        <div class="flex flex-col justify-between mt-1 py-2 px-3 bg-gray-50 rounded-md">
+        <div v-if="showEEFeatures && activeView?.type === ViewTypes.GRID" class="nc-share-option gap-y-3">
+          <PaymentUpgradeBadgeProvider :feature="PlanFeatureTypes.FEATURE_TABLE_SYNC">
+            <template #default="{ click }">
+              <div class="flex flex-row items-center justify-between">
+                <div class="text-nc-content-gray-extreme flex items-center space-x-1">
+                  <div>{{ $t('activity.allowSync') }}</div>
+                  <PaymentUpgradeBadge
+                    :feature="PlanFeatureTypes.FEATURE_TABLE_SYNC"
+                    :content="
+                      $t('upgrade.upgradeToUseTableSyncSubtitle', {
+                        plan: getMinPlanTitleForFeature(PlanFeatureTypes.FEATURE_TABLE_SYNC),
+                      })
+                    "
+                  />
+                  <NcTooltip class="flex items-center">
+                    <template #title>{{ $t('tooltip.allowSyncDescription') }}</template>
+                    <GeneralIcon icon="info" class="flex-none text-gray-400 cursor-pointer" />
+                  </NcTooltip>
+                </div>
+                <a-switch
+                  v-e="['c:share:view:allow-sync:toggle']"
+                  :checked="allowSync"
+                  :loading="isUpdating.allowSync"
+                  class="share-allow-sync-toggle !mt-0.25"
+                  data-testid="share-allow-sync-toggle"
+                  size="small"
+                  :disabled="isReadOnly"
+                  @click="
+                    (value) => {
+                      if (value && click(PlanFeatureTypes.FEATURE_TABLE_SYNC)) return
+
+                      toggleAllowSync()
+                    }
+                  "
+                />
+              </div>
+            </template>
+          </PaymentUpgradeBadgeProvider>
+        </div>
+
+        <div class="nc-share-option">
           <div class="flex flex-row items-center justify-between">
-            <div class="flex text-black">
-              {{ $t('labels.language') }}
+            <div class="flex text-nc-content-gray-extreme">
+              {{ $t('activity.setALanguage') }}
             </div>
             <a-switch
               v-e="['c:share:view:language:toggle']"
@@ -470,12 +819,9 @@ const copyCustomUrl = async (custUrl = '') => {
           </Transition>
         </div>
 
-        <div
-          v-if="activeView?.type === ViewTypes.FORM"
-          class="flex flex-col justify-between gap-y-3 mt-1 py-2 px-3 bg-gray-50 rounded-md"
-        >
+        <div v-if="activeView?.type === ViewTypes.FORM" class="nc-share-option gap-y-3">
           <div class="flex flex-row items-center justify-between">
-            <div class="text-black flex items-center space-x-1">
+            <div class="text-nc-content-gray-extreme flex items-center space-x-1">
               <div>
                 {{ $t('activity.surveyMode') }}
               </div>
@@ -494,12 +840,41 @@ const copyCustomUrl = async (custUrl = '') => {
           </div>
         </div>
 
-        <div
-          v-if="activeView?.type === ViewTypes.FORM"
-          class="nc-pre-filled-mode-wrapper flex flex-col justify-between gap-y-3 mt-1 py-2 px-3 bg-gray-50 rounded-md"
-        >
+        <div v-if="activeView?.type === ViewTypes.FORM" class="nc-share-option gap-y-3">
           <div class="flex flex-row items-center justify-between">
-            <div class="text-black flex items-center space-x-1">
+            <div class="text-nc-content-gray-extreme flex items-center space-x-1">
+              <div>{{ $t('labels.defaultTheme') }}</div>
+              <NcTooltip class="flex items-center">
+                <template #title>{{ $t('msg.info.sharedFormDefaultTheme') }}</template>
+                <GeneralIcon icon="info" class="flex-none text-gray-400 cursor-pointer"></GeneralIcon>
+              </NcTooltip>
+            </div>
+            <a-switch
+              v-e="['c:share:view:theme:toggle']"
+              :checked="themeSet"
+              :loading="isUpdating.language"
+              data-testid="nc-modal-share-view__themeToggle"
+              size="small"
+              :disabled="isReadOnly"
+              @click="toggleThemeSet"
+            />
+          </div>
+          <Transition mode="out-in" name="layout">
+            <div v-if="themeSet" class="flex gap-2 mt-2 w-2/3">
+              <NcSelect
+                v-model:value="defaultTheme"
+                data-testid="nc-modal-share-view__themeSelect"
+                :options="themeOptions"
+                class="nc-modal-share-view-theme-select w-full nc-select-shadow"
+                :disabled="isReadOnly"
+              />
+            </div>
+          </Transition>
+        </div>
+
+        <div v-if="activeView?.type === ViewTypes.FORM" class="nc-pre-filled-mode-wrapper nc-share-option gap-y-3">
+          <div class="flex flex-row items-center justify-between">
+            <div class="text-nc-content-gray-extreme flex items-center space-x-1">
               <div>
                 {{ $t('activity.preFilledFields.title') }}
               </div>
@@ -535,12 +910,32 @@ const copyCustomUrl = async (custUrl = '') => {
             </a-radio>
           </a-radio-group>
         </div>
-      </template>
-    </div>
+      </div>
+
+      <DlgShareAndCollaborateChangeViewPassword
+        v-if="isChangePasswordModalOpen && activeView"
+        v-model:visible="isChangePasswordModalOpen"
+        :loading="isUpdating.password"
+        @save="onPasswordChanged"
+      />
+    </template>
   </div>
 </template>
 
 <style lang="scss">
+// One card, hairline rules between rows, rather than a stack of tinted pills.
+.nc-share-options {
+  @apply rounded-xl border-1 border-nc-border-gray-medium overflow-hidden;
+
+  > * + * {
+    @apply border-t-1 border-nc-border-gray-light;
+  }
+}
+
+.nc-share-option {
+  @apply flex flex-col justify-between px-3.5 py-3;
+}
+
 .docs-share-public-toggle {
   height: 1.25rem !important;
   min-width: 2.4rem !important;
@@ -563,7 +958,7 @@ const copyCustomUrl = async (custUrl = '') => {
   @apply flex flex-col;
 
   .ant-radio-wrapper {
-    @apply !m-0 !flex !items-center w-full px-2 py-1 rounded-lg hover:bg-gray-100;
+    @apply !m-0 !flex !items-center w-full px-2 py-1 rounded-lg hover:bg-nc-bg-gray-light;
     .ant-radio {
       @apply !top-0;
     }
@@ -573,7 +968,8 @@ const copyCustomUrl = async (custUrl = '') => {
   }
 }
 
-.nc-modal-share-view-language-select.ant-select {
+.nc-modal-share-view-language-select.ant-select,
+.nc-modal-share-view-theme-select.ant-select {
   .ant-select-selector {
     @apply !rounded-lg;
   }

@@ -11,17 +11,21 @@ import {
   Req,
   Res,
   UseGuards,
+  UseInterceptors,
 } from '@nestjs/common';
 import { Response } from 'express';
+import { QueryGuardInterceptor } from '~/interceptors/query-guard/query-guard.interceptor';
 import { Acl } from '~/middlewares/extract-ids/extract-ids.middleware';
 import { DataTableService } from '~/services/data-table.service';
 import { parseHrtimeToMilliSeconds } from '~/helpers';
+import { nullErrorSentinels } from '~/helpers/errorSentinel';
 import { DataApiLimiterGuard } from '~/guards/data-api-limiter.guard';
 import { GlobalGuard } from '~/guards/global/global.guard';
 import { TenantContext } from '~/decorators/tenant-context.decorator';
 import { NcContext, NcRequest } from '~/interface/config';
 
 @Controller()
+@UseInterceptors(QueryGuardInterceptor)
 @UseGuards(DataApiLimiterGuard, GlobalGuard)
 export class DataTableController {
   constructor(protected readonly dataTableService: DataTableService) {}
@@ -38,16 +42,18 @@ export class DataTableController {
     @Query('includeSortAndFilterColumns')
     includeSortAndFilterColumns: string,
   ) {
+    context.cache = true;
     const startTime = process.hrtime();
     const responseData = await this.dataTableService.dataList(context, {
       query: req.query,
       modelId: modelId,
       viewId: viewId,
       includeSortAndFilterColumns: includeSortAndFilterColumns === 'true',
+      user: req.user,
     });
     const elapsedSeconds = parseHrtimeToMilliSeconds(process.hrtime(startTime));
     res.setHeader('xc-db-response', elapsedSeconds);
-    res.json(responseData);
+    res.json({ ...responseData, list: nullErrorSentinels(responseData.list) });
   }
 
   @Get(['/api/v2/tables/:modelId/records/count'])
@@ -59,10 +65,12 @@ export class DataTableController {
     @Param('modelId') modelId: string,
     @Query('viewId') viewId: string,
   ) {
+    context.cache = true;
     const countResult = await this.dataTableService.dataCount(context, {
       query: req.query,
       modelId,
       viewId,
+      user: req.user,
     });
 
     res.json(countResult);
@@ -79,12 +87,14 @@ export class DataTableController {
     @Body() body: any,
     @Query('undo') undo: any,
   ) {
+    context.cache = true;
     return await this.dataTableService.dataInsert(context, {
       modelId: modelId,
       body: body,
       viewId,
       cookie: req,
       undo: undo === 'true',
+      user: req.user,
     });
   }
 
@@ -97,11 +107,13 @@ export class DataTableController {
     @Query('viewId') viewId: string,
     @Param('rowId') _rowId: string,
   ) {
+    context.cache = true;
     return await this.dataTableService.dataUpdate(context, {
       modelId: modelId,
       body: req.body,
       cookie: req,
       viewId,
+      user: req.user,
     });
   }
 
@@ -114,11 +126,13 @@ export class DataTableController {
     @Query('viewId') viewId: string,
     @Param('rowId') _rowId: string,
   ) {
+    context.cache = true;
     return await this.dataTableService.dataDelete(context, {
       modelId: modelId,
       cookie: req,
       viewId,
       body: req.body,
+      user: req.user,
     });
   }
 
@@ -130,26 +144,12 @@ export class DataTableController {
     @Param('modelId') modelId: string,
     @Query('viewId') viewId: string,
   ) {
+    context.cache = true;
     return await this.dataTableService.dataAggregate(context, {
       query: req.query,
       modelId,
       viewId,
-    });
-  }
-
-  @Post(['/api/v2/tables/:modelId/bulk/group'])
-  @Acl('dataGroupBy')
-  async bulkGroupBy(
-    @TenantContext() context: NcContext,
-    @Req() req: NcRequest,
-    @Param('modelId') modelId: string,
-    @Query('viewId') viewId: string,
-  ) {
-    return await this.dataTableService.bulkGroupBy(context, {
-      query: req.query,
-      modelId,
-      viewId,
-      body: req.body,
+      user: req.user,
     });
   }
 
@@ -161,11 +161,13 @@ export class DataTableController {
     @Param('modelId') modelId: string,
     @Query('viewId') viewId: string,
   ) {
+    context.cache = true;
     return await this.dataTableService.bulkDataList(context, {
       query: req.query,
       modelId,
       viewId,
       body: req.body,
+      user: req.user,
     });
   }
 
@@ -178,12 +180,16 @@ export class DataTableController {
     @Query('viewId') viewId: string,
     @Param('rowId') rowId: string,
   ) {
-    return await this.dataTableService.dataRead(context, {
-      modelId,
-      rowId: rowId,
-      query: req.query,
-      viewId,
-    });
+    context.cache = true;
+    return nullErrorSentinels(
+      await this.dataTableService.dataRead(context, {
+        modelId,
+        rowId: rowId,
+        query: req.query,
+        viewId,
+        user: req.user,
+      }),
+    );
   }
 
   @Post(['/api/v2/tables/:modelId/records/:rowId/move'])
@@ -200,6 +206,7 @@ export class DataTableController {
       rowId: rowId,
       beforeRowId: before,
       cookie: req,
+      user: req.user,
     });
   }
 
@@ -213,12 +220,15 @@ export class DataTableController {
     @Param('columnId') columnId: string,
     @Param('rowId') rowId: string,
   ) {
+    context.cache = true;
+    // Keeps the sentinel: interface record forms read this list and render it as ERR!
     return await this.dataTableService.nestedDataList(context, {
       modelId,
       rowId: rowId,
       query: req.query,
       viewId,
       columnId,
+      user: req.user,
     });
   }
 
@@ -240,6 +250,7 @@ export class DataTableController {
       | Record<string, any>
       | Record<string, any>[],
   ) {
+    context.cache = true;
     return await this.dataTableService.nestedLink(context, {
       modelId,
       rowId: rowId,
@@ -248,8 +259,16 @@ export class DataTableController {
       columnId,
       refRowIds,
       cookie: req,
+      user: req.user,
     });
   }
+
+  // Per-link reorder is exposed only via the internal-operations API
+  // (`nestedDataReorder` in UiPost.operations) — the same channel row reorder
+  // uses — so the tenant context (workspace + base) is carried in the URL and
+  // resolves on EE/cloud. The public /api/v2/tables REST route is intentionally
+  // not provided (it can't resolve the workspace for a GUI-session request on a
+  // shared host). The service method lives in DataTableService.nestedReorder.
 
   @Delete(['/api/v2/tables/:modelId/links/:columnId/records/:rowId'])
   @Acl('nestedDataUnlink')
@@ -263,6 +282,7 @@ export class DataTableController {
     @Body()
     refRowIds: string | string[] | number | number[] | Record<string, any>,
   ) {
+    context.cache = true;
     return await this.dataTableService.nestedUnlink(context, {
       modelId,
       rowId: rowId,
@@ -271,6 +291,7 @@ export class DataTableController {
       columnId,
       refRowIds,
       cookie: req,
+      user: req.user,
     });
   }
 
@@ -298,6 +319,24 @@ export class DataTableController {
       columnId,
       data,
       cookie: req,
+      user: req.user,
+    });
+  }
+
+  @Post(['/api/v2/tables/:modelId/bulk/aggregate'])
+  @Acl('dataAggregate')
+  async bulkAggregate(
+    @TenantContext() context: NcContext,
+    @Req() req: NcRequest,
+    @Param('modelId') modelId: string,
+    @Query('viewId') viewId: string,
+  ) {
+    context.cache = true;
+    return await this.dataTableService.bulkAggregate(context, {
+      query: req.query,
+      modelId,
+      viewId,
+      body: req.body,
     });
   }
 }

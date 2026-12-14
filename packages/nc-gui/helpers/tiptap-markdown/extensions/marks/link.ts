@@ -4,6 +4,8 @@ import { Plugin, TextSelection } from '@tiptap/pm/state'
 import type { AddMarkStep, Step } from '@tiptap/pm/transform'
 import { defaultMarkdownSerializer } from '@tiptap/pm/markdown'
 
+const DANGEROUS_URL_RE = /^\s*(javascript|vbscript|data):/i
+
 export const Link = TiptapLink.extend<LinkOptions>({
   addOptions() {
     return {
@@ -17,7 +19,7 @@ export const Link = TiptapLink.extend<LinkOptions>({
         rel: 'noopener noreferrer nofollow',
         class: null,
       },
-      validate: (_url) => true,
+      validate: (url: string) => !DANGEROUS_URL_RE.test(url),
       internal: false,
     }
   },
@@ -38,21 +40,25 @@ export const Link = TiptapLink.extend<LinkOptions>({
   renderHTML({ HTMLAttributes }) {
     const attr = mergeAttributes(this.options.HTMLAttributes, HTMLAttributes)
 
+    // Block dangerous URL protocols
+    if (attr.href && DANGEROUS_URL_RE.test(attr.href)) {
+      return ['span', {}, 0]
+    }
+
+    // Read-only editors render the shared-page /leaving href; editable ones keep the real one for editing.
+    const anchorAttr = this.editor?.options.editable === false ? withLeavingPageHref(attr) : attr
+
     if (isValidURL(attr.href)) {
-      return [
-        'a',
-        {
-          ...attr,
-          onclick: '(function(event) { window.tiptapLinkHandler?.(event);})(event)', // Global handler
-        },
-        0,
-      ]
+      return ['a', anchorAttr, 0]
     }
 
     // We use this as a workaround to show a tooltip on the content
-    // We use the href to store the tooltip content
-    if (!attr.href.includes('~~~###~~~')) {
-      return ['a', attr, 0]
+    // We use the href to store the tooltip content.
+    // `href` can be a non-string (e.g. a number) from imported/pasted doc JSON,
+    // and `.includes`/`.split` are string-only — guard the type to avoid
+    // "includes is not a function".
+    if (!ncIsString(attr.href) || !attr.href.includes('~~~###~~~')) {
+      return ['a', anchorAttr, 0]
     }
 
     // The class is used to identify the text that needs to show the tooltip
@@ -208,7 +214,18 @@ export const Link = TiptapLink.extend<LinkOptions>({
   addStorage() {
     return {
       markdown: {
-        serialize: defaultMarkdownSerializer.marks.link,
+        // Reuse prosemirror's default link serialiser, but force the markdown
+        // `[text](url)` form for every link — including plain URLs where the text
+        // equals the href. By default the serialiser emits the autolink `<url>` form
+        // (via isPlainURL); the backend comment sanitiser then runs DOMPurify over the
+        // markdown and strips `<url>` as an unknown HTML tag, wiping the link (and the
+        // whole comment when it's the only content). Overriding `open` to '[' leaves
+        // `inAutolink` unset, so the default `close` falls through to its bracketed
+        // `](url)` branch. See nocodb#14083.
+        serialize: {
+          ...defaultMarkdownSerializer.marks.link,
+          open: '[',
+        },
         parse: {
           // handled by markdown-it
         },

@@ -10,7 +10,7 @@ import type { GeneralLoaderProps } from '../general/Loader.vue'
  * @example
  * <NcButton type="primary" size="medium" :loading="loading" @click="onClick">
  *  Save
- *  <template #loading> Saving </template>
+ *  <template #loading> {{ $t('general.saving') }} </template>
  * </NcButton>
  */
 
@@ -20,12 +20,14 @@ export interface NcButtonProps {
   showAsDisabled?: boolean
   type?: ButtonType | 'danger' | 'secondary' | undefined
   size?: NcButtonSize
+  mobileSize?: NcButtonSize
   loaderSize?: GeneralLoaderProps['size']
   centered?: boolean
   fullWidth?: boolean
   iconOnly?: boolean
   iconPosition?: 'left' | 'right'
-  theme?: 'default' | 'ai'
+  theme?: 'default' | 'ai' | 'orange'
+  textColor?: 'primary'
   bordered?: boolean
   shadow?: boolean
   innerClass?: string
@@ -52,14 +54,22 @@ const emits = defineEmits(['update:loading'])
 
 const slots = useSlots()
 
+const { isMobileMode } = useGlobal()
+
 const NcButton = ref<HTMLElement | null>(null)
 
-const { size, loaderSize, type, theme, bordered } = toRefs(props)
+const { size, mobileSize, loaderSize, type, theme, bordered } = toRefs(props)
 
 const loading = useVModel(props, 'loading', emits)
 
 const isFocused = ref(false)
 const isClicked = ref(false)
+
+const buttonSize = computed(() => {
+  if (isMobileMode.value && mobileSize.value) return mobileSize.value
+
+  return size.value
+})
 
 const onFocus = (e: FocusEvent) => {
   // Only focus when coming from another element which is not a mouse click
@@ -90,17 +100,19 @@ useEventListener(NcButton, 'mousedown', () => {
   <a-button
     ref="NcButton"
     :class="{
-      'small': size === 'small',
-      'medium': size === 'medium',
-      'xsmall': size === 'xsmall',
-      'xxsmall': size === 'xxsmall',
-      'size-xs': size === 'xs',
+      'small': buttonSize === 'small',
+      'medium': buttonSize === 'medium',
+      'xsmall': buttonSize === 'xsmall',
+      'xxsmall': buttonSize === 'xxsmall',
+      'size-xs': buttonSize === 'xs',
       'focused': isFocused && !props.hideFocus,
       'theme-default': theme === 'default',
       'theme-ai': theme === 'ai',
+      'theme-orange': theme === 'orange',
       'bordered': bordered,
       'nc-btn-shadow': shadow,
       'nc-show-as-disabled': props.showAsDisabled,
+      'nc-text-primary': textColor === 'primary',
     }"
     :disabled="props.disabled"
     :loading="loading"
@@ -128,7 +140,7 @@ useEventListener(NcButton, 'mousedown', () => {
         <slot v-else name="icon" />
       </template>
       <div
-        v-if="!(size === 'xxsmall' && loading) && !props.iconOnly"
+        v-if="!(buttonSize === 'xxsmall' && loading) && !props.iconOnly"
         :class="{
           'font-medium': type === 'primary' || type === 'danger',
           'w-full': props.fullWidth,
@@ -177,7 +189,7 @@ useEventListener(NcButton, 'mousedown', () => {
 .desktop {
   .nc-button.ant-btn.focused {
     &.theme-default {
-      box-shadow: 0px 0px 0px 2px var(--nc-bg-default), 0px 0px 0px 4px #3069fe;
+      box-shadow: 0px 0px 0px 2px var(--nc-bg-default), 0px 0px 0px 4px var(--nc-brand-accent);
     }
 
     &.theme-ai {
@@ -236,6 +248,10 @@ useEventListener(NcButton, 'mousedown', () => {
   &.theme-ai {
     @apply bg-nc-bg-purple-light text-nc-content-purple-light md:(hover:bg-nc-bg-purple-light);
   }
+
+  &.theme-orange {
+    @apply bg-nc-bg-orange-light text-nc-content-orange-light md:(hover:bg-nc-bg-orange-light);
+  }
 }
 
 .nc-button.ant-btn.nc-show-as-disabled,
@@ -250,6 +266,17 @@ useEventListener(NcButton, 'mousedown', () => {
 
   &.theme-ai {
     @apply bg-nc-bg-purple-light text-nc-content-purple-light md:(hover:bg-nc-bg-purple-light);
+  }
+
+  &.theme-orange {
+    @apply bg-nc-bg-orange-light text-nc-content-orange-light md:(hover:bg-nc-bg-orange-light);
+  }
+}
+.nc-button.ant-btn.nc-text-primary {
+  &:not(.nc-show-as-disabled):not(:disabled) {
+    &.theme-default {
+      @apply text-nc-content-brand md:(hover:text-nc-content-brand);
+    }
   }
 }
 
@@ -281,7 +308,7 @@ useEventListener(NcButton, 'mousedown', () => {
     @apply bg-nc-bg-purple-light hover:bg-nc-bg-purple-light text-nc-content-purple-light;
 
     &.bordered {
-      @apply border-purple-100;
+      @apply border-nc-border-purple-light;
     }
   }
 }
@@ -294,7 +321,20 @@ useEventListener(NcButton, 'mousedown', () => {
   }
 
   &.theme-ai {
-    @apply bg-nc-fill-purple-dark md:(hover:bg-nc-purple-800);
+    @apply bg-purple-700 md:(hover:bg-purple-800);
+  }
+
+  // Orange CTA accent (base #f97316 / hover #e25e0e). Solid fill, no shadow,
+  // theme-independent by design (same in light/dark). Hover/active only when
+  // interactive — disabled state is handled by the [disabled]/show-as-disabled blocks.
+  &.theme-orange:not(:disabled):not(.nc-show-as-disabled) {
+    background: #f97316;
+    box-shadow: none;
+
+    &:hover,
+    &:active {
+      background: #e25e0e;
+    }
   }
 }
 
@@ -317,7 +357,7 @@ useEventListener(NcButton, 'mousedown', () => {
     @apply bg-nc-bg-purple-light text-nc-content-purple-dark md:(hover:bg-nc-bg-purple-dark);
 
     &.bordered {
-      @apply border-purple-200;
+      @apply border-nc-border-purple-medium;
     }
   }
 }

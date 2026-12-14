@@ -32,23 +32,43 @@ import type { TooltipPlacement } from 'ant-design-vue/lib/tooltip'
  *    {{ text }}
  *  </NcTooltip>
  * ```
+ *
+ * ## Grouped delay
+ * Inside an `NcTooltipProvider`, the provider's `delay` replaces `mouseEnterDelay` and drops
+ * to zero while a neighbouring tooltip is open or has just closed, so a toolbar's names show
+ * instantly once the first one is up.
  */
 interface NcTooltipProps {
   /**
    * Key to be pressed on hover to trigger the tooltip
    */
   modifierKey?: string
+  /**
+   * Tooltip text. When omitted (and no `#title` slot is provided), the default slot content
+   * is reused as the tooltip — handy for `show-on-truncate-only` cases where the trigger and
+   * the tooltip share the same string.
+   */
+  title?: string
   tooltipStyle?: CSSProperties
   attrs?: Record<string, unknown>
   color?: 'dark' | 'light'
   // force disable tooltip
   disabled?: boolean
+  disableInMobile?: boolean
   placement?: TooltipPlacement | undefined
   showOnTruncateOnly?: boolean
+  /**
+   * Used with `showOnTruncateOnly`. A CSS selector for a descendant (queried within the tooltip's
+   * own wrapper) to measure for truncation instead of the wrapper itself. Use when the text clips
+   * inside a nested element rather than directly in the wrapper — e.g. a smartsheet cell's
+   * `.nc-cell-field`.
+   */
+  truncateSelector?: string
   hideOnClick?: boolean
   overlayClassName?: string
   wrapChild?: keyof HTMLElementTagNameMap
   mouseLeaveDelay?: number
+  mouseEnterDelay?: number
   overlayInnerStyle?: object
   /**
    * Whether to show the arrow or not
@@ -76,11 +96,20 @@ const {
   disabled,
   showOnTruncateOnly,
   hideOnClick,
+  disableInMobile,
   placement,
   wrapChild,
   attrs: attributes,
   color,
+  mouseEnterDelay,
 } = toRefs(props)
+
+const { isMobileMode } = useGlobal()
+
+// Touch has no hover-out, so a tap-simulated hover would leave the tooltip stuck open
+const isHoverless = useMediaQuery('(any-hover: none)')
+
+const group = inject(TooltipProviderInj, null)
 
 const el = ref()
 
@@ -88,11 +117,40 @@ const element = ref()
 
 const showTooltip = controlledRef(false, {
   onBeforeChange: (shouldShow) => {
-    if (shouldShow && disabled.value) return false
+    if (shouldShow && (disabled.value || isHoverless.value || (disableInMobile.value && isMobileMode.value))) return false
   },
 })
 
-const isHovering = useElementHover(() => el.value)
+const isElementHovering = useElementHover(() => el.value)
+
+// Hover with the open delay applied: the tooltip's own `mouseEnterDelay` (seconds), or
+// the provider's, which is zero while a neighbour is open or has just closed.
+const isHovering = ref(false)
+
+let hoverTimer: ReturnType<typeof setTimeout> | undefined
+
+watch(isElementHovering, (hovering) => {
+  clearTimeout(hoverTimer)
+  const own = mouseEnterDelay.value ? mouseEnterDelay.value * 1000 : 0
+  const delay = hovering ? group?.enterDelay(own) ?? own : group?.closeDelay ?? 0
+  if (!delay) {
+    isHovering.value = hovering
+    return
+  }
+  hoverTimer = setTimeout(() => {
+    isHovering.value = hovering
+  }, delay)
+})
+
+onBeforeUnmount(() => clearTimeout(hoverTimer))
+
+// The group counts open tooltips and remembers the last close, which is what turns
+// the delay off for the next one.
+watch(showTooltip, (open, wasOpen) => {
+  if (!group || open === wasOpen) return
+  if (open) group.onOpen()
+  else group.onClose()
+})
 
 const isOverlayHovering = useElementHover(() => element.value)
 
@@ -131,16 +189,21 @@ watchDebounced(
   [isOverlayHovering, isHovering, () => modifierKey.value, () => disabled.value],
   ([overlayHovering, hovering, key, isDisabled]) => {
     if (showOnTruncateOnly?.value) {
-      const targetElement = el?.value
+      // When `truncateSelector` is set, measure that descendant instead of the wrapper itself —
+      // for cases where the text clips inside a nested element (e.g. a cell's `.nc-cell-field`).
+      const targetElement = (props.truncateSelector ? el?.value?.querySelector(props.truncateSelector) : el?.value) as
+        | HTMLElement
+        | null
+        | undefined
 
       let isElementTruncated = false
 
       if (props.lineClamp) {
         // Multi-line `line-clamp`
-        isElementTruncated = targetElement && isLineClamped(targetElement)
+        isElementTruncated = !!targetElement && isLineClamped(targetElement)
       } else {
         // Single line `truncate`
-        isElementTruncated = targetElement && targetElement.scrollWidth > targetElement.clientWidth
+        isElementTruncated = !!targetElement && targetElement.scrollWidth > targetElement.clientWidth
       }
 
       if (!isElementTruncated) {
@@ -208,10 +271,15 @@ const onClick = () => {
     :trigger="[]"
     :placement="placement"
     :mouse-leave-delay="mouseLeaveDelay"
+    :mouse-enter-delay="mouseEnterDelay"
   >
     <template #title>
       <div ref="element">
-        <slot name="title" />
+        <!-- Priority: #title slot → title prop → default slot -->
+        <slot name="title">
+          <template v-if="title">{{ title }}</template>
+          <slot v-else />
+        </slot>
       </div>
     </template>
 
@@ -237,17 +305,33 @@ const onClick = () => {
   .ant-tooltip-inner {
     @apply !px-2 !py-1 !rounded-lg !bg-gray-800;
   }
+
   .ant-tooltip-arrow-content {
     @apply !bg-gray-800;
   }
 }
 
+/* dark: tooltip surface comes from the palette's tooltip token (classic keeps the
+   historical #3a3f4b) — plain CSS so it can't be dropped by a utility variant */
+[theme='dark'] .nc-tooltip-dark .ant-tooltip-inner,
+[theme='dark'] .nc-tooltip-dark .ant-tooltip-arrow-content {
+  background-color: var(--nc-bg-tooltip) !important;
+}
+
 .nc-tooltip-light {
   .ant-tooltip-inner {
-    @apply !px-2 !py-1 !text-gray-800 !rounded-lg !bg-gray-200;
+    @apply !px-2 !py-1 !text-nc-content-gray !rounded-lg !bg-nc-bg-gray-medium;
   }
   .ant-tooltip-arrow-content {
-    @apply !bg-gray-200;
+    @apply !bg-nc-bg-gray-medium;
+  }
+}
+
+.nc-tooltip-scrollable {
+  .ant-tooltip-inner {
+    max-height: 60vh;
+    overflow-y: auto;
+    overscroll-behavior: contain;
   }
 }
 

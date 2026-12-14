@@ -3,11 +3,19 @@ import { BadRequest, NcSDKError } from '~/lib/errorUtils';
 import {
   COMPARISON_OPS,
   COMPARISON_SUB_OPS,
-  FilterParseError,
   GROUPBY_COMPARISON_OPS,
   IS_WITHIN_COMPARISON_SUB_OPS,
-  UITypes,
-} from '~/lib/index';
+} from '~/lib/parser/queryFilter/query-filter-lexer';
+import { FilterParseError } from '~/lib/filterHelpers';
+import type { FilterTypeWithMeta } from '~/lib/filterHelpers_withparser';
+import UITypes, { getEquivalentUIType } from '~/lib/UITypes';
+import { getRollupResultUidt } from '~/lib/formula/rollupFormula';
+import {
+  DATE_RANGE_NEEDS_TWO_DATES,
+  DATE_RANGE_SUB_OP,
+  isPendingDateRangeWhere,
+} from '~/lib/filter/calendarDateRange';
+import { TIME_COUNT_COMPARISON_SUB_OPS } from '~/lib/parser/queryFilter/query-filter-ops';
 export {
   COMPARISON_OPS,
   COMPARISON_SUB_OPS,
@@ -224,6 +232,21 @@ export function validateFilterComparison(
       errors.push({ message: `'${sub_op}' is not supported.` });
     }
 
+    // hours/minutes need a time part
+    if (
+      uidt === UITypes.Date &&
+      (TIME_COUNT_COMPARISON_SUB_OPS as readonly string[]).includes(sub_op)
+    ) {
+      if (validateFilterComparison) {
+        throw new BadRequest(
+          `'${sub_op}' is not supported for UI Type '${uidt}'.`
+        );
+      }
+      errors.push({
+        message: `'${sub_op}' is not supported for UI Type '${uidt}'.`,
+      });
+    }
+
     // Ensure `isWithin` has correct sub-operators, and other operators don't use `isWithin` sub-operators
     if (
       (op === 'isWithin' && !IS_WITHIN_COMPARISON_SUB_OPS.includes(sub_op)) ||
@@ -238,6 +261,32 @@ export function validateFilterComparison(
 
   // Return collected errors, if any
   return errors.length > 0 ? errors : [];
+}
+
+/**
+ * The type a `where` condition on a rollup or formula is read as: its result
+ * type. A date result takes a date sub-op like a Date field, but only when the
+ * value starts with one, so a plain date value (`(Rollup,gt,2026-03-01)`) keeps
+ * comparing as before.
+ */
+export function getComputedWhereUidt(
+  column: ColumnType,
+  value: unknown
+): UITypes | undefined {
+  const resultUidt =
+    column.uidt === UITypes.Formula
+      ? getEquivalentUIType({ formulaColumn: column }) || undefined
+      : getRollupResultUidt(column);
+  if (resultUidt !== UITypes.Date && resultUidt !== UITypes.DateTime) {
+    // a formula keeps its own type: only its date result reads differently
+    return column.uidt === UITypes.Formula ? undefined : resultUidt;
+  }
+  const first = Array.isArray(value)
+    ? value[0]
+    : typeof value === 'string'
+    ? value.split(',')[0].trim()
+    : undefined;
+  return COMPARISON_SUB_OPS.includes(first) ? resultUidt : undefined;
 }
 
 export function extractCondition(
@@ -290,8 +339,46 @@ export function extractCondition(
 
       let sub_op = null;
 
+      // Support dot-notation for LTAR sub-field filtering: "(author.Id,eq,5)"
+      // splits into base column "author" + sub-field "Id" so related records can
+      // be filtered by their id instead of the display value.
+      //
+      // Skip the split when the full alias is itself a real column, so a literal
+      // column whose title contains a dot is not shadowed by an LTAR base match.
+      let ltarSubField: string | undefined;
+      if (alias && !aliasColObjMap[alias] && alias.includes('.')) {
+        const dotIdx = alias.lastIndexOf('.');
+        const baseAlias = alias.substring(0, dotIdx);
+        const subField = alias.substring(dotIdx + 1);
+        const baseCol = aliasColObjMap[baseAlias];
+        // Only the related record's id (case-insensitive) is supported as a
+        // sub-field — the backend resolves it to the related table's primary
+        // key. Any other sub-field falls through to the "column not found" error
+        // below rather than silently filtering by the display value.
+        if (
+          baseCol &&
+          [UITypes.Links, UITypes.LinkToAnotherRecord].includes(
+            baseCol.uidt as UITypes
+          ) &&
+          subField.toLowerCase() === 'id'
+        ) {
+          alias = baseAlias;
+          ltarSubField = subField;
+        }
+      }
+
+      // a blank end is a UI picker state, never a `where` value
+      if (aliasColObjMap[alias] && isPendingDateRangeWhere(op, value)) {
+        if (throwErrorIfInvalid)
+          throw new BadRequest(DATE_RANGE_NEEDS_TWO_DATES);
+        errors.push({ message: DATE_RANGE_NEEDS_TWO_DATES });
+        return null;
+      }
+
       if (aliasColObjMap[alias]) {
-        const columnType = aliasColObjMap[alias].uidt;
+        const columnType =
+          getComputedWhereUidt(aliasColObjMap[alias], value) ??
+          aliasColObjMap[alias].uidt;
 
         // Handle date and datetime values
         if (
@@ -304,7 +391,11 @@ export function extractCondition(
         ) {
           value = (value as string)?.split(',');
           sub_op = (value as string[])?.shift();
-          value = (value as string[])?.[0];
+          // `in` and `dateRange` carry a comma-separated list; the date handler splits it on ','.
+          value =
+            op === 'in' || sub_op === DATE_RANGE_SUB_OP
+              ? (value as string[])?.join(',')
+              : (value as string[])?.[0];
           if (sub_op === 'null') {
             sub_op = undefined;
             value = null;
@@ -349,7 +440,8 @@ export function extractCondition(
         fk_column_id: columnId,
         logical_op: logicOp as FilterType['logical_op'],
         value,
-      };
+        ...(ltarSubField && { meta: { ltarSubField } }),
+      } as FilterTypeWithMeta;
     })
     .filter(Boolean);
 

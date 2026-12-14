@@ -188,7 +188,7 @@ export class AttachmentMigration {
           return;
         }
 
-        await model.getColumns(context);
+        await model.getColumns();
 
         const attachmentColumns = model.columns.filter(
           (c) => c.uidt === UITypes.Attachment,
@@ -472,7 +472,7 @@ export class AttachmentMigration {
       };
 
       const selectFields = [
-        ...(Noco.isEE() ? ['fk_workspace_id'] : []),
+        'fk_workspace_id',
         'base_id',
         'source_id',
         'fk_model_id',

@@ -1,7 +1,11 @@
 import dayjs from 'dayjs';
 import { ColumnType } from '~/lib/Api';
 import { convertMS2Duration } from '~/lib/durationUtils';
-import { parseProp, roundUpToPrecision } from '~/lib/helperFunctions';
+import {
+  parseProp,
+  roundUpToPrecision,
+  unsafeIntegerString,
+} from '~/lib/helperFunctions';
 import {
   ncIsArray,
   ncIsBoolean,
@@ -14,7 +18,20 @@ import {
 } from '~/lib/is';
 import { SerializerOrParserFnProps } from '../column.interface';
 import { constructTimeFormat } from '~/lib/dateTimeHelper';
-import { checkboxTypeMap } from '~/lib/columnHelper/utils/common';
+import {
+  checkboxTypeMap,
+  SeparatorType,
+} from '~/lib/columnHelper/utils/common';
+import {
+  formatNumberWithSeparator,
+  getSeparatorChars,
+  resolveColumnSeparator,
+} from './separator';
+import {
+  abbreviateNumber,
+  formatCurrencyValue,
+  shouldAbbreviateNumber,
+} from './abbreviation';
 
 export const parseDefault = (value: any) => {
   try {
@@ -30,51 +47,130 @@ export const parseDefault = (value: any) => {
 
 export const parseIntValue = (
   value: string | null | number,
-  col?: ColumnType
+  col?: ColumnType,
+  options?: {
+    skipThousandSeparator?: boolean;
+    skipAbbreviation?: boolean;
+    locale?: string;
+  }
 ) => {
   if (ncIsNaN(value)) {
     return null;
   }
 
+  // a BIGINT past 2^53 arrives as a string; Number() would round it
+  const big = unsafeIntegerString(value);
+
   value = parseInt(value.toString(), 10);
 
   const columnMeta = parseProp(col?.meta);
+  const separator = resolveColumnSeparator(columnMeta);
 
-  if (columnMeta.isLocaleString) {
-    return Number(value).toLocaleString();
+  if (options?.skipThousandSeparator) {
+    return big ?? Number(value);
   }
 
-  return Number(value);
+  if (!options?.skipAbbreviation && shouldAbbreviateNumber(columnMeta)) {
+    return abbreviateNumber(Number(value), columnMeta, {
+      locale: options?.locale,
+    });
+  }
+
+  if (separator === SeparatorType.Locale) {
+    return (big !== null ? BigInt(big) : Number(value)).toLocaleString(
+      options?.locale || undefined
+    );
+  }
+
+  const { thousandSeparator } = getSeparatorChars(separator);
+
+  if (!thousandSeparator) {
+    return big ?? Number(value);
+  }
+
+  return formatNumberWithSeparator(
+    big ?? Number(value),
+    thousandSeparator,
+    '.'
+  );
 };
 
 export const parseDecimalValue = (
   value: string | null | number,
-  col: ColumnType
+  col: ColumnType,
+  options?: {
+    skipThousandSeparator?: boolean;
+    skipAbbreviation?: boolean;
+    locale?: string;
+  }
 ) => {
   if (ncIsNaN(value)) {
     return null;
   }
 
   const columnMeta = parseProp(col.meta);
+  const separator = resolveColumnSeparator(columnMeta);
+  const precision = columnMeta.precision ?? 1;
 
-  if (columnMeta.isLocaleString) {
-    return Number(
-      roundUpToPrecision(Number(value), columnMeta.precision ?? 1)
-    ).toLocaleString(undefined, {
-      minimumFractionDigits: columnMeta.precision ?? 1,
-      maximumFractionDigits: columnMeta.precision ?? 1,
+  if (options?.skipThousandSeparator) {
+    const { decimalSeparator } = getSeparatorChars(
+      separator,
+      options?.locale || undefined
+    );
+    const rounded = Number(roundUpToPrecision(Number(value), precision));
+
+    return formatNumberWithSeparator(rounded, '', decimalSeparator, precision);
+  }
+
+  if (!options?.skipAbbreviation && shouldAbbreviateNumber(columnMeta)) {
+    return abbreviateNumber(Number(value), columnMeta, {
+      precision,
+      locale: options?.locale,
     });
   }
 
-  return roundUpToPrecision(Number(value), columnMeta.precision ?? 1);
+  if (separator === SeparatorType.Locale) {
+    return Number(roundUpToPrecision(Number(value), precision)).toLocaleString(
+      options?.locale || undefined,
+      {
+        minimumFractionDigits: precision,
+        maximumFractionDigits: precision,
+      }
+    );
+  }
+
+  const { thousandSeparator, decimalSeparator } = getSeparatorChars(separator);
+  const rounded = Number(roundUpToPrecision(Number(value), precision));
+
+  return formatNumberWithSeparator(
+    rounded,
+    thousandSeparator,
+    decimalSeparator,
+    precision
+  );
 };
 
-export const parsePercentValue = (value: string | null) => {
+export const parsePercentValue = (value: string | null, col: ColumnType) => {
   if (ncIsNaN(value)) {
     return null;
   }
 
-  return `${Number(value)}%`;
+  /**
+   * We have to keep cell display and parse value (copy) consistent
+   * ref: check `formatPercentage` function in `~/utils/cell.ts`
+   */
+  if (Number(value) % 1 === 0) {
+    return `${Number(value)}%`;
+  }
+
+  const columnMeta = parseProp(col.meta);
+
+  const percentValue = roundUpToPrecision(
+    Number(value),
+    columnMeta.precision ?? 2
+  );
+
+  return `${percentValue}%`;
 };
 
 export const parseDurationValue = (value: string | null, col: ColumnType) => {
@@ -113,7 +209,11 @@ export const parseJsonValue = (value) => {
   }
 };
 
-export const parseCurrencyValue = (value: any, col: ColumnType) => {
+export const parseCurrencyValue = (
+  value: any,
+  col: ColumnType,
+  options?: { skipAbbreviation?: boolean }
+) => {
   if (ncIsNaN(value)) {
     return null;
   }
@@ -127,12 +227,7 @@ export const parseCurrencyValue = (value: any, col: ColumnType) => {
       columnMeta.precision ?? 2
     );
 
-    return new Intl.NumberFormat(columnMeta.currency_locale || 'en-US', {
-      style: 'currency',
-      currency: columnMeta.currency_code || 'USD',
-      minimumFractionDigits: columnMeta.precision ?? 2,
-      maximumFractionDigits: columnMeta.precision ?? 2,
-    }).format(+roundedValue);
+    return formatCurrencyValue(+roundedValue, columnMeta, options);
   } catch {
     return value;
   }
@@ -188,10 +283,14 @@ export const parseYearValue = (value: any) => {
 
   value = dayjs(value, 'YYYY').format('YYYY');
 
-  return value ? +value : value;
+  return ncIsNaN(value) ? null : +value;
 };
 
-export const parseUserValue = (value: any, withDisplayName = false) => {
+export const parseUserValue = (
+  value: any,
+  withDisplayName = false,
+  useUserId = false
+) => {
   let data = value;
   try {
     if (typeof value === 'string') {
@@ -203,6 +302,8 @@ export const parseUserValue = (value: any, withDisplayName = false) => {
     .map((user) =>
       withDisplayName && user.display_name
         ? `${user.display_name}<${user.email}>`
+        : useUserId
+        ? `${user.id}`
         : `${user.email}`
     )
     .join(', ');
@@ -223,7 +324,7 @@ export const parseLinksValue = (
     return `1 ${columnMeta.singular || (t?.('general.link') ?? 'Link')}`;
   } else {
     return `${parsedValue} ${
-      columnMeta.plural || (t('general.links') ?? 'Links')
+      columnMeta.plural || (t?.('general.links') ?? 'Links')
     }`;
   }
 };

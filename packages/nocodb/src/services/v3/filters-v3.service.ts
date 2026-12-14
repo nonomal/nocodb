@@ -1,6 +1,13 @@
 import { Injectable } from '@nestjs/common';
-import RowColorCondition from 'src/models/RowColorCondition';
+import {
+  AppEvents,
+  EventType,
+  nodejsTimezones,
+  parseProp,
+  timezoneAliases,
+} from 'nocodb-sdk';
 import type {
+  FilterCreateUpdateV3Type,
   FilterCreateV3Type,
   FilterGroupV3Type,
   FilterReqType,
@@ -11,84 +18,50 @@ import type {
 } from 'nocodb-sdk';
 import type { NcContext, NcRequest } from '~/interface/config';
 import type { MetaService } from '~/meta/meta.service';
-import { AppHooksService } from '~/services/app-hooks/app-hooks.service';
+import type { ViewWebhookManager } from '~/utils/view-webhook-manager';
+import { validatePayload } from '~/helpers';
+import { withFilterOwner } from '~/helpers/filterOwnerHelpers';
 import { NcError } from '~/helpers/catchError';
-import { Filter, Hook, View } from '~/models';
+import { assertViewIdConfigEditable } from '~/helpers/viewLockHelpers';
+import { assertFiltersReadable } from '~/helpers/filterVerify';
+import { Column, Filter, Hook, View } from '~/models';
+import RowColorCondition from '~/models/RowColorCondition';
+import Noco from '~/Noco';
+import NocoSocket from '~/socket/NocoSocket';
+import { AppHooksService } from '~/services/app-hooks/app-hooks.service';
+import { FiltersService } from '~/services/filters.service';
+import { addDummyRootAndNest } from '~/services/v3/filters-v3.helper';
 import {
   filterBuilder,
   filterRevBuilder,
 } from '~/utils/api-v3-data-transformation.builder';
-import { FiltersService } from '~/services/filters.service';
-import { validatePayload } from '~/helpers';
+import { ViewWebhookManagerBuilder } from '~/utils/view-webhook-manager';
 
 function extractLogicalOp(group_operator: 'AND' | 'OR') {
   return group_operator?.toLowerCase() as 'and' | 'or';
 }
 
-export function addDummyRootAndNest(filters: any[]): any {
-  // If empty, return undefined
-  if (filters.length === 0) {
-    return undefined;
+const isKnownTimezone = (timezone: unknown) =>
+  typeof timezone === 'string' &&
+  // own keys only: `constructor` etc. would pass a plain lookup
+  (nodejsTimezones.has(timezone) || Object.hasOwn(timezoneAliases, timezone));
+
+export const assertTimezone = (context: NcContext, timezone: unknown) => {
+  if (timezone !== undefined && timezone !== null && !isKnownTimezone(timezone))
+    NcError.get(context).invalidRequestBody(
+      `Invalid timezone '${timezone}': expected an IANA time zone such as Asia/Kolkata`,
+    );
+};
+
+// Non-root `parent_id`s referenced anywhere in a v3 filter tree.
+const collectParentIds = (node: any, ids: string[] = []): string[] => {
+  if (!node) return ids;
+  if (node.parent_id && node.parent_id !== 'root') ids.push(node.parent_id);
+  if (Array.isArray(node.filters)) {
+    for (const child of node.filters) collectParentIds(child, ids);
   }
-
-  // Create a map of filters by parent_id for easy lookup
-  const filterMap = new Map<string | null, any[]>();
-  filters.forEach((filter) => {
-    const parentId = filter.parent_id || null;
-    if (!filterMap.has(parentId)) {
-      filterMap.set(parentId, []);
-    }
-    filterMap.get(parentId)!.push(filter);
-  });
-
-  // Helper function to determine group_operator for a group
-  const getGroupOperatorFromFirstChild = (
-    groupId: string | null,
-  ): 'AND' | 'OR' | null => {
-    const children = filterMap.get(groupId) || [];
-    return children.length > 0 && children[0].logical_op
-      ? // if the second child is a logical operator, return it or fallback to the first child
-        // since in the current implementation, the first child logical op doesn't matter and it always and
-        (children[1] || children[0]).logical_op?.toUpperCase()
-      : null;
-  };
-
-  // Build a nested structure recursively
-  const buildNestedStructure = (parentId: string | null): any[] => {
-    const children = filterMap.get(parentId) || [];
-    return children.map((child) => {
-      const isGroup = !!child.is_group;
-      const groupOperator = isGroup
-        ? getGroupOperatorFromFirstChild(child.id)
-        : undefined;
-      const currentItem = {
-        ...child,
-        parent_id: undefined, // Root-level items have no parent_id
-        group_operator: isGroup ? groupOperator : undefined, // Only groups get updated group_operator
-        logical_op: undefined, // Remove logical_op from filters
-        filters: isGroup ? buildNestedStructure(child.id) : undefined, // Recursively nest children for groups
-        is_group: undefined,
-      };
-
-      if (!isGroup) {
-        delete currentItem.logical_op; // Remove logical_op from non-groups
-      }
-
-      return currentItem;
-    });
-  };
-
-  // Build the nested structure starting from the dummy root
-  const nestedFilters = buildNestedStructure(null);
-
-  // Add the dummy root group
-  return {
-    id: 'root',
-    group_operator:
-      nestedFilters.length > 0 ? getGroupOperatorFromFirstChild(null) : null,
-    filters: nestedFilters,
-  };
-}
+  return ids;
+};
 
 @Injectable()
 export class FiltersV3Service {
@@ -105,18 +78,89 @@ export class FiltersV3Service {
       req: NcRequest;
     } & { viewId: string }, // | { hookId: string } | { linkColumnId: string }),
   ) {
-    // if root group creation then check existing root group
+    await assertViewIdConfigEditable(context, param.viewId, param.req);
+    await this.assertViewFiltersReadable(context, param.viewId, param.filter);
+    for (const parentId of collectParentIds(param.filter)) {
+      const parent = await Filter.get(context, parentId);
+      if (!parent || parent.fk_view_id !== param.viewId) {
+        NcError.get(context).filterNotFound(parentId);
+      }
+    }
+
+    const insertedFilters: Filter[] = [];
 
     await this.insertFilterGroup({
       context,
       param,
       groupOrFilter: param.filter,
       viewId: param.viewId,
+      insertedFilters,
     });
+
+    // Emit realtime events for each inserted filter
+    if (insertedFilters.length) {
+      const view = await View.get(context, param.viewId);
+
+      for (const filter of insertedFilters) {
+        this.appHooksService.emit(AppEvents.FILTER_CREATE, {
+          filter,
+          view,
+          req: param.req,
+          context,
+        });
+
+        NocoSocket.broadcastEvent(
+          context,
+          {
+            event: EventType.META_EVENT,
+            payload: {
+              action: 'filter_create',
+              payload: filter,
+            },
+          },
+          context.socket_id,
+        );
+      }
+    }
 
     const list = this.filterList(context, param);
 
     return list;
+  }
+
+  /**
+   * Refuse conditions the read path would refuse (unknown field, operator the
+   * field does not support): stored, they break every read of the view.
+   */
+  protected async assertViewFiltersReadable(
+    context: NcContext,
+    viewId: string,
+    tree: FilterCreateV3Type | FilterCreateUpdateV3Type,
+  ) {
+    const view = await View.get(context, viewId);
+    if (!view) NcError.get(context).viewNotFound(viewId);
+
+    await this.assertFilterTreeReadable(context, view.fk_model_id, tree);
+  }
+
+  /** The same check for a tree not attached to a view yet (view create). */
+  async assertFilterTreeReadable(
+    context: NcContext,
+    modelId: string,
+    tree: FilterCreateV3Type | FilterCreateUpdateV3Type,
+  ) {
+    const leaves: Partial<FilterType>[] = [];
+    const collect = (node: any) => {
+      if (!node) return;
+      if (Array.isArray(node.filters)) node.filters.forEach(collect);
+      else if (node.field_id) {
+        assertTimezone(context, node.timezone);
+        leaves.push(filterRevBuilder().build(node) as FilterType);
+      }
+    };
+    collect(tree);
+
+    await assertFiltersReadable(context, modelId, leaves);
   }
 
   async insertFilterGroup({
@@ -127,7 +171,11 @@ export class FiltersV3Service {
     logicalOp = null,
     isRoot = true, // Flag to check if it's the root group
     viewId,
-    ncMeta,
+    viewWebhookManager,
+    insertedFilters,
+    fkLevelId,
+    keepEnabled = false,
+    ncMeta = Noco.ncMeta,
   }: {
     context: any;
     param:
@@ -135,13 +183,24 @@ export class FiltersV3Service {
       | { hookId: string }
       | { linkColumnId: string }
       | { rowColorConditionId: string };
-    groupOrFilter: FilterCreateV3Type;
+    groupOrFilter: FilterCreateV3Type | FilterCreateUpdateV3Type;
     parentId?: string | null;
     logicalOp?: 'AND' | 'OR' | null;
     isRoot?: boolean;
     viewId: string;
+    viewWebhookManager?: ViewWebhookManager;
+    insertedFilters?: Filter[];
+    /** List views only — scopes every inserted filter/group to a level. */
+    fkLevelId?: string;
+    /** Copying a view's filters: keep each node's on/off state, which the public API ignores. */
+    keepEnabled?: boolean;
     ncMeta?: MetaService;
   }): Promise<void> {
+    const enabledOf = (node: any) =>
+      keepEnabled && typeof node?.enabled === 'boolean'
+        ? { enabled: node.enabled }
+        : {};
+
     validatePayload(
       'swagger-v3.json#/components/schemas/FilterCreate',
       groupOrFilter,
@@ -153,26 +212,92 @@ export class FiltersV3Service {
     const { additionalProps } = await this.extractAdditionalProps(
       param,
       context,
+      ncMeta,
     );
+    // Scope every inserted node (group + leaf) to the list level. additionalProps
+    // is spread into all Filter.insert calls below, so this covers the whole tree.
+    if (fkLevelId) {
+      (additionalProps as any).fk_level_id = fkLevelId;
+    }
+    let innerViewWebhookManager: ViewWebhookManager;
+    if ((param as any).viewId && !viewWebhookManager) {
+      const view = await View.get(
+        context,
+        (param as any).viewId,
+        false,
+        ncMeta,
+      );
+      innerViewWebhookManager = (param as any).viewId
+        ? (
+            await (
+              await new ViewWebhookManagerBuilder(context, ncMeta).withModelId(
+                view.fk_model_id,
+              )
+            ).withViewId(view.id)
+          ).forUpdate()
+        : null;
+    } else if ((param as any).rowColorConditionId && !viewWebhookManager) {
+      const rowColorCondition = await RowColorCondition.getById(
+        context,
+        (param as any).rowColorConditionId,
+        ncMeta,
+      );
+      const view = await View.get(
+        context,
+        rowColorCondition.fk_view_id,
+        false,
+        ncMeta,
+      );
+      innerViewWebhookManager = (
+        await (
+          await new ViewWebhookManagerBuilder(context, ncMeta).withModelId(
+            view.fk_model_id,
+          )
+        ).withViewId(rowColorCondition.fk_view_id)
+      ).forUpdate();
+    }
 
     // if logicalOp is not provided, extract based on the parent group
     if (!logicalOp) {
       logicalOp =
         (
-          await this.extractGroup(context, {
-            viewId: viewId,
-            parentFilterId:
-              parentId || (groupOrFilter as any)?.parent_id || 'root',
-          })
+          await this.extractGroup(
+            context,
+            {
+              viewId: viewId,
+              parentFilterId:
+                parentId || (groupOrFilter as any)?.parent_id || 'root',
+            },
+            ncMeta,
+          )
         )?.group_operator || 'AND';
     }
 
     // if not filter group simply insert filter
     if ('field_id' in groupOrFilter && (groupOrFilter as any).field_id) {
-      await Filter.insert(
+      const filterColumn = await Column.get(
+        context,
+        { colId: (groupOrFilter as any).field_id },
+        ncMeta,
+      );
+      if (
+        filterColumn?.colOptions?.error &&
+        !(filterColumn?.colOptions as { data_error?: boolean }).data_error
+      ) {
+        NcError.get(context).badRequest(
+          `Cannot use column '${filterColumn.title}' in filter: ${filterColumn.colOptions.error}`,
+        );
+      }
+
+      const filter = await Filter.insert(
         context,
         {
-          ...filterRevBuilder().build(groupOrFilter),
+          ...(await this.withCallerTimezone(
+            context,
+            groupOrFilter as FilterV3Type,
+            ncMeta,
+          )),
+          ...enabledOf(groupOrFilter),
           fk_parent_id: parentId === 'root' ? null : parentId,
           ...additionalProps,
           logical_op: extractLogicalOp(logicalOp),
@@ -180,6 +305,7 @@ export class FiltersV3Service {
         },
         ncMeta,
       );
+      insertedFilters?.push(filter);
       return;
     }
 
@@ -189,13 +315,15 @@ export class FiltersV3Service {
         'parent_id' in groupOrFilter && groupOrFilter.parent_id;
       if (!hasParentInGroup) {
         // Root group handling when parent_id is not provided in groupOrFilter
-        const existingRootFilters = await Filter.rootFilterList(
-          context,
-          {
-            viewId,
-          },
-          ncMeta,
-        );
+        const existingRootFilters = (
+          await Filter.rootFilterList(
+            context,
+            {
+              viewId,
+            },
+            ncMeta,
+          )
+        ).filter((f) => !f.fk_parent_column_id);
         const existingRootFilter =
           existingRootFilters[1] || existingRootFilters[0];
         if (existingRootFilter) {
@@ -204,13 +332,13 @@ export class FiltersV3Service {
             existingRootFilter.logical_op !==
               extractLogicalOp(groupOrFilter.group_operator)
           ) {
-            throw new Error(
+            NcError.get(context).badRequest(
               `A root group with a different group operator already exists. Existing: ${existingRootFilter.logical_op?.toUpperCase()}, New: ${
                 groupOrFilter.group_operator
               }`,
             );
           } else if (!('group_operator' in groupOrFilter)) {
-            throw new Error(
+            NcError.get(context).badRequest(
               `A root group already exists. Cannot add a standalone filter to the root.`,
             );
           }
@@ -222,28 +350,34 @@ export class FiltersV3Service {
           context,
           {
             is_group: true,
+            ...enabledOf(groupOrFilter),
             fk_parent_id: null, // Root groups have no parent
             logical_op: extractLogicalOp(logicalOp),
             ...additionalProps,
+            id: undefined,
           },
           ncMeta,
         );
+        insertedFilters?.push(rootGroupResponse);
         currentParentId = rootGroupResponse.id;
       }
     } else if (parentId === 'root') {
       currentParentId = null;
     } else {
-      // Insert root group
+      // Insert nested group
       const rootGroupResponse = await Filter.insert(
         context,
         {
           is_group: true,
+          ...enabledOf(groupOrFilter),
           fk_parent_id: parentId, // Root groups have no parent
           logical_op: extractLogicalOp(logicalOp),
           ...additionalProps,
+          id: undefined,
         },
         ncMeta,
       );
+      insertedFilters?.push(rootGroupResponse);
       currentParentId = rootGroupResponse.id;
     }
 
@@ -252,10 +386,15 @@ export class FiltersV3Service {
       for (const child of groupOrFilter.filters || []) {
         if ('field_id' in child) {
           // Insert individual filter
-          await Filter.insert(
+          const filter = await Filter.insert(
             context,
             {
-              ...filterRevBuilder().build(child),
+              ...(await this.withCallerTimezone(
+                context,
+                child as FilterV3Type,
+                ncMeta,
+              )),
+              ...enabledOf(child),
               fk_parent_id: currentParentId, // Link to the parent group
               logical_op:
                 extractLogicalOp(groupOrFilter.group_operator) || 'and', // Pass the logical operator
@@ -264,6 +403,7 @@ export class FiltersV3Service {
             },
             ncMeta,
           );
+          insertedFilters?.push(filter);
         } else if ('group_operator' in child) {
           // Recursively handle nested groups
           await this.insertFilterGroup({
@@ -274,24 +414,74 @@ export class FiltersV3Service {
             logicalOp: groupOrFilter.group_operator, // Pass the current group's logical operator
             isRoot: false, // Indicate it's not the root
             viewId,
+            viewWebhookManager,
+            insertedFilters,
+            fkLevelId,
+            keepEnabled,
+            ncMeta,
           });
         }
       }
     } else if ('field_id' in groupOrFilter) {
       // Handle a single filter directly
-      await Filter.insert(
+      const filter = await Filter.insert(
         context,
         {
-          ...groupOrFilter,
+          ...withFilterOwner(groupOrFilter),
+          ...enabledOf(groupOrFilter),
           fk_parent_id: currentParentId, // Link to the parent group or root
           logical_op: extractLogicalOp(logicalOp), // Pass the logical operator
           ...additionalProps,
+          id: undefined,
         },
         ncMeta,
       );
+      insertedFilters?.push(filter);
     } else {
-      throw new Error('Invalid structure: Expected a group or filter.');
+      NcError.get(context).badRequest(
+        'Invalid structure: Expected a group or filter.',
+      );
     }
+
+    if (innerViewWebhookManager) {
+      (
+        await innerViewWebhookManager.withNewViewId(
+          innerViewWebhookManager.getViewId(),
+        )
+      ).emit();
+    }
+  }
+
+  /**
+   * Internal filter for a v3 leaf. A date filter sent without a zone keeps the
+   * caller's (`whereTz`), as the UI stores the browser zone, unless the field
+   * has its own zone, which already takes precedence over the request's.
+   */
+  private async withCallerTimezone(
+    context: NcContext,
+    leaf: FilterV3Type,
+    ncMeta?: MetaService,
+  ) {
+    // Every create path inserts leaves through here
+    assertTimezone(context, leaf.timezone);
+    // An explicit null means no zone, as on update
+    if (
+      leaf.timezone === undefined &&
+      leaf.sub_operator &&
+      isKnownTimezone(context.timezone)
+    ) {
+      const column = await Column.get(
+        context,
+        { colId: leaf.field_id },
+        ncMeta,
+      );
+      if (column && !parseProp(column.meta).timezone) {
+        // Written onto the request body so the sandbox changelog and undo
+        // log record it; replay has no `whereTz`.
+        leaf.timezone = context.timezone;
+      }
+    }
+    return filterRevBuilder().build(leaf) as FilterType;
   }
 
   private async extractAdditionalProps(
@@ -361,6 +551,8 @@ export class FiltersV3Service {
     context: NcContext,
     param: { filterId: string; req: NcRequest; viewId: string },
   ) {
+    await assertViewIdConfigEditable(context, param.viewId, param.req);
+
     // if filter id is `root` then delete whole filters of the view
     if (param.filterId === 'root') {
       await Filter.deleteAll(context, param.viewId);
@@ -374,7 +566,13 @@ export class FiltersV3Service {
       NcError.badRequest('Filter not found');
     }
 
-    await this.filtersService.filterDelete(context, param);
+    // `viewId` isn't consumed by the v2 filterDelete (the filter is resolved by
+    // id) and isn't in the strict filterDelete command schema — pass only the
+    // recognized keys so a sandbox changelog entry isn't polluted / dropped.
+    await this.filtersService.filterDelete(context, {
+      filterId: param.filterId,
+      req: param.req,
+    });
 
     return {};
   }
@@ -395,11 +593,18 @@ export class FiltersV3Service {
       true,
     );
 
+    // confirm if filter belongs to view — without this an editor on view A can
+    // PATCH a filter of view B in the same base (incl. locked/personal views).
+    // Same guard and same error as filterDelete.
+    // The table-scoped route resolves ids from tableId, so an unknown view gets here.
+    const view = await View.get(context, param.viewId);
+    if (!view) NcError.get(context).viewNotFound(param.viewId);
     const filter = await Filter.get(context, param.filterId ?? '');
 
-    if (!filter) {
+    if (!filter || filter.fk_view_id !== param.viewId) {
       NcError.badRequest('Filter not found');
     }
+    await assertViewIdConfigEditable(context, param.viewId, param.req);
 
     // if group operator is changed, update all children logical_op
     if (filter.is_group) {
@@ -413,10 +618,32 @@ export class FiltersV3Service {
         });
       }
     } else {
+      assertTimezone(context, (param.filter as FilterV3Type).timezone);
       const remappedFilter = filterRevBuilder().build(
         param.filter as FilterGroupV3Type | FilterV3Type,
-      ) as FilterType;
+      ) as FilterType & { meta?: Record<string, any> };
       delete remappedFilter.logical_op;
+      // Filter.update replaces meta, so carry the stored keys over
+      const meta = { ...parseProp(filter.meta), ...remappedFilter.meta };
+      if ((param.filter as FilterV3Type).timezone === null) {
+        delete meta.timezone;
+      }
+      remappedFilter.meta = meta;
+
+      await assertFiltersReadable(context, view.fk_model_id, [
+        {
+          fk_column_id: remappedFilter.fk_column_id ?? filter.fk_column_id,
+          comparison_op: remappedFilter.comparison_op ?? filter.comparison_op,
+          comparison_sub_op:
+            remappedFilter.comparison_sub_op !== undefined
+              ? remappedFilter.comparison_sub_op
+              : filter.comparison_sub_op,
+          value:
+            remappedFilter.value !== undefined
+              ? remappedFilter.value
+              : filter.value,
+        },
+      ]);
       await this.filtersService.filterUpdate(context, {
         filterId: param.filterId,
         filter: remappedFilter as FilterReqType,
@@ -443,11 +670,16 @@ export class FiltersV3Service {
       viewId: string;
       parentFilterId: string;
     },
+    ncMeta = Noco.ncMeta,
   ) {
     // get nested list
-    const list = await this.filterList(context, {
-      viewId: param.viewId,
-    });
+    const list = await this.filterList(
+      context,
+      {
+        viewId: param.viewId,
+      },
+      ncMeta,
+    );
 
     if (param.parentFilterId === 'root') {
       return list;
@@ -473,23 +705,54 @@ export class FiltersV3Service {
   async filterList(
     context: NcContext,
     param: { viewId: string } | { hookId: string } | { linkColumnId: string },
+    ncMeta = Noco.ncMeta,
   ) {
     let filters = [];
 
     if ('hookId' in param && param.hookId) {
-      filters = await Filter.allHookFilterList(context, {
-        hookId: param.hookId,
-      });
+      filters = await Filter.allHookFilterList(
+        context,
+        {
+          hookId: param.hookId,
+        },
+        ncMeta,
+      );
     } else if ('linkColumnId' in param && param.linkColumnId) {
-      filters = await Filter.allLinkFilterList(context, {
-        linkColumnId: param.linkColumnId,
-      });
+      filters = await Filter.allLinkFilterList(
+        context,
+        {
+          linkColumnId: param.linkColumnId,
+        },
+        ncMeta,
+      );
     } else if ('viewId' in param && param.viewId) {
-      filters = await Filter.allViewFilterList(context, {
-        viewId: param.viewId,
-      });
+      // Form-field conditions share fk_view_id but are not view filters.
+      filters = (
+        await Filter.allViewFilterList(
+          context,
+          {
+            viewId: param.viewId,
+          },
+          ncMeta,
+        )
+      ).filter((f) => !f.fk_parent_column_id);
     }
 
+    return addDummyRootAndNest(filterBuilder().build(filters) as Filter[]);
+  }
+
+  /**
+   * List view filters scoped to a single list level (`fk_level_id`). Reuses the
+   * same flat-list → nested-tree build as `filterList`, pre-filtered by level.
+   */
+  async filterListByLevel(
+    context: NcContext,
+    param: { viewId: string; levelId: string },
+    ncMeta = Noco.ncMeta,
+  ) {
+    const filters = (
+      await Filter.allViewFilterList(context, { viewId: param.viewId }, ncMeta)
+    ).filter((f) => (f as any).fk_level_id === param.levelId);
     return addDummyRootAndNest(filterBuilder().build(filters) as Filter[]);
   }
 
@@ -505,6 +768,25 @@ export class FiltersV3Service {
       req: NcRequest;
     } & { viewId: string }, // | { hookId: string } | { linkColumnId: string }),
   ) {
+    // Validate the incoming group up front: filterCreate below only validates
+    // once it recurses into insertFilterGroup, i.e. *after* deleteAll has
+    // already wiped the view's filters. Validating here keeps a bad/missing
+    // payload from destroying the existing set.
+    validatePayload(
+      'swagger-v3.json#/components/schemas/FilterCreate',
+      param.filter,
+      true,
+      context,
+    );
+    await assertViewIdConfigEditable(context, param.viewId, param.req);
+    await this.assertViewFiltersReadable(context, param.viewId, param.filter);
+    // Replace deletes every filter of the view, so no existing group can be a parent.
+    if (collectParentIds(param.filter).length) {
+      NcError.get(context).invalidRequestBody(
+        'parent_id must be root when replacing filters',
+      );
+    }
+
     // delete existing filters
     await Filter.deleteAll(context, param.viewId);
 
@@ -517,6 +799,8 @@ export class FiltersV3Service {
     });
   }
 
+  // skip viewWebhookManager for this, deleteAll is not a standalone operation, it's invoked by view service
+  // No request here: callers (v3 view update, copy view settings) check the view lock first.
   async filterDeleteAll(
     context: NcContext,
     param: {

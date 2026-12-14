@@ -1,8 +1,7 @@
 <script lang="ts" setup>
-import data from 'emoji-mart-vue-fast/data/apple.json'
 import 'emoji-mart-vue-fast/css/emoji-mart.css'
 import { Icon } from '@iconify/vue'
-import { EmojiIndex, Picker } from 'emoji-mart-vue-fast/src'
+import { Picker } from 'emoji-mart-vue-fast/src'
 
 const props = defineProps<{
   emoji?: string | undefined
@@ -22,15 +21,6 @@ const clearable = computed(() => {
 
 const isOpen = ref(false)
 
-const emojiIndex = new EmojiIndex(data, {
-  emojisToShowFilter: (emoji: any) => {
-    if (Number(emoji.added_in) >= 14) {
-      return false
-    }
-
-    return true
-  },
-})
 const emojiRef = ref(initialEmoji || '')
 
 function selectEmoji(_emoji: any) {
@@ -108,7 +98,7 @@ watch(isOpen, (val) => {
         }"
       >
         <Picker
-          :data="emojiIndex"
+          :data="getEmojiIndex()"
           :native="true"
           :show-preview="false"
           color="#40444D"
@@ -121,10 +111,10 @@ watch(isOpen, (val) => {
         <div v-if="showClearButton" class="absolute top-10 right-1.5">
           <div
             role="button"
-            class="flex flex-row items-center h-[32px] -mt-[1px] bg-white border-1 border-gray-100 py-0.5 px-2.5 rounded hover:bg-gray-100 cursor-pointer"
+            class="flex flex-row items-center h-[32px] -mt-[1px] bg-nc-bg-default border-1 border-nc-border-gray-light py-0.5 px-2.5 rounded hover:bg-nc-bg-gray-light cursor-pointer"
             @click="clearEmoji"
           >
-            Remove
+            {{ $t('general.remove') }}
           </div>
         </div>
       </div>
@@ -139,15 +129,32 @@ watch(isOpen, (val) => {
   }
 }
 .nc-emoji-picker.emoji-mart {
-  @apply !w-90;
-  @apply border-none;
+  @apply !w-90 bg-transparent border-none;
+
+  .emoji-mart-bar {
+    @apply border-b-nc-border-gray-medium;
+  }
+
+  .emoji-mart-category .emoji-mart-emoji:hover:before,
+  .emoji-mart-emoji-selected:before {
+    @apply bg-nc-bg-gray-medium;
+  }
 
   span.emoji-type-native {
     @apply cursor-pointer;
   }
 
   .emoji-mart-anchor {
-    @apply h-8 py-1.5;
+    @apply h-8 py-1.5 dark:text-nc-content-gray-muted;
+
+    &.emoji-mart-anchor-selected {
+      @apply dark:!text-nc-content-gray;
+
+      .emoji-mart-anchor-bar {
+        @apply dark:!bg-nc-gray-400;
+      }
+    }
+
     svg {
       @apply h-3.5 !important;
     }
@@ -167,7 +174,7 @@ watch(isOpen, (val) => {
     @apply mt-1 px-1 overflow-x-hidden;
 
     h3.emoji-mart-category-label {
-      @apply text-xs text-gray-500 mb-0;
+      @apply text-xs text-nc-content-gray-muted bg-nc-bg-default mb-0;
     }
 
     .emoji-mart-category {
@@ -176,34 +183,9 @@ watch(isOpen, (val) => {
   }
 
   .emoji-mart-scroll {
-    overflow-y: overlay;
+    @apply nc-scrollbar-thin;
 
-    &::-webkit-scrollbar {
-      width: 3px;
-    }
-    &::-webkit-scrollbar-track {
-      background: #f6f6f600 !important;
-    }
-    &::-webkit-scrollbar-thumb {
-      background: #f6f6f600;
-    }
-    &::-webkit-scrollbar-thumb:hover {
-      background: #f6f6f600;
-    }
-  }
-  .emoji-mart-scroll:hover {
-    &::-webkit-scrollbar {
-      width: 3px;
-    }
-    &::-webkit-scrollbar-track {
-      background: #f6f6f600 !important;
-    }
-    &::-webkit-scrollbar-thumb {
-      background: rgb(215, 215, 215);
-    }
-    &::-webkit-scrollbar-thumb:hover {
-      background: rgb(203, 203, 203);
-    }
+    overflow-y: overlay;
   }
 
   .emoji-mart-emoji {

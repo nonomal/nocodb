@@ -21,6 +21,11 @@ const emit = defineEmits(['dblClick', 'update:selectedDate', 'update:pageDate'])
 
 const { timezoneDayjs, viewMetaProperties } = useCalendarViewStoreOrThrow()
 
+// Interface editor: a date click / dblclick selects the calendar element (opens
+// `Page › Calendar`) instead of picking the date. Null in the published view and
+// outside interface pages.
+const interfaceEditSelect = inject(InterfaceVizEditSelectInj, ref<(() => void) | null>(null))
+
 const maxVisibleDays = computed(() => {
   return viewMetaProperties.value?.hide_weekend ? 5 : 7
 })
@@ -79,19 +84,13 @@ const getDatesCacheKey = () => {
   }`
 }
 
+const { locale } = useI18n()
+
 const days = computed(() => {
-  let days = []
-  if (props.isMondayFirst) {
-    days = ['Mo', 'Tu', 'We', 'Th', 'Fr', 'Sa', 'Su']
-  } else {
-    days = ['Su', 'Mo', 'Tu', 'We', 'Th', 'Fr', 'Sa']
-  }
+  // Mon-Fri when weekends are hidden, regardless of the first day of the week
+  if (maxVisibleDays.value === 5) return getCalendarWeekdayLabels(locale.value, { format: 'narrow' }).slice(0, 5)
 
-  if (maxVisibleDays.value === 5) {
-    days = days.filter((day) => day !== 'Sa' && day !== 'Su')
-  }
-
-  return days
+  return getCalendarWeekdayLabels(locale.value, { weekStartsOn: props.isMondayFirst ? 1 : 0, format: 'narrow' })
 })
 
 const currentMonthYear = computed(() => {
@@ -200,6 +199,7 @@ const dates = computed(() => {
 
 // Since we are using the same component for week picker and date picker we need to handle the date selection differently
 const handleSelectDate = (date: dayjs.Dayjs) => {
+  if (interfaceEditSelect.value) return interfaceEditSelect.value()
   if (!isDayInPagedMonth(date)) {
     pageDate.value = date
     emit('update:pageDate', date)
@@ -209,6 +209,7 @@ const handleSelectDate = (date: dayjs.Dayjs) => {
 }
 
 const emitDblClick = (date: dayjs.Dayjs) => {
+  if (interfaceEditSelect.value) return interfaceEditSelect.value()
   emit('dblClick', date)
 }
 
@@ -249,7 +250,7 @@ watch(activeDates, (newActiveDates) => {
               'text-xs w-6 h-6': size === 'small',
             }"
             class="flex items-center uppercase py-1 font-medium justify-center text-nc-content-gray-muted"
-            >{{ day[0] }}</span
+            >{{ day }}</span
           >
         </div>
       </div>

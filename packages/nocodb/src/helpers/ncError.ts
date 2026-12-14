@@ -4,6 +4,8 @@ import { NcErrorV3 } from './ncErrorV3';
 import type { ErrorObject } from 'ajv';
 import type {
   BaseType,
+  CreditsExhaustedDetailsType,
+  LicenseInactiveReason,
   NcErrorArgs,
   PlanLimitExceededDetailsType,
   SourceType,
@@ -37,6 +39,10 @@ export class NcError {
     return NcError._.workspaceNotFound(id, args);
   }
 
+  static orgNotFound(id: string, args?: NcErrorArgs): never {
+    return NcError._.orgNotFound(id, args);
+  }
+
   static columnAssociatedWithLink(_id: string, args: NcErrorArgs): never {
     return NcError._.columnAssociatedWithLink(_id, args);
   }
@@ -53,8 +59,60 @@ export class NcError {
     return NcError._.widgetNotFound(id, args);
   }
 
+  static trashNotFound(id: string, args?: NcErrorArgs): never {
+    return NcError._.trashNotFound(id, args);
+  }
+
+  static commentNotFound(id: string, args?: NcErrorArgs): never {
+    return NcError._.commentNotFound(id, args);
+  }
+
+  static parentInTrash(parentType: string, args?: NcErrorArgs): never {
+    return NcError._.parentInTrash(parentType, args);
+  }
+
   static dashboardNotFound(id: string, args?: NcErrorArgs): never {
     return NcError._.dashboardNotFound(id, args);
+  }
+
+  static interfaceNotFound(id: string, args?: NcErrorArgs): never {
+    return NcError._.interfaceNotFound(id, args);
+  }
+
+  static interfacePageNotFound(id: string, args?: NcErrorArgs): never {
+    return NcError._.interfacePageNotFound(id, args);
+  }
+
+  static chatSessionNotFound(id: string, args?: NcErrorArgs): never {
+    return NcError._.chatSessionNotFound(id, args);
+  }
+
+  static factoryMachineNotFound(id: string, args?: NcErrorArgs): never {
+    return NcError._.factoryMachineNotFound(id, args);
+  }
+
+  static factoryMachineVersionNotFound(id: string, args?: NcErrorArgs): never {
+    return NcError._.factoryMachineVersionNotFound(id, args);
+  }
+
+  static chatMessageNotFound(id: string, args?: NcErrorArgs): never {
+    return NcError._.chatMessageNotFound(id, args);
+  }
+
+  static viewSectionNotFound(id: string, args?: NcErrorArgs): never {
+    return NcError._.viewSectionNotFound(id, args);
+  }
+
+  static baseSectionNotFound(id: string, args?: NcErrorArgs): never {
+    return NcError._.baseSectionNotFound(id, args);
+  }
+
+  static automationSectionNotFound(id: string, args?: NcErrorArgs): never {
+    return NcError._.automationSectionNotFound(id, args);
+  }
+
+  static agentSectionNotFound(id: string, args?: NcErrorArgs): never {
+    return NcError._.agentSectionNotFound(id, args);
   }
 
   static sourceNotFound(id: string, args?: NcErrorArgs): never {
@@ -69,12 +127,28 @@ export class NcError {
     return NcError._.userNotFound(id, args);
   }
 
+  static teamNotFound(id: string, args?: NcErrorArgs): never {
+    return NcError._.teamNotFound(id, args);
+  }
+
   static viewNotFound(id: string, args?: NcErrorArgs): never {
     return NcError._.viewNotFound(id, args);
   }
 
+  static filterNotFound(id: string, args?: NcErrorArgs): never {
+    return NcError._.filterNotFound(id, args);
+  }
+
   static hookNotFound(id: string, args?: NcErrorArgs): never {
     return NcError._.hookNotFound(id, args);
+  }
+
+  static appVersionNotFound(id: string, args?: NcErrorArgs): never {
+    return NcError._.appVersionNotFound(id, args);
+  }
+
+  static managedAppNotFound(id: string, args?: NcErrorArgs): never {
+    return NcError._.managedAppNotFound(id, args);
   }
 
   static genericNotFound(
@@ -83,6 +157,18 @@ export class NcError {
     args?: NcErrorArgs,
   ): never {
     return NcError._.genericNotFound(resource, id, args);
+  }
+
+  static skillNotFound(id: string, args?: NcErrorArgs): never {
+    return NcError._.skillNotFound(id, args);
+  }
+
+  static skillSourceInvalid(ref: string, args?: NcErrorArgs): never {
+    return NcError._.skillSourceInvalid(ref, args);
+  }
+
+  static skillCatalogUnavailable(repo: string, args?: NcErrorArgs): never {
+    return NcError._.skillCatalogUnavailable(repo, args);
   }
 
   static requiredFieldMissing(field: string, args?: NcErrorArgs): never {
@@ -155,6 +241,14 @@ export class NcError {
     return NcError._.internalServerError(message, args);
   }
 
+  static contextAlreadySet(modelName: string): never {
+    return NcError._.contextAlreadySet(modelName);
+  }
+
+  static systemMisconfigured(message: string, args?: NcErrorArgs): never {
+    return NcError._.systemMisconfigured(message, args);
+  }
+
   static formulaError(message: string, args?: NcErrorArgs): never {
     return NcError._.formulaError(message, args);
   }
@@ -171,6 +265,10 @@ export class NcError {
     return NcError._.forbidden(message, args);
   }
 
+  static insufficientPrivilege(message: string, args?: NcErrorArgs): never {
+    return NcError._.insufficientPrivilege(message, args);
+  }
+
   static sourceDataReadOnly(name: string): never {
     return NcError.forbidden(`Source '${name}' is read-only`);
   }
@@ -181,6 +279,14 @@ export class NcError {
 
   static integrationNotFound(id: string, args?: NcErrorArgs): never {
     return NcError._.integrationNotFound(id, args);
+  }
+
+  static environmentNotFound(id: string, args?: NcErrorArgs): never {
+    return NcError._.environmentNotFound(id, args);
+  }
+
+  static syncConfigNotFound(id: string, args?: NcErrorArgs): never {
+    return NcError._.syncConfigNotFound(id, args);
   }
 
   static cannotCalculateIntermediateOrderError(): never {
@@ -211,17 +317,43 @@ export class NcError {
     return NcError._.planLimitExceeded(message, details, args);
   }
 
+  static creditPackNotFound(id: string, args?: NcErrorArgs): never {
+    return NcError._.creditPackNotFound(id, args);
+  }
+
+  static creditsExhausted(
+    details?: CreditsExhaustedDetailsType,
+    args?: NcErrorArgs,
+  ): never {
+    return NcError._.creditsExhausted(details, args);
+  }
+
   static allowedOnlySSOAccess(ncWorkspaceId: string): never {
     return NcError._.allowedOnlySSOAccess(ncWorkspaceId);
   }
   static allowedOnlySSOGeneratedToken(ncWorkspaceId: string): never {
     return NcError._.allowedOnlySSOGeneratedToken(ncWorkspaceId);
   }
-  static maxInsertLimitExceeded(limit: number, args?: NcErrorArgs): never {
-    return NcError._.maxInsertLimitExceeded(limit, args);
+  static mfaSetupRequired(ncWorkspaceId: string): never {
+    return NcError._.mfaSetupRequired(ncWorkspaceId);
+  }
+  static maxPayloadLimitExceeded(limit: number, args?: NcErrorArgs): never {
+    return NcError._.maxPayloadLimitExceeded(limit, args);
   }
   static baseUserError(message: string, args?: NcErrorArgs) {
     return NcError._.baseUserError(message, args);
+  }
+
+  static orgUserError(message: string, args?: NcErrorArgs) {
+    return NcError._.orgUserError(message, args);
+  }
+
+  static tableError(message: string, args?: NcErrorArgs) {
+    return NcError._.tableError(message, args);
+  }
+
+  static columnError(message: string, args?: NcErrorArgs) {
+    return NcError._.columnError(message, args);
   }
 
   static maxWorkspaceLimitReached(args?: NcErrorArgs): never {
@@ -292,6 +424,29 @@ export class NcError {
     humanReadableError: boolean;
   }): never {
     return NcError._.ajvValidationError(param);
+  }
+
+  static externalError(message: string, args?: NcErrorArgs): never {
+    return NcError._.externalError(message, args);
+  }
+
+  static externalTimeOut(message?: string, args?: NcErrorArgs): never {
+    return NcError._.externalTimeOut(message, args);
+  }
+
+  static pluginTestError(message: string, args?: NcErrorArgs): never {
+    return NcError._.pluginTestError(message, args);
+  }
+  static licenseRequired(
+    operation?: string,
+    reason?: LicenseInactiveReason,
+    args?: NcErrorArgs,
+  ): never {
+    return NcError._.licenseRequired(operation, reason, args);
+  }
+
+  static licenseSuspended(args?: NcErrorArgs): never {
+    return NcError._.licenseSuspended(args);
   }
   /* endregion statics */
 }

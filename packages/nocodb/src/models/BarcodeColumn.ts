@@ -5,17 +5,35 @@ import { extractProps } from '~/helpers/extractProps';
 import { CacheGetType, CacheScope, MetaTable } from '~/utils/globals';
 import { Column } from '~/models/index';
 import { NcError } from '~/helpers/catchError';
+import {
+  getModelContext,
+  setModelContext,
+  throwMissingContext,
+} from '~/helpers/modelContext';
 
 export default class BarcodeColumn {
   id: string;
   fk_workspace_id?: string;
-  fk_base_id?: string;
+  base_id?: string;
   fk_column_id: string;
   fk_barcode_value_column_id: string;
   barcode_format: string;
+  error: string;
 
   constructor(data: Partial<BarcodeColumn>) {
     Object.assign(this, data);
+  }
+
+  get context(): NcContext {
+    const ctx = getModelContext(this);
+    if (ctx) return ctx;
+    if (this.fk_workspace_id && this.base_id) {
+      return {
+        workspace_id: this.fk_workspace_id,
+        base_id: this.base_id,
+      } as NcContext;
+    }
+    throwMissingContext('BarcodeColumn');
   }
 
   public static async insert(
@@ -27,6 +45,7 @@ export default class BarcodeColumn {
       'fk_column_id',
       'fk_barcode_value_column_id',
       'barcode_format',
+      'error',
     ]);
 
     const column = await Column.get(
@@ -59,6 +78,7 @@ export default class BarcodeColumn {
     let column =
       columnId &&
       (await NocoCache.get(
+        context,
         `${CacheScope.COL_BARCODE}:${columnId}`,
         CacheGetType.TYPE_OBJECT,
       ));
@@ -69,19 +89,56 @@ export default class BarcodeColumn {
         MetaTable.COL_BARCODE,
         { fk_column_id: columnId },
       );
-      await NocoCache.set(`${CacheScope.COL_BARCODE}:${columnId}`, column);
+      await NocoCache.set(
+        context,
+        `${CacheScope.COL_BARCODE}:${columnId}`,
+        column,
+      );
     }
 
-    return column ? new BarcodeColumn(column) : null;
+    if (!column) return null;
+    const instance = new BarcodeColumn(column);
+    setModelContext(instance, context);
+    return instance;
   }
 
-  async getValueColumn(context: NcContext, ncMeta = Noco.ncMeta) {
+  async getValueColumn(ncMeta = Noco.ncMeta) {
     return Column.get(
-      context,
+      this.context,
       {
         colId: this.fk_barcode_value_column_id,
       },
       ncMeta,
+    );
+  }
+
+  public static async update(
+    context: NcContext,
+    columnId: string,
+    data: Partial<BarcodeColumn>,
+    ncMeta = Noco.ncMeta,
+  ) {
+    const updateObj = extractProps(data, [
+      'fk_column_id',
+      'fk_barcode_value_column_id',
+      'barcode_format',
+      'error',
+    ]);
+
+    await ncMeta.metaUpdate(
+      context.workspace_id,
+      context.base_id,
+      MetaTable.COL_BARCODE,
+      updateObj,
+      {
+        fk_column_id: columnId,
+      },
+    );
+
+    await NocoCache.update(
+      context,
+      `${CacheScope.COL_BARCODE}:${columnId}`,
+      updateObj,
     );
   }
 }

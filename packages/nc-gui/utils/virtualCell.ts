@@ -1,9 +1,12 @@
 export {
   isLTAR,
+  isLinksOrLTAR,
   isHm,
   isMm,
   isBt,
   isOo,
+  isBtLikeV2Junction,
+  isMMOrMMLike,
   isLookup,
   isRollup,
   isFormula,

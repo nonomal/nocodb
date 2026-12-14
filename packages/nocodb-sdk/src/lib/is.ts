@@ -33,9 +33,12 @@ export function ncIsEmptyObject(value: any): boolean {
 /**
  * Checks whether the given value is an object and contains all the specified properties.
  *
+ * Supports checking either a **single property** or **multiple properties** at once.
+ *
  * @template T - The expected object type.
  * @param value - The value to check.
- * @param keys - An array of property keys that should exist in the object.
+ * @param keyOrKeys - A property key or an array of property keys that should exist in the object.
+ *                     Can be a single string, a single `keyof T`, an array of strings, or an array of `keyof T`.
  * @returns {value is T} - Returns `true` if `value` is an object containing all specified keys, otherwise `false`.
  *
  * @example
@@ -44,8 +47,14 @@ export function ncIsEmptyObject(value: any): boolean {
  *
  * const obj = { name: "Alice", age: 25 };
  *
+ * // Check multiple keys
  * if (ncHasProperties<User>(obj, ["name", "age"])) {
  *   console.log(obj.name); // ✅ TypeScript ensures obj.name is safe to access
+ * }
+ *
+ * // Check single key
+ * if (ncHasProperties<User>(obj, "age")) {
+ *   console.log(obj.age); // ✅ Safe to access
  * }
  * ```
  *
@@ -53,19 +62,45 @@ export function ncIsEmptyObject(value: any): boolean {
  * ```typescript
  * const obj = { title: "Hello", value: "World" };
  *
+ * // Using string array
  * if (ncHasProperties(obj, ["title", "value"])) {
  *   console.log(obj["title"]); // ✅ Safe to access without explicit type
  * }
+ *
+ * // Using single string
+ * if (ncHasProperties(obj, "title")) {
+ *   console.log(obj.title); // ✅ Works
+ * }
  * ```
  */
-export function ncHasProperties<T extends object>(
+export function ncHasProperties<T extends object = object>(
+  value: any,
+  key: keyof T
+): value is T;
+export function ncHasProperties<T extends object = object>(
+  value: any,
+  key: string | number | symbol
+): value is T;
+export function ncHasProperties<T extends object = object>(
   value: any,
   keys: readonly (keyof T)[]
 ): value is T;
 export function ncHasProperties<T extends object = object>(
   value: any,
-  keys: readonly string[]
+  keys: readonly (string | number | symbol)[]
+): value is T;
+// Implementation signature (broad enough)
+export function ncHasProperties<T extends object = object>(
+  value: any,
+  keyOrKeys:
+    | string
+    | number
+    | symbol
+    | keyof T
+    | readonly (string | number | symbol)[]
+    | readonly (keyof T)[]
 ): value is T {
+  const keys = ncIsArray(keyOrKeys) ? keyOrKeys : [keyOrKeys];
   return ncIsObject(value) && keys.every((key) => key in value);
 }
 
@@ -326,3 +361,45 @@ export const isValidValue = (val: unknown) => {
 
   return true;
 };
+
+/**
+ * Checks if a value is a valid UUID.
+ *
+ * @param value - The value to check.
+ * @param version - Optional UUID version to check (1, 2, 3, 4, or 5). If not provided, checks for any valid UUID.
+ * @returns {boolean} - True if the value is a valid UUID (of the specified version if provided), false otherwise.
+ *
+ * @example
+ * ```typescript
+ * console.log(ncIsUUID('550e8400-e29b-41d4-a716-446655440000')); // true (any version)
+ * console.log(ncIsUUID('550e8400-e29b-41d4-a716-446655440000', 4)); // true (v4)
+ * console.log(ncIsUUID('6ba7b810-9dad-11d1-80b4-00c04fd430c8', 4)); // false (not v4)
+ * console.log(ncIsUUID('invalid-uuid')); // false
+ * console.log(ncIsUUID(null)); // false
+ * ```
+ */
+export function ncIsUUID(
+  value: any,
+  version?: 1 | 2 | 3 | 4 | 5
+): value is string {
+  if (!ncIsString(value)) return false;
+
+  // UUID regex patterns by version
+  const uuidRegexPatterns = {
+    1: /^[0-9a-f]{8}-[0-9a-f]{4}-1[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i,
+    2: /^[0-9a-f]{8}-[0-9a-f]{4}-2[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i,
+    3: /^[0-9a-f]{8}-[0-9a-f]{4}-3[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i,
+    4: /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i,
+    5: /^[0-9a-f]{8}-[0-9a-f]{4}-5[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i,
+  };
+
+  // If version is specified, check for that specific version
+  if (version) {
+    return uuidRegexPatterns[version].test(value);
+  }
+
+  // Otherwise, check for any valid UUID version (v1-v5)
+  const uuidRegex =
+    /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+  return uuidRegex.test(value);
+}

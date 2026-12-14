@@ -1,6 +1,6 @@
 <script lang="ts" setup>
 import { Form } from 'ant-design-vue'
-import { type IntegrationType, validateAndExtractSSLProp } from 'nocodb-sdk'
+import { type IntegrationType, IntegrationsType, validateAndExtractSSLProp } from 'nocodb-sdk'
 import {
   ClientType,
   type DatabricksConnection,
@@ -30,7 +30,9 @@ const { refreshCommandPalette } = useCommandPalette()
 const _projectId = inject(ProjectIdInj, undefined)
 const baseId = computed(() => _projectId?.value ?? base.value?.id)
 
-const filteredIntegrations = computed(() => integrations.value.filter((i) => i.sub_type !== SyncDataType.NOCODB))
+const filteredIntegrations = computed(() =>
+  integrations.value.filter((i) => i.sub_type !== SyncDataType.NOCODB && i.type === IntegrationsType.Database),
+)
 
 const useForm = Form.useForm
 
@@ -119,7 +121,9 @@ const validators = computed(() => {
       }
       break
     case ClientType.PG:
-      clientValidations['dataSource.searchPath.0'] = selectedIntegration.value ? [] : [fieldRequiredValidator()]
+      // Schema is optional for PG — an empty value is treated as undefined on
+      // submit and the source inherits the integration / DB default (public).
+      clientValidations['dataSource.searchPath.0'] = []
       break
   }
 
@@ -129,7 +133,7 @@ const validators = computed(() => {
         required: true,
         message: t('labels.sourceNameRequired'),
       },
-      baseTitleValidator(),
+      sourceAliasValidator(),
     ],
     fk_integration_id: [
       {
@@ -227,15 +231,19 @@ const createSource = async () => {
             $e('a:base:create:extdb')
 
             if (baseId.value) {
-              await loadProject(baseId.value, true)
-              await loadProjectTables(baseId.value, true)
+              try {
+                await loadProject(baseId.value, true)
+                await loadProjectTables(baseId.value, true)
+              } catch (_e: any) {
+                // ignore
+              }
             }
 
             emit('sourceCreated')
             vOpen.value = false
             creatingSource.value = false
           } else if (data.status === JobStatus.FAILED) {
-            message.error(data?.data?.error?.message || 'Failed to create base')
+            message.error(data?.data?.error?.message || 'Failed to create project')
             creatingSource.value = false
           }
         }
@@ -319,8 +327,9 @@ watch(
 onMounted(async () => {
   isLoading.value = true
 
-  if (!integrations.value.length) {
-    await loadIntegrations(true, base.value?.id)
+  // Load integrations if not loaded or if any integration is missing config
+  if (!integrations.value.length || integrations.value.some((i) => i.type === IntegrationsType.Database && !i.config)) {
+    await loadIntegrations(IntegrationsType.Database, base.value?.id)
   }
 
   formState.value.title = await generateUniqueName()
@@ -363,7 +372,13 @@ const changeIntegration = (triggerTestConnection = false) => {
       connection: {
         database: selectedIntegrationDb.value,
       },
-      searchPath: selectedIntegration.value.config?.searchPath,
+      // Always surface an (editable) schema field for schema-aware clients, even
+      // when the integration has no searchPath stored — otherwise the input is
+      // hidden and the schema can't be set. Empty means "use the integration
+      // default" (stripped to undefined on submit).
+      searchPath:
+        selectedIntegration.value.config?.searchPath ??
+        ([ClientType.PG, ClientType.MSSQL].includes(selectedIntegration.value.sub_type) ? [''] : undefined),
     }
   } else {
     onClientChange()
@@ -380,7 +395,7 @@ const handleAddNewConnection = () => {
   pageMode.value = IntegrationsPageMode.LIST
 }
 
-eventBus.on((event, payload) => {
+const eventBusHandler = (event: IntegrationStoreEvents, payload: any) => {
   if (event === IntegrationStoreEvents.INTEGRATION_ADD && payload?.id) {
     formState.value.fk_integration_id = payload.id
     until(() => selectedIntegration.value?.id === payload.id)
@@ -389,6 +404,12 @@ eventBus.on((event, payload) => {
         changeIntegration(true)
       })
   }
+}
+
+eventBus.on(eventBusHandler)
+
+onBeforeUnmount(() => {
+  eventBus.off(eventBusHandler)
 })
 
 const handleUpdateAdvancedOptionsExpansionPanel = (open: boolean) => {
@@ -446,16 +467,16 @@ const isIntgrationDisabled = (integration: IntegrationType = {}) => {
     :mask-closable="!creatingSource"
     :keyboard="!creatingSource"
     centered
-    size="large"
-    wrap-class-name="nc-modal-create-source"
+    size="feature"
+    nc-modal-class-name="!p-0"
     @keydown.esc="vOpen = false"
   >
     <div class="flex-1 flex flex-col max-h-full">
-      <div class="px-4 py-3 w-full flex items-center gap-3 border-b-1 border-gray-200">
+      <div class="px-4 py-3 w-full flex items-center gap-3 border-b-1 border-nc-border-gray-medium">
         <div class="h-6 self-start flex items-center">
-          <GeneralIcon icon="server1" class="!text-green-700 !h-4 !w-4" />
+          <GeneralIcon icon="server1" class="!text-nc-content-green-dark !h-4 !w-4" />
         </div>
-        <div class="flex-1 text-base font-weight-700">Add Data Source</div>
+        <div class="flex-1 text-base font-weight-700">{{ $t('labels.addDataSource') }}</div>
 
         <div class="flex items-center gap-3">
           <div class="w-[15px] h-[15px] cursor-pointer" @dblclick="onEasterEgg"></div>
@@ -493,16 +514,16 @@ const isIntgrationDisabled = (integration: IntegrationType = {}) => {
             class="nc-extdb-btn-submit"
             @click="createSource"
           >
-            Add Source
+            {{ $t('labels.addSource') }}
           </NcButton>
           <NcButton :disabled="creatingSource" size="small" type="text" @click="vOpen = false">
-            <GeneralIcon icon="close" class="text-gray-600" />
+            <GeneralIcon icon="close" class="text-nc-content-gray-subtle2" />
           </NcButton>
         </div>
       </div>
       <div class="h-[calc(100%_-_58px)] flex">
         <div class="nc-add-source-left-panel nc-scrollbar-thin relative">
-          <div class="create-source bg-white relative flex flex-col gap-2 w-full max-w-[768px]">
+          <div class="create-source bg-nc-bg-default relative flex flex-col gap-2 w-full max-w-[768px]">
             <a-form
               ref="form"
               :model="formState"
@@ -516,19 +537,19 @@ const isIntgrationDisabled = (integration: IntegrationType = {}) => {
                 <div class="nc-form-section-body">
                   <a-row :gutter="24">
                     <a-col :span="12">
-                      <a-form-item label="Data Source Name" v-bind="validateInfos.title">
+                      <a-form-item :label="$t('labels.dataSourceName')" v-bind="validateInfos.title">
                         <a-input v-model:value="formState.title" />
                       </a-form-item>
                     </a-col>
                   </a-row>
                   <a-row :gutter="24">
                     <a-col :span="12">
-                      <a-form-item label="Select connection" v-bind="validateInfos.fk_integration_id">
+                      <a-form-item :label="$t('placeholder.selectConnection')" v-bind="validateInfos.fk_integration_id">
                         <NcSelect
                           v-model:value="formState.fk_integration_id"
                           class="nc-extdb-db-type nc-select-shadow"
                           dropdown-class-name="nc-dropdown-ext-db-type"
-                          placeholder="Select connection"
+                          :placeholder="$t('placeholder.selectConnection')"
                           allow-clear
                           show-search
                           dropdown-match-select-width
@@ -576,11 +597,11 @@ const isIntgrationDisabled = (integration: IntegrationType = {}) => {
                             <component :is="menu" />
                             <a-divider style="margin: 4px 0" />
                             <div
-                              class="px-1.5 flex items-center text-brand-500 text-sm cursor-pointer"
+                              class="px-1.5 flex items-center text-nc-content-brand text-sm cursor-pointer"
                               @mousedown.prevent
                               @click="handleAddNewConnection"
                             >
-                              <div class="w-full flex items-center gap-2 px-2 py-2 rounded-md hover:bg-gray-100">
+                              <div class="w-full flex items-center gap-2 px-2 py-2 rounded-md hover:bg-nc-bg-gray-light">
                                 <GeneralIcon icon="plus" class="flex-none" />
                                 {{ $t('general.new') }} {{ $t('general.connection').toLowerCase() }}
                               </div>
@@ -611,7 +632,7 @@ const isIntgrationDisabled = (integration: IntegrationType = {}) => {
                         </a-col>
                         <a-col :span="12">
                           <!-- Schema -->
-                          <a-form-item label="Schema" v-bind="validateInfos['dataSource.connection.schema']">
+                          <a-form-item :label="$t('labels.schema')" v-bind="validateInfos['dataSource.connection.schema']">
                             <a-input
                               v-model:value="(formState.dataSource.connection as SnowflakeConnection).schema"
                               class="nc-extdb-host-database"
@@ -624,7 +645,7 @@ const isIntgrationDisabled = (integration: IntegrationType = {}) => {
                     <template v-else-if="formState.dataSource.client === ClientType.DATABRICKS">
                       <a-row :gutter="24">
                         <a-col :span="12">
-                          <a-form-item label="Database" v-bind="validateInfos['dataSource.connection.database']">
+                          <a-form-item :label="$t('labels.database')" v-bind="validateInfos['dataSource.connection.database']">
                             <a-input
                               v-model:value="(formState.dataSource.connection as DatabricksConnection).database"
                               class="nc-extdb-host-database"
@@ -632,7 +653,7 @@ const isIntgrationDisabled = (integration: IntegrationType = {}) => {
                           </a-form-item>
                         </a-col>
                         <a-col :span="12">
-                          <a-form-item label="Schema" v-bind="validateInfos['dataSource.connection.schema']">
+                          <a-form-item :label="$t('labels.schema')" v-bind="validateInfos['dataSource.connection.schema']">
                             <a-input
                               v-model:value="(formState.dataSource.connection as DatabricksConnection).schema"
                               class="nc-extdb-host-schema"
@@ -658,8 +679,8 @@ const isIntgrationDisabled = (integration: IntegrationType = {}) => {
                           <!-- Schema name -->
                           <a-form-item
                             v-if="
-                              ([ClientType.PG].includes(formState.dataSource.client) ||
-                                [ClientType.PG].includes(selectedIntegration?.sub_type)) &&
+                              ([ClientType.PG, ClientType.MSSQL].includes(formState.dataSource.client) ||
+                                [ClientType.PG, ClientType.MSSQL].includes(selectedIntegration?.sub_type)) &&
                               formState.dataSource.searchPath
                             "
                             :label="$t('labels.schemaName')"
@@ -667,6 +688,7 @@ const isIntgrationDisabled = (integration: IntegrationType = {}) => {
                           >
                             <a-input
                               v-model:value="formState.dataSource.searchPath[0]"
+                              data-testid="nc-extdb-schema-name"
                               :placeholder="selectedIntegrationSchema && `${selectedIntegrationSchema} (default)`"
                             />
                           </a-form-item>
@@ -677,7 +699,7 @@ const isIntgrationDisabled = (integration: IntegrationType = {}) => {
                 </div>
 
                 <div class="nc-form-section">
-                  <div class="nc-form-section-title">Permissions</div>
+                  <div class="nc-form-section-title">{{ $t('general.permissions') }}</div>
                   <div class="nc-form-section-body">
                     <DashboardSettingsDataSourcesSourceRestrictions
                       v-model:allow-meta-write="allowMetaWrite"
@@ -697,7 +719,7 @@ const isIntgrationDisabled = (integration: IntegrationType = {}) => {
                         class="!-ml-1.5"
                         @click="handleUpdateAdvancedOptionsExpansionPanel(!advancedOptionsExpansionPanel.length)"
                       >
-                        <div class="nc-form-section-title">Advanced options</div>
+                        <div class="nc-form-section-title">{{ $t('labels.advancedOptions') }}</div>
 
                         <GeneralIcon
                           icon="chevronDown"
@@ -756,7 +778,7 @@ const isIntgrationDisabled = (integration: IntegrationType = {}) => {
             <WorkspaceIntegrationsEditOrAdd load-datasource-info :base-id="baseId" />
           </div>
           <general-overlay :model-value="isLoading" inline transition class="!bg-opacity-15">
-            <div class="flex items-center justify-center h-full w-full !bg-white !bg-opacity-85 z-1000">
+            <div class="flex items-center justify-center h-full w-full !bg-nc-bg-default !bg-opacity-85 z-1000">
               <a-spin size="large" />
             </div>
           </general-overlay>
@@ -775,7 +797,7 @@ const isIntgrationDisabled = (integration: IntegrationType = {}) => {
   @apply p-6 flex-1 flex justify-center;
 }
 .nc-add-source-right-panel {
-  @apply p-4 w-[320px] border-l-1 border-gray-200 flex flex-col gap-4 bg-gray-50 rounded-br-2xl;
+  @apply p-4 w-[320px] border-l-1 border-nc-border-gray-medium flex flex-col gap-4 bg-nc-bg-gray-extralight rounded-br-2xl;
 }
 :deep(.ant-collapse-header) {
   @apply !-mt-4 !p-0 flex items-center !cursor-default children:first:flex;
@@ -821,16 +843,6 @@ const isIntgrationDisabled = (integration: IntegrationType = {}) => {
     }
   }
 
-  .nc-form-section {
-    @apply flex flex-col gap-3;
-  }
-  .nc-form-section-title {
-    @apply text-base font-bold text-gray-800;
-  }
-  .nc-form-section-body {
-    @apply flex flex-col gap-3;
-  }
-
   .nc-connection-json-editor {
     @apply min-h-[300px] max-h-[600px];
     resize: vertical;
@@ -838,16 +850,16 @@ const isIntgrationDisabled = (integration: IntegrationType = {}) => {
   }
 
   :deep(.ant-form-item-label > label.ant-form-item-required:after) {
-    @apply content-['*'] inline-block text-inherit text-red-500 ml-1;
+    @apply content-['*'] inline-block text-inherit text-nc-content-red-medium ml-1;
   }
 
   .nc-form-extra-connectin-parameters {
     :deep(.ant-input) {
       &:not(:hover):not(:focus):not(:disabled) {
-        @apply !shadow-default !border-gray-200;
+        @apply !shadow-default !border-nc-border-gray-medium;
       }
       &:hover:not(:focus):not(:disabled) {
-        @apply !border-gray-200 !shadow-hover;
+        @apply !border-nc-border-gray-medium !shadow-hover;
       }
       &:focus {
         @apply !shadow-selected !ring-0;
@@ -885,10 +897,10 @@ const isIntgrationDisabled = (integration: IntegrationType = {}) => {
     &:not(.ant-form-item-has-error) {
       &:not(:has(.ant-input-password)) .ant-input {
         &:not(:hover):not(:focus):not(:disabled) {
-          @apply shadow-default border-gray-200;
+          @apply shadow-default border-nc-border-gray-medium;
         }
         &:hover:not(:focus):not(:disabled) {
-          @apply border-gray-200 shadow-hover;
+          @apply border-nc-border-gray-medium shadow-hover;
         }
         &:focus {
           @apply shadow-selected ring-0;
@@ -897,10 +909,10 @@ const isIntgrationDisabled = (integration: IntegrationType = {}) => {
       .ant-input-number,
       .ant-input-affix-wrapper.ant-input-password {
         &:not(:hover):not(:focus-within):not(:disabled) {
-          @apply shadow-default border-gray-200;
+          @apply shadow-default border-nc-border-gray-medium;
         }
         &:hover:not(:focus-within):not(:disabled) {
-          @apply border-gray-200 shadow-hover;
+          @apply border-nc-border-gray-medium shadow-hover;
         }
         &:focus-within {
           @apply shadow-selected ring-0;
@@ -919,14 +931,6 @@ const isIntgrationDisabled = (integration: IntegrationType = {}) => {
 </style>
 
 <style lang="scss">
-.nc-modal-create-source {
-  .nc-modal {
-    @apply !p-0;
-    height: min(calc(100vh - 100px), 1024px);
-    max-height: min(calc(100vh - 100px), 1024px) !important;
-  }
-}
-
 .nc-dropdown-ext-db-type {
   @apply !z-1000;
 }

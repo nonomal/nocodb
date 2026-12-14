@@ -1,7 +1,9 @@
-import type { ColumnType, TableType } from 'nocodb-sdk'
+import type { ColumnType, LinkToAnotherRecordType, TableType } from 'nocodb-sdk'
 import { isBoxHovered, renderIconButton, renderSingleLineText } from '../../utils/canvas'
 import { PlainCellRenderer } from '../Plain'
 import { renderAsCellLookupOrLtarValue } from '../../utils/cell'
+import { resolveLinkedChipDisplay } from './linkedChip'
+import type { LinkedChipDisplay } from './linkedChip'
 
 const ellipsisWidth = 15
 const buttonSize = 20
@@ -23,10 +25,15 @@ export const ManyToManyCellRenderer: CellRenderer = {
       setCursor,
       cellRenderStore,
       selected,
+      getColor,
+      isSimpleLinkRecordList,
     } = props
 
-    const relatedTableDisplayValueProp =
-      (relatedTableMeta?.columns?.find((c) => c.pv) || relatedTableMeta?.columns?.[0])?.title || ''
+    const fkDisplayValueColumnId = (props.column?.colOptions as LinkToAnotherRecordType)?.fk_display_value_column_id
+
+    const relatedTableDisplayValueProp = fkDisplayValueColumnId
+      ? relatedTableMeta?.columns?.find((c) => c.id === fkDisplayValueColumnId)?.title || ''
+      : (relatedTableMeta?.columns?.find((c) => c.pv) || relatedTableMeta?.columns?.[0])?.title || ''
 
     const m2mColumn = relatedTableMeta?.columns?.find((c: any) => c.title === relatedTableDisplayValueProp) as
       | ColumnType
@@ -37,15 +44,15 @@ export const ManyToManyCellRenderer: CellRenderer = {
     const cells = (ncIsArray(value) ? value : []).reduce((acc, curr) => {
       if (!relatedTableDisplayValueProp) return acc
 
-      const value = curr[relatedTableDisplayValueProp]
-
-      acc.push({ value, item: curr })
+      acc.push({ leaf: resolveLinkedChipDisplay(props, curr), item: curr })
 
       return acc
-    }, []) as { value: any; item: Record<string, any> }[]
+    }, []) as { leaf?: LinkedChipDisplay; item: Record<string, any> }[]
 
     const initialX = x + 4
-    const initialWidth = width - 8
+    // Simple link picker reserves the select-chevron slot up front — chips must
+    // never render under it (it appears on hover, so reserving lazily would rewrap)
+    const initialWidth = width - 8 - (isSimpleLinkRecordList ? 24 : 0)
 
     let currentX = initialX
     let currentY = y + (rowHeightInPx['1'] === height ? 0 : 2)
@@ -65,34 +72,39 @@ export const ManyToManyCellRenderer: CellRenderer = {
       readonly: true,
       height: rowHeightInPx['1']!,
       padding: 10,
-      textColor: themeV3Colors.brand['500'],
+      textColor: getColor(themeV4Colors.brand['500']),
       tag: {
         renderAsTag: true,
-        tagBgColor: themeV3Colors.brand['50'],
+        tagBgColor: getColor(themeV4Colors.brand['50'], 'var(--nc-bg-gray-light)'),
         tagHeight: 24,
       },
       meta: relatedTableMeta,
     }
 
     const cellRenderer = (options: CellRendererOptions) => {
-      return renderAsCellLookupOrLtarValue.includes(m2mColumn.uidt)
-        ? renderCell(ctx, m2mColumn, options)
+      return renderAsCellLookupOrLtarValue.includes(options.column.uidt)
+        ? renderCell(ctx, options.column, options)
         : PlainCellRenderer.render(ctx, options)
     }
 
-    const maxLines = rowHeightTruncateLines(height, true)
+    const maxLines = props.maxLines ?? rowHeightTruncateLines(height, true)
     let line = 1
     let flag = false
     let count = 1
 
     for (const cell of cells) {
-      const point = cellRenderer({
-        ...renderProps,
-        value: cell.value,
-        x: currentX,
-        y: currentY,
-        width: currentWidth,
-      })
+      // no resolvable leaf (unlinked, cyclic or meta still loading): keep a blank clickable chip
+      const point = cell.leaf
+        ? cellRenderer({
+            ...renderProps,
+            column: cell.leaf.column,
+            meta: cell.leaf.meta,
+            value: cell.leaf.value,
+            x: currentX,
+            y: currentY,
+            width: currentWidth,
+          })
+        : undefined
 
       if (point?.x) {
         // Add rendered chip info in return data
@@ -178,13 +190,32 @@ export const ManyToManyCellRenderer: CellRenderer = {
     }
 
     Object.assign(cellRenderStore, { ltar: returnData })
+    props.tag?.onLinkChips?.(returnData)
 
-    if (selected) {
+    // Simple link picker (interface inline edit) reads as a select — one chevron on
+    // hover/selection, in readonly too (expand-button parity: there it opens the
+    // linked-records browse). Drawn over the old expand hit-box so clicks keep working;
+    // classic keeps the selected-only plus/expand buttons.
+    if (isSimpleLinkRecordList) {
+      if (selected || isBoxHovered({ x, y, width, height }, mousePosition)) {
+        spriteLoader.renderIcon(ctx, {
+          icon: 'chevronDown',
+          x: x + width - 26,
+          y: y + 8,
+          size: 16,
+          color: getColor(themeV4Colors.gray['500']),
+        })
+
+        if (isBoxHovered({ x: x + width - 30, y: y + 6, width: buttonSize, height: buttonSize }, mousePosition)) {
+          setCursor('pointer')
+        }
+      }
+    } else if (selected) {
       const borderRadius = 6
 
       if (!readonly) {
         renderIconButton(ctx, {
-          buttonX: x + width - 57,
+          buttonX: x + width - 54,
           buttonY: y + 6,
           borderRadius,
           buttonSize,
@@ -195,8 +226,12 @@ export const ManyToManyCellRenderer: CellRenderer = {
             size: 14,
             xOffset: 3,
             yOffset: 3,
+            color: getColor(themeV4Colors.gray['700']),
           },
           setCursor,
+          background: getColor(themeV4Colors.base.white),
+          borderColor: getColor(themeV4Colors.gray['200']),
+          hoveredBackground: getColor(themeV4Colors.gray['100']),
         })
       }
 
@@ -213,7 +248,11 @@ export const ManyToManyCellRenderer: CellRenderer = {
           size: 12,
           xOffset: 4,
           yOffset: 4,
+          color: getColor(themeV4Colors.gray['700']),
         },
+        background: getColor(themeV4Colors.base.white),
+        borderColor: getColor(themeV4Colors.gray['200']),
+        hoveredBackground: getColor(themeV4Colors.gray['100']),
       })
     }
   },
@@ -278,15 +317,18 @@ export const ManyToManyCellRenderer: CellRenderer = {
 
           const rowId = extractPkFromRow(cellItem.value, (column.relatedTableMeta?.columns || []) as ColumnType[])
           if (rowId) {
-            openDetachedExpandedForm({
-              isOpen: true,
-              row: { row: cellItem.value, rowMeta: {}, oldRow: { ...cellItem.value } },
-              meta: column.relatedTableMeta || ({} as TableType),
-              rowId,
-              useMetaFields: true,
-              maintainDefaultViewOrder: true,
-              loadRow: !isPublic,
-            })
+            openDetachedExpandedForm(
+              {
+                isOpen: true,
+                row: { row: cellItem.value, rowMeta: {}, oldRow: { ...cellItem.value } },
+                meta: column.relatedTableMeta || ({} as TableType),
+                rowId,
+                useMetaFields: true,
+                maintainDefaultViewOrder: true,
+                loadRow: !isPublic,
+              },
+              column.columnObj,
+            )
           }
 
           /**

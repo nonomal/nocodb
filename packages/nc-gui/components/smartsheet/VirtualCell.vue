@@ -1,6 +1,6 @@
 <script setup lang="ts">
-import type { ColumnType } from 'nocodb-sdk'
-import { isCreatedOrLastModifiedByCol, isCreatedOrLastModifiedTimeCol } from 'nocodb-sdk'
+import { type ColumnType, FormulaDataTypes, type RollupType, isRollupFormula } from 'nocodb-sdk'
+import { NavigateDir } from '#imports'
 
 const props = defineProps<{
   column: ColumnType
@@ -10,6 +10,7 @@ const props = defineProps<{
   path?: Array<number>
   readOnly?: boolean
   isAllowed?: boolean
+  displayOnly?: boolean
 }>()
 
 const emit = defineEmits(['update:modelValue', 'navigate', 'save'])
@@ -44,27 +45,20 @@ function onNavigate(dir: NavigateDir, e: KeyboardEvent) {
 
 const isPrimaryCol = computed(() => isPrimary(column.value))
 
-const virtualCellType = computed(() => {
-  if (isLink(column.value)) return 'link'
-  if (isHm(column.value)) return 'hm'
-  if (isMm(column.value)) return 'mm'
-  if (isBt(column.value)) return 'bt'
-  if (isOo(column.value)) return 'oo'
-  if (isRollup(column.value)) return 'rollup'
-  if (isFormula(column.value)) return 'formula'
-  if (isQrCode(column.value)) return 'qrCode'
-  if (isBarcode(column.value)) return 'barcode'
-  if (isCount(column.value)) return 'count'
-  if (isLookup(column.value)) return 'lookup'
-  if (isButton(column.value)) return 'button'
-  if (isCreatedOrLastModifiedTimeCol(column.value)) return 'createdOrLastModifiedTimeCol'
-  if (isCreatedOrLastModifiedByCol(column.value)) return 'createdOrLastModifiedByCol'
-})
+const virtualCellType = computed(() => getVirtualCellRenderType(column.value))
 
 const virtualCellClassName = computed(() => {
   let className = `nc-virtual-cell-${(column.value.uidt || 'default').toLowerCase()}`
 
-  if (isGrid.value && !isForm.value && virtualCellType.value === 'rollup' && !isExpandedForm.value) {
+  if (
+    isGrid.value &&
+    !isForm.value &&
+    virtualCellType.value === 'rollup' &&
+    !isExpandedForm.value &&
+    // a formula rollup is right-aligned only for a number, as on the canvas grid
+    (!isRollupFormula(column.value.colOptions as RollupType) ||
+      getColumnParsedTree(column.value)?.dataType === FormulaDataTypes.NUMERIC)
+  ) {
     className += ' text-right justify-end'
   }
   if (isPrimaryCol.value && !isForm.value) {
@@ -83,26 +77,26 @@ const virtualCellClassName = computed(() => {
     @keydown.shift.enter.exact="onNavigate(NavigateDir.PREV, $event)"
   >
     <VirtualCellLinks v-if="virtualCellType === 'link'" />
-    <LazyVirtualCellHasMany v-else-if="virtualCellType === 'hm'" />
-    <LazyVirtualCellManyToMany v-else-if="virtualCellType === 'mm'" />
-    <LazyVirtualCellBelongsTo v-else-if="virtualCellType === 'bt'" />
-    <LazyVirtualCellOneToOne v-else-if="virtualCellType === 'oo'" />
-    <LazyVirtualCellRollup v-else-if="virtualCellType === 'rollup'" />
-    <LazyVirtualCellFormula v-else-if="virtualCellType === 'formula'" />
-    <LazyVirtualCellQrCode v-else-if="virtualCellType === 'qrCode'" />
-    <LazyVirtualCellBarcode v-else-if="virtualCellType === 'barcode'" />
-    <LazyVirtualCellCount v-else-if="virtualCellType === 'count'" />
-    <LazyVirtualCellLookup v-else-if="virtualCellType === 'lookup'" />
-    <LazyVirtualCellButton v-else-if="virtualCellType === 'button'" />
-    <LazyCellDateTimeReadonly v-else-if="virtualCellType === 'createdOrLastModifiedTimeCol'" :model-value="modelValue" />
-    <LazyCellUserReadonly v-else-if="virtualCellType === 'createdOrLastModifiedByCol'" :model-value="modelValue" />
+    <VirtualCellHasMany v-else-if="virtualCellType === 'hm'" :display-only="displayOnly" />
+    <VirtualCellManyToMany v-else-if="virtualCellType === 'mm'" :display-only="displayOnly" />
+    <VirtualCellBelongsTo v-else-if="virtualCellType === 'bt'" />
+    <VirtualCellOneToOne v-else-if="virtualCellType === 'oo'" />
+    <VirtualCellRollup v-else-if="virtualCellType === 'rollup'" />
+    <VirtualCellFormula v-else-if="virtualCellType === 'formula'" />
+    <VirtualCellQrCode v-else-if="virtualCellType === 'qrCode'" />
+    <VirtualCellBarcode v-else-if="virtualCellType === 'barcode'" />
+    <VirtualCellCount v-else-if="virtualCellType === 'count'" />
+    <VirtualCellLookup v-else-if="virtualCellType === 'lookup'" />
+    <VirtualCellButton v-else-if="virtualCellType === 'button'" />
+    <CellDateTimeReadonly v-else-if="virtualCellType === 'createdOrLastModifiedTimeCol'" :model-value="modelValue" />
+    <CellUserReadonly v-else-if="virtualCellType === 'createdOrLastModifiedByCol'" :model-value="modelValue" />
   </div>
 </template>
 
 <style lang="scss" scoped>
 .nc-virtual-cell {
   &.nc-display-value-cell {
-    @apply !text-brand-500;
+    @apply !text-nc-content-brand;
   }
 }
 </style>

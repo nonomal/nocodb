@@ -1,5 +1,29 @@
-import type { FilterReqType, HookReqType, HookType } from 'nocodb-sdk'
+import { pickFields } from 'nocodb-sdk'
+import type { FilterReqType, FilterType, HookReqType, HookType, TableType } from 'nocodb-sdk'
 import { acceptHMRUpdate, defineStore } from 'pinia'
+
+const HOOK_API_FIELDS = [
+  'title',
+  'description',
+  'env',
+  'event',
+  'operation',
+  'fk_model_id',
+  'type',
+  'async',
+  'active',
+  'condition',
+  'trigger_field',
+  'trigger_fields',
+  'retries',
+  'retry_interval',
+  'timeout',
+  'version',
+  'url',
+  'headers',
+  'payload',
+  'id',
+] as const
 
 export const useWebhooksStore = defineStore('webhooksStore', () => {
   const hooks = ref<HookType[]>([])
@@ -8,10 +32,6 @@ export const useWebhooksStore = defineStore('webhooksStore', () => {
 
   const { $api, $e } = useNuxtApp()
 
-  const router = useRouter()
-
-  const route = router.currentRoute
-
   const { getMeta } = useMetas()
   const { activeTable } = toRefs(useTablesStore())
 
@@ -19,22 +39,25 @@ export const useWebhooksStore = defineStore('webhooksStore', () => {
     return hooks.value.some((hook) => hook.version === 'v2')
   })
 
-  const createWebhookUrl = computed(() => {
-    return navigateToWebhookRoute({
-      openCreatePage: true,
-    })
-  })
+  async function loadHooksList(table?: Pick<TableType, 'id' | 'base_id' | 'fk_workspace_id'>) {
+    // Hosts without a route-level active table (e.g. the interface builder's
+    // field editor) pass their own table; a missing table is an empty list,
+    // not a crash.
+    const targetTable = table ?? activeTable.value
 
-  const webhookMainUrl = computed(() => {
-    return navigateToWebhookRoute({
-      openMainPage: true,
-    })
-  })
+    if (!targetTable?.id) {
+      hooks.value = []
+      return
+    }
 
-  async function loadHooksList() {
     isHooksLoading.value = true
     try {
-      const hookList = (await $api.dbTableWebhook.list(activeTable.value?.id as string)).list
+      const hookList = (
+        await $api.internal.getOperation(targetTable.fk_workspace_id!, targetTable.base_id!, {
+          operation: 'hookList',
+          tableId: targetTable.id,
+        })
+      ).list
 
       hooks.value = hookList.map((hook) => {
         hook.notification = parseProp(hook.notification)
@@ -52,7 +75,15 @@ export const useWebhooksStore = defineStore('webhooksStore', () => {
 
     try {
       if (id) {
-        await $api.dbTableWebhook.delete(id)
+        await $api.internal.postOperation(
+          activeTable.value!.fk_workspace_id!,
+          activeTable.value!.base_id!,
+          {
+            operation: 'hookDelete',
+            hookId: id,
+          },
+          {},
+        )
         hooks.value.splice(index, 1)
       } else {
         hooks.value.splice(index, 1)
@@ -64,45 +95,73 @@ export const useWebhooksStore = defineStore('webhooksStore', () => {
     } catch (e: any) {
       message.error(await extractSdkResponseErrorMsg(e))
     } finally {
-      await getMeta(activeTable.value.id!, true)
+      await getMeta({ baseId: activeTable.value.base_id!, tableIdOrTitle: activeTable.value.id!, force: true })
     }
   }
 
   async function copyHook(hook: HookType) {
     try {
-      const newHook = await $api.dbTableWebhook.create(hook.fk_model_id!, {
-        ...hook,
-        trigger_field: !!hook.trigger_field,
-        title: generateUniqueTitle(`${hook.title} copy`, hooks.value, 'title', '_', true),
-        active: hook.event === 'manual',
-      } as HookReqType)
+      const fetchSubtree = async (filter: FilterType): Promise<any> => {
+        const stripId = ({ id: _id, ...rest }: any) => rest
+        if (!filter.is_group || !filter.id) {
+          return stripId(filter)
+        }
+        const childList = (
+          await $api.internal.getOperation(activeTable.value!.fk_workspace_id!, activeTable.value!.base_id!, {
+            operation: 'filterChildrenList',
+            filterId: filter.id,
+          })
+        ).list as FilterType[]
+        const children = await Promise.all(childList.map(fetchSubtree))
+        return { ...stripId(filter), children }
+      }
+
+      const sourceRoots = (
+        await $api.internal.getOperation(activeTable.value!.fk_workspace_id!, activeTable.value!.base_id!, {
+          operation: 'hookFilterList',
+          hookId: hook.id!,
+        })
+      ).list as FilterType[]
+      const filters = await Promise.all(sourceRoots.map(fetchSubtree))
+
+      const newHook = await $api.internal.postOperation(
+        activeTable.value!.fk_workspace_id!,
+        activeTable.value!.base_id!,
+        {
+          operation: 'hookCreate',
+          tableId: hook.fk_model_id!,
+        },
+        {
+          ...pickFields(hook, HOOK_API_FIELDS as unknown as readonly (keyof typeof hook)[]),
+          id: undefined,
+          trigger_field: !!hook.trigger_field,
+          title: generateUniqueTitle(`${hook.title} copy`, hooks.value, 'title', '_', true),
+          active: hook.event === 'manual',
+          ...(filters.length ? { filters } : {}),
+        } as HookReqType,
+      )
 
       if (newHook) {
         $e('a:webhook:copy')
-        // create the corresponding filters
-        const hookFilters = (await $api.dbTableWebhookFilter.read(hook.id!, {})).list
-        for (const hookFilter of hookFilters) {
-          await $api.dbTableWebhookFilter.create(newHook.id!, {
-            comparison_op: hookFilter.comparison_op,
-            comparison_sub_op: hookFilter.comparison_sub_op,
-            fk_column_id: hookFilter.fk_column_id,
-            fk_parent_id: hookFilter.fk_parent_id,
-            is_group: hookFilter.is_group,
-            logical_op: hookFilter.logical_op,
-            value: hookFilter.value,
-          } as FilterReqType)
-        }
         newHook.notification = parseProp(newHook.notification)
         hooks.value = [newHook, ...hooks.value]
       }
     } catch (e: any) {
       message.error(await extractSdkResponseErrorMsg(e))
     } finally {
-      await getMeta(activeTable.value.id!, true)
+      await getMeta({ baseId: activeTable.value.base_id!, tableIdOrTitle: activeTable.value.id!, force: true })
     }
   }
 
-  async function saveHooks({ hook: _hook, ogHook }: { hook: HookType; ogHook: HookType }) {
+  async function saveHooks({
+    hook: _hook,
+    ogHook,
+    filters,
+  }: {
+    hook: HookType
+    ogHook: HookType
+    filters?: Array<FilterReqType | FilterType>
+  }) {
     if (!activeTable.value) throw new Error('activeTable is not defined')
 
     _hook.trigger_field = !!_hook.trigger_field
@@ -119,21 +178,39 @@ export const useWebhooksStore = defineStore('webhooksStore', () => {
     try {
       let res
       if (hook.id) {
-        res = await $api.dbTableWebhook.update(hook.id, {
-          ...hook,
-          notification: {
-            ...hook.notification,
-            payload: hook.notification.payload,
+        res = await $api.internal.postOperation(
+          activeTable.value!.fk_workspace_id!,
+          activeTable.value!.base_id!,
+          {
+            operation: 'hookUpdate',
+            hookId: hook.id,
           },
-        })
+          {
+            ...pickFields(hook, HOOK_API_FIELDS as unknown as readonly (keyof typeof hook)[]),
+            notification: {
+              ...hook.notification,
+              payload: hook.notification.payload,
+            },
+            ...(filters !== undefined ? { filters } : {}),
+          },
+        )
       } else {
-        res = await $api.dbTableWebhook.create(activeTable.value!.id!, {
-          ...hook,
-          notification: {
-            ...hook.notification,
-            payload: hook.notification.payload,
+        res = await $api.internal.postOperation(
+          activeTable.value!.fk_workspace_id!,
+          activeTable.value!.base_id!,
+          {
+            operation: 'hookCreate',
+            tableId: activeTable.value!.id!,
           },
-        } as HookReqType)
+          {
+            ...pickFields(hook, HOOK_API_FIELDS as unknown as readonly (keyof typeof hook)[]),
+            notification: {
+              ...hook.notification,
+              payload: hook.notification.payload,
+            },
+            ...(filters !== undefined ? { filters } : {}),
+          } as HookReqType,
+        )
 
         hooks.value.push(res)
       }
@@ -166,7 +243,7 @@ export const useWebhooksStore = defineStore('webhooksStore', () => {
         })
       }
     } finally {
-      await getMeta(activeTable.value.id!, true)
+      await getMeta({ baseId: activeTable.value.base_id!, tableIdOrTitle: activeTable.value.id!, force: true })
     }
 
     $e('a:webhook:add', {
@@ -178,52 +255,12 @@ export const useWebhooksStore = defineStore('webhooksStore', () => {
     return hook
   }
 
-  function navigateToWebhookRoute({
-    hookId,
-    openCreatePage,
-    openMainPage,
-  }: {
-    hookId?: string
-    openCreatePage?: Boolean
-    openMainPage?: Boolean
-  }) {
-    const { activeView } = useViewsStore()
-    if (!activeView) throw new Error('activeView is not defined')
+  // Used for deep-linking to a specific webhook from email notifications
+  const pendingDeepLinkHookId = ref<string | null>(null)
+  const pendingDeepLinkHookTab = ref<string | null>(null)
 
-    if (!openMainPage && !openCreatePage && !hookId) throw new Error('hook id is not defined')
-
-    return {
-      name: 'index-typeOrId-baseId-index-index-viewId-viewTitle-slugs',
-      params: {
-        typeOrId: route.value.params.typeOrId,
-        baseId: route.value.params.baseId,
-        viewId: route.value.params.viewId,
-        viewTitle: activeView.id,
-        slugs: openMainPage ? ['webhook'] : ['webhook', openCreatePage ? 'create' : hookId!],
-      },
-    }
-  }
-
-  const navigateToWebhook = async ({
-    hookId,
-    openCreatePage,
-    openMainPage,
-  }: {
-    hookId?: string
-    openCreatePage?: Boolean
-    openMainPage?: Boolean
-  }) => {
-    const { activeView } = useViewsStore()
-    if (!activeView) return
-
-    await router.push(
-      navigateToWebhookRoute({
-        hookId,
-        openCreatePage,
-        openMainPage,
-      }),
-    )
-  }
+  // Set by Cmd+K "Create webhook…": the webhooks tab starts a new webhook once it is open.
+  const pendingCreateHook = ref(false)
 
   return {
     hooks,
@@ -231,12 +268,11 @@ export const useWebhooksStore = defineStore('webhooksStore', () => {
     deleteHook,
     copyHook,
     saveHooks,
-    navigateToWebhook,
-    createWebhookUrl,
-    webhookMainUrl,
     isHooksLoading,
-    navigateToWebhookRoute,
     hasV2Webhooks,
+    pendingDeepLinkHookId,
+    pendingDeepLinkHookTab,
+    pendingCreateHook,
   }
 })
 

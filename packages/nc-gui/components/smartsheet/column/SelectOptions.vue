@@ -1,8 +1,7 @@
 <script setup lang="ts">
+import { v4 as uuidv4 } from 'uuid'
 import Draggable from 'vuedraggable'
-import tinycolor from 'tinycolor2'
 import { type SelectOptionsType, UITypes } from 'nocodb-sdk'
-import InfiniteLoading from 'v3-infinite-loading'
 
 interface Option {
   color: string
@@ -20,23 +19,47 @@ const props = defineProps<{
   isKanbanStack?: boolean
   optionId?: string
   isNewStack?: boolean
+  // Options of a formula's Single select display format: no column validations, default value or AI suggest
+  isDisplayFormat?: boolean
 }>()
 
 const emit = defineEmits(['update:value', 'saveChanges'])
 
 const vModel = useVModel(props, 'value', emit)
 
-const { isKanbanStack, optionId, isNewStack } = toRefs(props)
+const { isKanbanStack, optionId, isNewStack, isDisplayFormat } = toRefs(props)
 
 const { $e } = useNuxtApp()
 
-const { setAdditionalValidations, validateInfos, column } = useColumnCreateStoreOrThrow()
+const { isDark, getColor } = useTheme()
+
+const {
+  setAdditionalValidations,
+  validateInfos: columnValidateInfos,
+  column,
+  isSyncedField: isColumnSynced,
+} = useColumnCreateStoreOrThrow()
+
+const isSyncedField = computed(() => !isDisplayFormat.value && isColumnSynced.value)
+
+const { isMetaReadOnly } = useRoles()
+
+// Titles map to the data source; color and order are NocoDB metadata and stay editable.
+const isTitleLocked = computed(
+  () => isSyncedField.value || (!isDisplayFormat.value && isMetaReadOnly.value && !!column.value?.id),
+)
+
+const validateInfos = computed(() => (isDisplayFormat.value ? {} : columnValidateInfos))
 
 // const { base } = storeToRefs(useBase())
 
 const { isAiFeaturesEnabled, aiIntegrationAvailable, predictSelectOptions } = useNocoAi()
 
 const { isAiModeFieldModal } = usePredictFields()
+
+// Interface pages get the redesigned colour panel (NcColorPanel); the classic
+// data app keeps the legacy picker.
+const isInterfaceContext = useIsInterfaceUi()
 
 const meta = inject(MetaInj, ref())
 
@@ -46,10 +69,8 @@ const options = ref<Option[]>([])
 
 const isAddingOption = ref(false)
 
-// TODO: Implement proper top and bottom virtual scrolling
-const OPTIONS_PAGE_COUNT = 20
-const loadedOptionAnchor = ref(OPTIONS_PAGE_COUNT)
-const isReverseLazyLoad = ref(false)
+const OPTIONS_PAGE_SIZE = 20
+const loadedCount = ref(OPTIONS_PAGE_SIZE)
 
 const renderedOptions = ref<Option[]>([])
 const savedDefaultOption = ref<Option[]>([])
@@ -59,6 +80,32 @@ const colorMenus = ref<any>({})
 const colors = ref(enumColor.light)
 
 const defaultOption = ref<Option[]>([])
+
+const isColorCodeEnabled = computed({
+  get: () => {
+    const metaObj = parseProp(vModel.value.meta)
+    return metaObj.isColorCodeEnabled !== false
+  },
+  set: (val: boolean) => {
+    const metaObj = parseProp(vModel.value.meta)
+    vModel.value.meta = { ...metaObj, isColorCodeEnabled: val }
+  },
+})
+
+const isAlphabetized = computed({
+  get: () => {
+    // a display format has no cell picker, so option order only drives the fallback
+    // dropdown: the toggle is hidden there, and stale saved state must not lock dragging
+    if (isDisplayFormat.value) return false
+
+    const metaObj = parseProp(vModel.value.meta)
+    return metaObj.isAlphabetized === true
+  },
+  set: (val: boolean) => {
+    const metaObj = parseProp(vModel.value.meta)
+    vModel.value.meta = { ...metaObj, isAlphabetized: val }
+  },
+})
 
 const isKanban = inject(IsKanbanInj, ref(false))
 
@@ -100,9 +147,20 @@ const validators = {
 }
 
 // we use a correct syntax from async-validator but causes a type mismatch on antdv so we cast any
-setAdditionalValidations({
-  ...validators,
-} as any)
+if (!isDisplayFormat.value) {
+  setAdditionalValidations({
+    ...validators,
+  } as any)
+}
+
+// Display-format options skip the form validators; flag duplicates inline instead
+const displayFormatError = computed(() => {
+  if (!isDisplayFormat.value) return ''
+
+  const titles = options.value.filter((op) => op.status !== 'remove' && op.title?.trim()).map((op) => op.title.trim())
+
+  return new Set(titles).size !== titles.length ? t('msg.selectOption.cantHaveDuplicates') : ''
+})
 
 const kanbanStackOption = computed(() => {
   if (isNewStack.value) {
@@ -142,12 +200,8 @@ const addNewOption = () => {
   if (isKanbanStack.value) {
     renderedOptions.value = options.value
   } else {
-    isReverseLazyLoad.value = true
-
-    loadedOptionAnchor.value = options.value.length - OPTIONS_PAGE_COUNT
-    loadedOptionAnchor.value = Math.max(loadedOptionAnchor.value, 0)
-
-    renderedOptions.value = options.value.slice(loadedOptionAnchor.value, options.value.length)
+    loadedCount.value = options.value.length
+    renderedOptions.value = [...options.value]
   }
 
   updateOptionsWrapperScrollHeight()
@@ -175,6 +229,12 @@ const syncOptions = (saveChanges = false, submit = false, payload?: Option) => {
   vModel.value.colOptions.options = options.value
     .filter((op) => op.status !== 'remove')
     .sort((a, b) => {
+      // On submit (e.g. saving a kanban stack) respect the Alphabetize toggle so the
+      // persisted option order is alphabetical rather than the current rendered order.
+      if (submit && isAlphabetized.value) {
+        return (a.title ?? '').localeCompare(b.title ?? '')
+      }
+
       const renderA = renderedOptions.value.findIndex((el) => a.index !== undefined && el.index === a.index)
       const renderB = renderedOptions.value.findIndex((el) => a.index !== undefined && el.index === b.index)
       if (renderA === -1 || renderB === -1) return 0
@@ -182,6 +242,13 @@ const syncOptions = (saveChanges = false, submit = false, payload?: Option) => {
     })
     .map((op) => {
       const { status: _s, ...rest } = op
+      // Display-format options live in column meta, so they carry no server id. Mint one
+      // and keep it on the source option: the fallback is stored by id, so it survives a
+      // rename, a reorder and an edit to any other option.
+      if (isDisplayFormat.value) {
+        if (!op.id) op.id = uuidv4()
+        return { id: op.id, title: rest.title, color: rest.color }
+      }
       return rest
     })
 
@@ -216,6 +283,20 @@ const removeRenderedOption = (index: number) => {
       defaultOption.value = defaultOption.value.filter((o) => o.id !== optionId)
       vModel.value.cdf = defaultOption.value.map((o) => o.title).join(',')
     }
+  }
+}
+
+/** Enter saves the stack, Escape cancels the edit - single handler so a-input's onKeydown prop stays a function. */
+function onKanbanStackInputKeydown(e: KeyboardEvent) {
+  if (e.key !== 'Enter' && e.key !== 'Escape') return
+
+  e.preventDefault()
+  e.stopPropagation()
+
+  if (e.key === 'Enter') {
+    syncOptions(true, true, kanbanStackOption.value ?? undefined)
+  } else {
+    emit('saveChanges', true, false)
   }
 }
 
@@ -269,15 +350,42 @@ const undoRemoveRenderedOption = (index: number) => {
   }
 }
 
-// focus last created input
-// watch(inputs, () => {
-//   if (inputs.value?.$el) {
-//     inputs.value.$el.focus()
-//   }
-// })
+const refreshRenderedOptions = () => {
+  if (isKanbanStack.value) {
+    renderedOptions.value = options.value
+  } else {
+    renderedOptions.value = options.value.slice(0, loadedCount.value)
+  }
+}
+
+const loadMoreOptions = () => {
+  if (isAddingOption.value || loadedCount.value >= options.value.length) return
+
+  loadedCount.value = Math.min(loadedCount.value + OPTIONS_PAGE_SIZE, options.value.length)
+  refreshRenderedOptions()
+}
+
+useInfiniteScroll(optionsWrapperDomRef, loadMoreOptions, { distance: 50, interval: 300 })
+
+const onDragReorder = () => {
+  if (loadedCount.value >= options.value.length) {
+    options.value = [...renderedOptions.value]
+  } else {
+    const renderedSet = new Set(renderedOptions.value)
+    const unrendered = options.value.filter((opt) => !renderedSet.has(opt))
+    options.value = [...renderedOptions.value, ...unrendered]
+  }
+
+  options.value.forEach((opt, i) => {
+    opt.index = i
+  })
+  syncOptions()
+}
 
 // Removes the Select Option from cdf if the option is removed
 watch(vModel, (next) => {
+  if (isDisplayFormat.value) return
+
   const cdfs = (next.cdf ?? '').toString().split(',')
 
   const valuesMap = (next.colOptions?.options ?? []).reduce((acc, c) => {
@@ -299,50 +407,6 @@ watch(vModel, (next) => {
 
   next.cdf = newCdf.length === 0 ? null : newCdf
 })
-
-const loadListDataReverse = async ($state: any) => {
-  if (isAddingOption.value) return
-
-  if (loadedOptionAnchor.value === 0) {
-    $state.complete()
-    return
-  }
-  $state.loading()
-
-  loadedOptionAnchor.value -= OPTIONS_PAGE_COUNT
-  loadedOptionAnchor.value = Math.max(loadedOptionAnchor.value, 0)
-
-  renderedOptions.value = options.value.slice(loadedOptionAnchor.value, options.value.length)
-
-  updateOptionsWrapperScrollHeight(100)
-
-  if (loadedOptionAnchor.value === 0) {
-    $state.complete()
-    return
-  }
-  $state.loaded()
-}
-
-const loadListData = async ($state: any) => {
-  if (isAddingOption.value) return
-
-  if (loadedOptionAnchor.value === options.value.length) {
-    return $state.complete()
-  }
-
-  $state.loading()
-
-  loadedOptionAnchor.value += OPTIONS_PAGE_COUNT
-  loadedOptionAnchor.value = Math.min(loadedOptionAnchor.value, options.value.length)
-
-  renderedOptions.value = options.value.slice(0, loadedOptionAnchor.value)
-
-  if (loadedOptionAnchor.value === options.value.length) {
-    return $state.complete()
-  }
-
-  $state.loaded()
-}
 
 const predictOptions = async () => {
   if (!vModel.value?.title || !meta.value?.id) return
@@ -388,12 +452,8 @@ const predictOptions = async () => {
     if (isKanbanStack.value) {
       renderedOptions.value = options.value
     } else {
-      isReverseLazyLoad.value = true
-
-      loadedOptionAnchor.value = options.value.length - OPTIONS_PAGE_COUNT
-      loadedOptionAnchor.value = Math.max(loadedOptionAnchor.value, 0)
-
-      renderedOptions.value = options.value.slice(loadedOptionAnchor.value, options.value.length)
+      loadedCount.value = options.value.length
+      renderedOptions.value = [...options.value]
       syncOptions()
     }
 
@@ -401,14 +461,42 @@ const predictOptions = async () => {
   }
 }
 
-onMounted(() => {
+const sortOptionsInPlace = () => {
+  const activeOptions = options.value.filter((op) => op.status !== 'remove')
+
+  const alreadySorted = activeOptions.every(
+    (op, i, arr) => i === 0 || (arr[i - 1].title ?? '').localeCompare(op.title ?? '') <= 0,
+  )
+  if (alreadySorted) return
+
+  const removed = options.value.filter((op) => op.status === 'remove')
+  const sorted = [...activeOptions].sort((a, b) => (a.title ?? '').localeCompare(b.title ?? ''))
+
+  let idx = 0
+  sorted.forEach((op) => {
+    op.index = idx++
+  })
+  removed.forEach((op) => {
+    op.index = idx++
+  })
+
+  options.value = [...sorted, ...removed]
+  loadedCount.value = Math.min(OPTIONS_PAGE_SIZE, options.value.length)
+  refreshRenderedOptions()
+
+  syncOptions()
+}
+
+// Seed the local `options` list from the bound model. Runs on mount and again whenever
+// the underlying field changes while this component stays mounted (AI auto-suggest field
+// switch, where `colOptions` is swapped under us). Without re-seeding, the previously
+// selected field's options would stay on screen even though every other prop updated.
+function seedOptionsFromModel() {
   if (!vModel.value.colOptions?.options) {
     vModel.value.colOptions = {
       options: [],
     }
   }
-
-  isReverseLazyLoad.value = false
 
   options.value = [...vModel.value.colOptions.options]
 
@@ -421,9 +509,8 @@ onMounted(() => {
   if (isKanbanStack.value) {
     renderedOptions.value = options.value
   } else {
-    loadedOptionAnchor.value = Math.min(loadedOptionAnchor.value, options.value.length)
-
-    renderedOptions.value = [...options.value].slice(0, loadedOptionAnchor.value)
+    loadedCount.value = Math.min(OPTIONS_PAGE_SIZE, options.value.length)
+    renderedOptions.value = options.value.slice(0, loadedCount.value)
   }
 
   // Support for older options
@@ -439,9 +526,29 @@ onMounted(() => {
   }
 
   const fndDefaultOption = options.value.filter((el) => el.title === vModel.value.cdf)
-  if (fndDefaultOption.length) {
-    defaultOption.value = vModel.value.uidt === UITypes.SingleSelect ? [fndDefaultOption[0]] : fndDefaultOption
-  }
+  defaultOption.value = fndDefaultOption.length
+    ? vModel.value.uidt === UITypes.SingleSelect
+      ? [fndDefaultOption[0]]
+      : fndDefaultOption
+    : []
+}
+
+// Re-seed when the bound field switches in place (identity changes), e.g. toggling
+// between AI auto-suggested select fields. Local edits never change the identity key,
+// so this never fires mid-edit.
+watch(
+  () => vModel.value.ai_temp_id ?? vModel.value.id ?? vModel.value.temp_id,
+  () => {
+    seedOptionsFromModel()
+  },
+)
+
+onMounted(() => {
+  seedOptionsFromModel()
+
+  // seeding tags the bound options with `index`; rewrite them clean
+  if (isDisplayFormat.value) syncOptions()
+
   if (isKanbanStack.value && isNewStack.value) {
     addNewOption()
   } else if (isKanbanStack.value) {
@@ -493,17 +600,42 @@ if (!isKanbanStack.value) {
     })
   })
 }
+
+defineExpose({
+  flushSort: () => {
+    if (isAlphabetized.value) sortOptionsInPlace()
+  },
+})
 </script>
 
 <template>
   <div class="w-full">
+    <div v-if="!isKanbanStack" class="flex items-center justify-between mb-2">
+      <div class="flex items-center select-none">
+        <NcSwitch v-model:checked="isColorCodeEnabled" v-e="['c:field:select:color-code:toggle']" size="xsmall">
+          {{ $t('labels.colorCodeOptions') }}
+        </NcSwitch>
+      </div>
+
+      <div class="flex items-center">
+        <NcSwitch
+          v-if="!isDisplayFormat"
+          v-model:checked="isAlphabetized"
+          size="xsmall"
+          @change="(v) => $e('c:field:select:alphabetize:toggle', { enabled: v })"
+        >
+          {{ $t('labels.alphabetize') }}
+        </NcSwitch>
+      </div>
+    </div>
+
     <div
       ref="optionsWrapperDomRef"
       class="nc-col-option-select-option"
       :class="{
         'overflow-x-auto scrollbar-thin-dull rounded-lg': !isKanbanStack,
-        'border-1 border-gray-200': renderedOptions.length && !isKanbanStack,
-        'bg-white': isAiModeFieldModal,
+        'border-1 border-nc-border-gray-medium': renderedOptions.length && !isKanbanStack,
+        'bg-nc-bg-default': isAiModeFieldModal,
       }"
       :style="{
         maxHeight: props.fromTableExplorer ? 'calc(100vh - (var(--topbar-height) * 3.6) - 320px)' : 'calc(min(30vh, 250px))',
@@ -513,10 +645,12 @@ if (!isKanbanStack.value) {
         <div v-if="kanbanStackOption" class="flex items-center nc-select-option">
           <div class="flex items-center w-full">
             <NcDropdown
+              v-if="isColorCodeEnabled"
               v-model:visible="colorMenus[kanbanStackOption.index!]"
               :auto-close="false"
               overlay-class-name="nc-select-option-color-picker"
               :disabled="isLoadingPredictOptions"
+              use-backdrop
             >
               <div class="flex-none h-6 w-6 flex cursor-pointer mx-1">
                 <div
@@ -525,10 +659,8 @@ if (!isKanbanStack.value) {
                     'justify-center': isLoadingPredictOptions,
                   }"
                   :style="{
-                    backgroundColor: kanbanStackOption.color,
-                    color: tinycolor.isReadable(kanbanStackOption.color || '#ccc', '#fff', { level: 'AA', size: 'large' })
-                      ? '#fff'
-                      : tinycolor.mostReadable(kanbanStackOption.color || '#ccc', ['#0b1d05', '#fff']).toHex8String(),
+                    backgroundColor: getSelectTypeFieldOptionBgColor({ color: kanbanStackOption.color || '#ccc', isDark }),
+                    color: getSelectTypeFieldOptionTextColor({ color: kanbanStackOption.color || '#ccc', isDark, getColor }),
                   }"
                 >
                   <GeneralLoader v-if="isLoadingPredictOptions" size="regular" class="!text-current" />
@@ -538,9 +670,24 @@ if (!isKanbanStack.value) {
 
               <template #overlay>
                 <div>
+                  <LazyNcColorPanel
+                    v-if="isInterfaceContext"
+                    :model-value="kanbanStackOption.color"
+                    :preview-label="kanbanStackOption.title"
+                    @escape="colorMenus[kanbanStackOption.index!] = false"
+                    @update:model-value="(el: string) => {
+                      kanbanStackOption!.color = el
+                      optionChanged(kanbanStackOption!)
+                    }"
+                  />
                   <LazyGeneralAdvanceColorPicker
+                    v-else
                     v-model="kanbanStackOption.color"
                     :is-open="colorMenus[kanbanStackOption.index!]"
+                    palette="chip"
+                    :preview-label="kanbanStackOption.title"
+                    invert-in-dark-mode
+                    show-text-icon
                     @input="(el:string) => {
                       kanbanStackOption!.color = el
                       optionChanged(kanbanStackOption!)
@@ -552,11 +699,11 @@ if (!isKanbanStack.value) {
 
             <a-input
               v-model:value="kanbanStackOption.title"
-              placeholder="Enter option name..."
+              :placeholder="$t('placeholder.enterOptionName')"
               class="caption !rounded-lg nc-select-col-option-select-option nc-kanban-stack-input !bg-transparent"
               data-testid="nc-kanban-stack-title-input"
-              :disabled="isLoadingPredictOptions"
-              @keydown.enter.prevent.stop="syncOptions(true, true, kanbanStackOption!)"
+              :disabled="isLoadingPredictOptions || isTitleLocked"
+              @keydown="onKanbanStackInputKeydown"
               @change="() => {
                   kanbanStackOption!.status = undefined
                   optionChanged(kanbanStackOption!)
@@ -566,7 +713,7 @@ if (!isKanbanStack.value) {
 
           <div
             v-if="isNewStack"
-            class="ml-1 hover:!text-black-500 text-gray-500 cursor-pointer hover:bg-gray-200 py-1 px-1.5 rounded-md h-7 flex items-center"
+            class="ml-1 hover:!text-nc-content-gray-subtle text-nc-content-gray-muted cursor-pointer hover:bg-nc-bg-gray-medium py-1 px-1.5 rounded-md h-7 flex items-center"
             @click="emit('saveChanges', true, false)"
           >
             <component :is="iconMap.close" class="-mt-0.25 w-4 h-4" />
@@ -574,19 +721,16 @@ if (!isKanbanStack.value) {
         </div>
       </template>
       <template v-else>
-        <InfiniteLoading v-if="isReverseLazyLoad" v-bind="$attrs" @infinite="loadListDataReverse">
-          <template #spinner>
-            <div class="flex flex-row w-full justify-center mt-2">
-              <GeneralLoader />
-            </div>
-          </template>
-          <template #complete>
-            <span></span>
-          </template>
-        </InfiniteLoading>
-        <Draggable :list="renderedOptions" item-key="id" handle=".nc-child-draggable-icon" @change="syncOptions">
+        <Draggable
+          v-bind="getDraggableAutoScrollOptions({ scrollSensitivity: 45 })"
+          :list="renderedOptions"
+          item-key="id"
+          handle=".nc-child-draggable-icon"
+          :disabled="isAlphabetized"
+          @change="onDragReorder"
+        >
           <template #item="{ element, index }">
-            <div class="flex py-1 items-center nc-select-option hover:bg-gray-100 group">
+            <div class="flex py-1 items-center nc-select-option hover:bg-nc-bg-gray-light group">
               <div
                 class="flex items-center w-full"
                 :data-testid="`select-column-option-${index}`"
@@ -594,21 +738,20 @@ if (!isKanbanStack.value) {
               >
                 <div
                   v-if="!isKanban"
-                  class="nc-child-draggable-icon p-2 flex cursor-pointer"
+                  class="nc-child-draggable-icon p-2 flex text-nc-content-gray-subtle"
+                  :class="isAlphabetized ? 'opacity-40 cursor-not-allowed' : 'cursor-pointer'"
                   :data-testid="`select-option-column-handle-icon-${element.title}`"
                 >
                   <component :is="iconMap.dragVertical" small class="handle" />
                 </div>
 
-                <NcDropdown v-model:visible="colorMenus[index]" :auto-close="false">
+                <NcDropdown v-if="isColorCodeEnabled" v-model:visible="colorMenus[index]" :auto-close="false" use-backdrop>
                   <div class="flex-none h-6 w-6 flex cursor-pointer mx-1">
                     <div
                       class="h-6 w-6 rounded flex items-center"
                       :style="{
-                        backgroundColor: element.color,
-                        color: tinycolor.isReadable(element.color || '#ccc', '#fff', { level: 'AA', size: 'large' })
-                          ? '#fff'
-                          : tinycolor.mostReadable(element.color || '#ccc', ['#0b1d05', '#fff']).toHex8String(),
+                        backgroundColor: getSelectTypeFieldOptionBgColor({ color: element.color, isDark }),
+                        color: getSelectTypeFieldOptionTextColor({ color: element.color, isDark, getColor }),
                       }"
                     >
                       <GeneralIcon icon="arrowDown" class="flex-none h-4 w-4 m-auto !text-current" />
@@ -617,9 +760,24 @@ if (!isKanbanStack.value) {
 
                   <template #overlay>
                     <div>
+                      <LazyNcColorPanel
+                        v-if="isInterfaceContext"
+                        :model-value="element.color"
+                        :preview-label="element.title"
+                        @escape="colorMenus[index] = false"
+                        @update:model-value="(el: string) => {
+                          element.color = el
+                          optionChanged(element)
+                        }"
+                      />
                       <LazyGeneralAdvanceColorPicker
+                        v-else
                         v-model="element.color"
                         :is-open="colorMenus[index]"
+                        palette="chip"
+                        :preview-label="element.title"
+                        invert-in-dark-mode
+                        show-text-icon
                         @input="(el:string) => {
                           element.color = el
                           optionChanged(element)
@@ -633,35 +791,35 @@ if (!isKanbanStack.value) {
                   v-model:value="element.title"
                   class="caption !rounded-lg nc-select-col-option-select-option !bg-transparent"
                   :data-testid="`select-column-option-input-${index}`"
-                  :disabled="element.status === 'remove'"
+                  :disabled="element.status === 'remove' || isTitleLocked"
                   @keydown.enter.prevent="element.title?.trim() && addNewOption()"
                   @change="optionChanged(element)"
                 />
               </div>
 
               <div
-                v-if="element.status !== 'remove'"
+                v-if="element.status !== 'remove' && !isTitleLocked"
                 :data-testid="`select-column-option-remove-${index}`"
-                class="mx-1 hover:!text-black-500 text-gray-500 cursor-pointer hover:bg-gray-200 py-1 px-1.5 rounded-md h-7 flex items-center invisible group-hover:visible"
+                class="mx-1 hover:!text-nc-content-gray-extreme-500 text-nc-content-gray-muted cursor-pointer hover:bg-nc-bg-gray-medium py-1 px-1.5 rounded-md h-7 flex items-center invisible group-hover:visible"
                 @click="removeRenderedOption(index)"
               >
                 <component :is="iconMap.close" class="-mt-0.25 w-4 h-4" />
               </div>
               <div
-                v-else
+                v-else-if="element.status === 'remove' && !isTitleLocked"
                 :data-testid="`select-column-option-remove-undo-${index}`"
-                class="mx-1 hover:!text-black-500 text-gray-500 cursor-pointer hover:bg-gray-200 py-1 px-1.5 rounded-md h-7 flex items-center invisible group-hover:visible"
+                class="mx-1 hover:!text-nc-content-gray-extreme-500 text-nc-content-gray-muted cursor-pointer hover:bg-nc-bg-gray-medium py-1 px-1.5 rounded-md h-7 flex items-center invisible group-hover:visible"
                 @click="undoRemoveRenderedOption(index)"
               >
                 <MdiArrowULeftBottom
-                  class="hover:!text-black-500 text-gray-500 cursor-pointer w-4 h-4"
+                  class="hover:!text-nc-content-gray-extreme-500 text-nc-content-gray-muted cursor-pointer w-4 h-4"
                   @click="undoRemoveRenderedOption(index)"
                 />
               </div>
             </div>
           </template>
           <template v-if="isLoadingPredictOptions" #footer>
-            <div class="flex py-1 items-center nc-select-option hover:bg-gray-100 group">
+            <div class="flex py-1 items-center nc-select-option hover:bg-nc-bg-gray-light group">
               <div class="flex items-center w-full">
                 <div class="p-2 flex !cursor-disabled">
                   <component :is="iconMap.dragVertical" small class="handle opacity-75" />
@@ -670,10 +828,8 @@ if (!isKanbanStack.value) {
                   <div
                     class="h-6 w-6 rounded flex items-center justify-center"
                     :style="{
-                      backgroundColor: getNextColor(),
-                      color: tinycolor.isReadable(getNextColor() || '#ccc', '#fff', { level: 'AA', size: 'large' })
-                        ? '#fff'
-                        : tinycolor.mostReadable(getNextColor() || '#ccc', ['#0b1d05', '#fff']).toHex8String(),
+                      backgroundColor: getSelectTypeFieldOptionBgColor({ color: getNextColor(), isDark }),
+                      color: getSelectTypeFieldOptionTextColor({ color: getNextColor(), isDark, getColor }),
                     }"
                   >
                     <GeneralLoader size="regular" class="!text-current" />
@@ -685,34 +841,24 @@ if (!isKanbanStack.value) {
             </div>
           </template>
         </Draggable>
-        <InfiniteLoading v-if="!isReverseLazyLoad" v-bind="$attrs" @infinite="loadListData">
-          <template #spinner>
-            <div class="flex flex-row w-full justify-center mt-2">
-              <GeneralLoader />
-            </div>
-          </template>
-          <template #complete>
-            <span></span>
-          </template>
-        </InfiniteLoading>
       </template>
     </div>
 
     <div
-      v-if="validateInfos?.colOptions?.help?.[0]?.[0]"
+      v-if="validateInfos?.colOptions?.help?.[0]?.[0] || displayFormatError"
       class="text-error text-[10px] mb-1 mt-2"
       :class="{
         'pl-1': isKanbanStack,
       }"
     >
-      {{ validateInfos.colOptions.help[0][0] }}
+      {{ displayFormatError || validateInfos.colOptions.help[0][0] }}
     </div>
     <div
-      v-if="!isKanbanStack"
+      v-if="!isKanbanStack && !isTitleLocked"
       class="nc-add-select-option-btn-wrapper flex shadow-sm"
       :class="{
         'mt-2': renderedOptions.length,
-        'bg-white': isAiModeFieldModal,
+        'bg-nc-bg-default': isAiModeFieldModal,
       }"
     >
       <NcButton
@@ -728,14 +874,10 @@ if (!isKanbanStack.value) {
 
         {{ $t('labels.addOption') }}
       </NcButton>
-      <NcTooltip v-if="isAiFeaturesEnabled" class="w-1/2">
+      <NcTooltip v-if="isAiFeaturesEnabled && aiIntegrationAvailable && !isDisplayFormat" class="w-1/2">
         <template #title>
           {{
-            aiIntegrationAvailable
-              ? !vModel.title?.trim()
-                ? $t('tooltip.fieldNameIsRequriedToAutoSuggestOptions')
-                : $t('tooltip.autoSuggestSelectOptions')
-              : $t('title.noAiIntegrationAvailable')
+            !vModel.title?.trim() ? $t('tooltip.fieldNameIsRequriedToAutoSuggestOptions') : $t('tooltip.autoSuggestSelectOptions')
           }}
         </template>
 
@@ -745,7 +887,7 @@ if (!isKanbanStack.value) {
           class="nc-add-select-option-auto-suggest w-full caption"
           size="small"
           :bordered="false"
-          :disabled="isLoadingPredictOptions || !vModel.title?.trim() || !aiIntegrationAvailable"
+          :disabled="isLoadingPredictOptions || !vModel.title?.trim()"
           :loading="isLoadingPredictOptions"
           @click.stop="predictOptions()"
         >
@@ -757,10 +899,10 @@ if (!isKanbanStack.value) {
         </NcButton>
       </NcTooltip>
     </div>
-    <div v-else-if="!kanbanStackOption?.id" class="mt-2 pl-1">
-      <NcTooltip v-if="isAiFeaturesEnabled" class="w-full" placement="bottom">
+    <div v-else-if="!kanbanStackOption?.id && !isTitleLocked" class="mt-2 pl-1">
+      <NcTooltip v-if="isAiFeaturesEnabled && aiIntegrationAvailable" class="w-full" placement="bottom">
         <template #title>
-          {{ aiIntegrationAvailable ? $t('tooltip.autoSuggestSelectOptions') : $t('title.noAiIntegrationAvailable') }}
+          {{ $t('tooltip.autoSuggestSelectOptions') }}
         </template>
 
         <NcButton
@@ -768,7 +910,7 @@ if (!isKanbanStack.value) {
           theme="ai"
           class="nc-add-select-option-auto-suggest caption w-full"
           size="small"
-          :disabled="isLoadingPredictOptions || !aiIntegrationAvailable"
+          :disabled="isLoadingPredictOptions"
           :loading="isLoadingPredictOptions"
           @click.stop="predictOptions()"
         >
@@ -792,7 +934,7 @@ if (!isKanbanStack.value) {
   left: 0;
   top: 50%;
   height: 1px;
-  background: #ccc;
+  background: var(--color-gray-300);
   content: '';
   width: calc(100% + 5px);
   display: block;

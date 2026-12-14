@@ -1,21 +1,26 @@
 <script lang="ts" setup>
 import type { Select as AntSelect } from 'ant-design-vue'
-import { type LocalSelectOptionType, getOptions } from './utils'
+import { type LocalSelectOptionType, getFilterSelectDropdownWidth, getOptions } from './utils'
 
 interface Props {
   modelValue?: string | undefined
   rowIndex?: number
   disableOptionCreation?: boolean
   options?: LocalSelectOptionType[]
+  location?: 'cell' | 'filter'
 }
 
-const { modelValue, disableOptionCreation, options: selectOptions } = defineProps<Props>()
+const { modelValue, disableOptionCreation, options: selectOptions, location } = defineProps<Props>()
 
 const emit = defineEmits(['update:modelValue'])
 
 const { isMobileMode } = useGlobal()
 
+const { getColor, isDark } = useTheme()
+
 const column = inject(ColumnInj)!
+
+const meta = inject(MetaInj)!
 
 const readOnly = inject(ReadonlyInj)!
 
@@ -30,6 +35,20 @@ const isForm = inject(IsFormInj, ref(false))
 const active = computed(() => activeCell.value || isEditable.value || isForm.value)
 
 const aselect = ref<typeof AntSelect>()
+
+const cellAriaLabel = useCellAriaLabel()
+
+// antd Select puts aria-label on its wrapper, not the search input, so name the input directly.
+watch(
+  [aselect, cellAriaLabel],
+  ([select, label]) => {
+    const input = (select as { $el?: HTMLElement } | undefined)?.$el?.querySelector?.('input')
+    if (!input) return
+    if (label) input.setAttribute('aria-label', label)
+    else input.removeAttribute('aria-label')
+  },
+  { flush: 'post' },
+)
 
 const isOpen = ref(false)
 const canvasSelectCell = inject(CanvasSelectCellInj, null)
@@ -57,17 +76,28 @@ const tempSelectedOptState = ref<string>()
 const isFocusing = ref(false)
 
 const isNewOptionCreateEnabled = computed(
-  () => !isPublic.value && !disableOptionCreation && isUIAllowed('fieldEdit') && !isMetaReadOnly.value && !isForm.value,
+  () =>
+    !isPublic.value &&
+    !disableOptionCreation &&
+    isUIAllowed('fieldEdit') &&
+    !isMetaReadOnly.value &&
+    !isForm.value &&
+    !column.value?.readonly,
 )
 
 const options = computed(() => {
-  return selectOptions ?? getOptions(column.value, isEditColumn.value, isForm.value)
+  return selectOptions ?? getOptions(column.value, isEditColumn.value, isForm.value, isDark.value, getColor)
 })
+
+// Filter value inputs are narrow; matching their width cuts option titles to one prefix.
+const dropdownMatchSelectWidth = computed<boolean | number>(() =>
+  location === 'filter' ? getFilterSelectDropdownWidth(options.value.map((op) => op.title)) : true,
+)
 
 const optionsMap = computed(() => {
   return options.value.reduce((acc, op) => {
     if (op.value) {
-      acc[op.value.trim()] = op
+      acc[ncIsString(op.value) ? op.value.trim() : `${op.value}`] = op
     }
     return acc
   }, {} as Record<string, (typeof options.value)[number]>)
@@ -76,6 +106,8 @@ const optionsMap = computed(() => {
 const isOptionMissing = computed(() => {
   return searchVal.value ? !optionsMap.value[searchVal.value] : false
 })
+
+const isFormStepperView = computed(() => !isEditColumn.value && isForm.value && !!parseProp(column.value?.meta)?.isStepper)
 
 const hasEditRoles = computed(() => isUIAllowed('dataEdit') || isForm.value)
 
@@ -174,8 +206,13 @@ async function addIfMissingAndSave() {
         }
       }
 
-      const data = await $api.dbTableColumn.update(
-        (column.value as { fk_column_id?: string })?.fk_column_id || (column.value?.id as string),
+      const data = await $api.internal.postOperation(
+        meta.value!.fk_workspace_id!,
+        meta.value!.base_id!,
+        {
+          operation: 'columnUpdate',
+          columnId: (column.value as { fk_column_id?: string })?.fk_column_id || (column.value?.id as string),
+        },
         updatedColMeta,
       )
 
@@ -215,6 +252,9 @@ const onSelect = () => {
 }
 
 const toggleMenu = (e: Event) => {
+  // Stepper renders its own control — no dropdown to open.
+  if (isFormStepperView.value) return
+
   // todo: refactor
   // check clicked element is clear icon
   if (
@@ -228,6 +268,14 @@ const toggleMenu = (e: Event) => {
   if (isFocusing.value) return
 
   isOpen.value = editAllowed.value && !isOpen.value
+}
+
+// Stepper options are real buttons — let Enter activate the focused one.
+function onRootEnter(e: KeyboardEvent) {
+  if (isFormStepperView.value) return
+
+  e.preventDefault()
+  toggleMenu(e)
 }
 
 const handleClose = (e: MouseEvent) => {
@@ -284,9 +332,19 @@ onMounted(() => {
     class="nc-cell-field h-full w-full flex items-center nc-single-select focus:outline-transparent"
     :class="{ 'read-only': readOnly, 'max-w-full': isForm }"
     @click="toggleMenu"
-    @keydown.enter.stop.prevent="toggleMenu"
+    @keydown.enter.stop="onRootEnter"
   >
-    <div v-if="!isEditColumn && isForm && parseProp(column.meta)?.isList" class="w-full max-w-full">
+    <div v-if="isFormStepperView" class="w-full max-w-full">
+      <CellSingleSelectLayoutStepper
+        :model-value="vModel || undefined"
+        :options="options"
+        :format="parseProp(column.meta)?.stepperFormat"
+        :disabled="readOnly || !editAllowed"
+        @update:model-value="(value) => (vModel = value ?? '')"
+      />
+    </div>
+
+    <div v-else-if="!isEditColumn && isForm && parseProp(column.meta)?.isList" class="w-full max-w-full">
       <CellSingleSelectLayoutList
         v-model="vModel"
         :options="options"
@@ -296,7 +354,7 @@ onMounted(() => {
 
       <div
         v-if="!readOnly && editAllowed && vModel"
-        class="inline-block px-2 pt-2 cursor-pointer text-xs text-gray-500 hover:text-gray-800"
+        class="inline-block px-2 pt-2 cursor-pointer text-xs text-nc-content-gray-muted hover:text-nc-content-gray"
         @click="vModel = ''"
       >
         {{ $t('labels.clearSelection') }}
@@ -315,8 +373,10 @@ onMounted(() => {
       :disabled="readOnly || !editAllowed"
       :show-search="!isMobileMode && isOpen && active"
       :show-arrow="hasEditRoles && !readOnly && active && (vModel === null || vModel === undefined) && !searchVal"
-      :dropdown-class-name="`nc-dropdown-single-select-cell !min-w-156px ${isOpen && active ? 'active' : ''}`"
-      :dropdown-match-select-width="true"
+      :dropdown-class-name="`nc-dropdown-single-select-cell ${location === 'filter' ? '' : '!min-w-156px'} ${
+        isOpen && active ? 'active' : ''
+      }`"
+      :dropdown-match-select-width="dropdownMatchSelectWidth"
       :search-value="searchVal ?? ''"
       @select="onSelect"
       @keydown="onKeydown($event)"
@@ -335,14 +395,14 @@ onMounted(() => {
       >
         <a-tag
           class="rounded-tag max-w-full"
-          :color="op.color"
+          :color="op.bgColor"
           :class="{
             '!h-[22px]': isGrid && !isExpandedForm,
           }"
         >
           <span
             :style="{
-              color: getSelectTypeOptionTextColor(op.color),
+              color: op.textColor,
             }"
             :class="{ 'text-sm': isKanban, 'text-small': !isKanban }"
           >
@@ -365,7 +425,7 @@ onMounted(() => {
         </a-tag>
       </a-select-option>
       <a-select-option v-if="searchVal && isOptionMissing && isNewOptionCreateEnabled" :key="searchVal" :value="searchVal">
-        <div class="flex gap-2 text-gray-500 items-center h-full">
+        <div class="flex gap-2 text-nc-content-gray-muted dark:text-nc-content-gray-subtle2 items-center h-full">
           <component :is="iconMap.plusThick" class="min-w-4" />
           <div class="text-xs whitespace-normal">
             {{ $t('msg.selectOption.createNewOptionNamed') }} <strong>{{ searchVal }}</strong>
@@ -382,7 +442,8 @@ onMounted(() => {
 }
 
 :deep(.ant-tag) {
-  @apply "rounded-tag";
+  /* keep in sync with .rounded-tag above */
+  @apply py-[1px] px-2 rounded-[12px];
 }
 
 :deep(.ant-select-clear) {

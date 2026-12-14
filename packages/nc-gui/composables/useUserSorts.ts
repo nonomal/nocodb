@@ -1,4 +1,3 @@
-import rfdc from 'rfdc'
 import { OrderedOrgRoles, OrderedProjectRoles, OrderedWorkspaceRoles } from 'nocodb-sdk'
 import dayjs from 'dayjs'
 import type { UsersSortType } from '~/lib/types'
@@ -9,9 +8,9 @@ import type { UsersSortType } from '~/lib/types'
  * @param {string} roleType - The type of role for which user sorts are managed ('Workspace', 'Org', or 'Project').
  * @returns {object} An object containing reactive values and functions related to user sorts.
  */
-export function useUserSorts(roleType: 'Workspace' | 'Org' | 'Project' | 'Organization' | 'Webhook') {
-  const clone = rfdc()
-
+export function useUserSorts(
+  roleType: 'Workspace' | 'Org' | 'Project' | 'Organization' | 'Webhook' | 'Teams' | 'OAuthAuthorization' | 'OAuthClients',
+) {
   const { user } = useGlobal()
 
   const sorts = ref<UsersSortType>({})
@@ -102,7 +101,16 @@ export function useUserSorts(roleType: 'Workspace' | 'Org' | 'Project' | 'Organi
    * @returns A new array containing sorted objects.
    * @template T - The type of objects in the input array.
    */
-  function handleGetSortedData<T extends Record<string, any>>(data: T[], sortsConfig: UsersSortType = sorts.value): T[] {
+  function handleGetSortedData<T extends Record<string, any>>(
+    data: T[],
+    sortsConfig: UsersSortType = sorts.value,
+    defaultSortConfig?: UsersSortType,
+  ): T[] {
+    // Apply default sort if sortConfig is not present
+    if (ncIsEmptyObject(sortsConfig) && defaultSortConfig) {
+      sortsConfig = defaultSortConfig
+    }
+
     let userRoleOrder: string[] = []
     if (roleType === 'Workspace') {
       userRoleOrder = Object.values(OrderedWorkspaceRoles)
@@ -114,7 +122,7 @@ export function useUserSorts(roleType: 'Workspace' | 'Org' | 'Project' | 'Organi
       userRoleOrder = Object.values(OrderedOrgRoles)
     }
 
-    data = clone(data)
+    data = deepClone(data)
 
     const superUserIndex = data.findIndex((user) => user?.roles?.includes('super'))
     const superUser = sortsConfig.field === 'roles' && superUserIndex !== -1 ? data.splice(superUserIndex, 1) : null
@@ -122,8 +130,8 @@ export function useUserSorts(roleType: 'Workspace' | 'Org' | 'Project' | 'Organi
     let sortedData = data.sort((a, b) => {
       switch (sortsConfig.field) {
         case 'roles': {
-          const roleA = a?.roles?.split(',')[0]
-          const roleB = b?.roles?.split(',')[0]
+          const roleA = a?.effective_role || a?.roles?.split(',')[0]
+          const roleB = b?.effective_role || b?.roles?.split(',')[0]
 
           if (sortsConfig.direction === 'asc') {
             return userRoleOrder.indexOf(roleA) - userRoleOrder.indexOf(roleB)
@@ -132,11 +140,27 @@ export function useUserSorts(roleType: 'Workspace' | 'Org' | 'Project' | 'Organi
           }
         }
         case 'email':
-        case 'title': {
+        case 'title':
+        case 'name':
+        case 'created_by': {
           if (sortsConfig.direction === 'asc') {
             return a[sortsConfig.field]?.localeCompare(b[sortsConfig.field])
           } else {
             return b[sortsConfig.field]?.localeCompare(a[sortsConfig.field])
+          }
+        }
+        case 'billable': {
+          if (sortsConfig.direction === 'asc') {
+            return Number(!!a.billable) - Number(!!b.billable)
+          } else {
+            return Number(!!b.billable) - Number(!!a.billable)
+          }
+        }
+        case 'seat_type': {
+          if (sortsConfig.direction === 'asc') {
+            return compareSeatTypes(a.seat_type, b.seat_type)
+          } else {
+            return compareSeatTypes(b.seat_type, a.seat_type)
           }
         }
         case 'baseCount':

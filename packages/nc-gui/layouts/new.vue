@@ -10,14 +10,16 @@ const { te, t } = useI18n()
 const hasSidebar = ref(true)
 const isOpen = ref(true)
 
-const { signOut, user } = useGlobal()
+const { signOut, user, appInfo } = useGlobal()
 const { clearWorkspaces } = useWorkspace()
 
 const email = computed(() => user.value?.email ?? '---')
 
 const refreshSidebar = ref(false)
 
-useTitle(route.meta?.title && te(route.meta.title) ? `${t(route.meta.title)}` : 'NocoDB')
+const { productName, logoUrl, isWhiteLabelled } = useBranding()
+
+useTitle(computed(() => (route.meta?.title && te(route.meta.title) ? `${t(route.meta.title)}` : productName.value)))
 
 const isPublic = computed(() => route.meta?.public)
 
@@ -50,14 +52,15 @@ export default {
       <div class="flex w-full h-full items-center nc-header-content">
         <div class="flex-1 min-w-0 w-50">
           <nuxt-link :to="isPublic ? '' : '/'">
-            <img src="~/assets/img/brand/nocodb-full.png" class="h-11" />
+            <img v-if="isWhiteLabelled && logoUrl" :src="logoUrl" :alt="productName" class="h-11 max-w-[180px] object-contain" />
+            <img v-else src="~/assets/img/brand/nocodb-full.png" class="h-11" />
           </nuxt-link>
         </div>
 
         <div v-if="$route.name === 'index-index'" class="flex gap-1">
           <!-- <a-button class="!text-inherit" data-testid="nc-dash-nav-workspaces"> Projects</a-button -->
-          <!-- <a-button ghost class="!text-inherit" data-testid="nc-dash-nav-explore"> Template</a-button>
-          <a-button ghost class="!text-inherit" data-testid="nc-dash-nav-help"> Help</a-button> -->
+          <!-- <a-button ghost class="!text-inherit" data-testid="nc-dash-nav-explore"> {{ $t('general.template') }}</a-button>
+          <a-button ghost class="!text-inherit" data-testid="nc-dash-nav-help"> {{ $t('general.help') }}</a-button> -->
         </div>
         <div class="flex-1 min-w-0 flex justify-end gap-2">
           <div class="flex flex-row flex-grow">
@@ -77,7 +80,7 @@ export default {
           <a-dropdown v-if="!isPublic" :trigger="['click']" overlay-class-name="nc-dropdown-user-accounts-menu">
             <div class="flex items-center gap-1 cursor-pointer" data-testid="nc-ws-account-menu-dropdown">
               <div
-                class="h-8.5 w-8.5 rounded-full text-xs bg-secondary flex items-center justify-center font-weight-bold text-black uppercase"
+                class="h-8.5 w-8.5 rounded-full text-xs bg-secondary flex items-center justify-center font-weight-bold text-nc-content-gray-extreme uppercase"
               >
                 {{ email ? email.split('@')[0].slice(0, 2) : 'A' }}
               </div>
@@ -87,11 +90,15 @@ export default {
             <template #overlay>
               <a-menu class="!py-0 leading-8 !rounded min-w-40">
                 <a-menu-item key="0" data-testid="nc-menu-accounts__user-settings" class="!rounded-t">
-                  <nuxt-link v-e="['c:navbar:user:email']" class="nc-base-menu-item group !no-underline" to="/account/users">
+                  <nuxt-link
+                    v-e="['c:navbar:user:email']"
+                    class="nc-base-menu-item group !no-underline"
+                    :to="appInfo.isCloud ? '/account/users' : '/admin?tab=users-list'"
+                  >
                     <MdiAccountCircleOutline class="mt-1 group-hover:text-accent" />&nbsp;
-                    <div class="prose group-hover:text-primary">
+                    <div class="prose dark:prose-invert group-hover:text-primary">
                       <div>{{ $t('labels.account') }}</div>
-                      <div class="text-xs text-gray-500">{{ email }}</div>
+                      <div class="text-xs text-nc-content-gray-muted">{{ email }}</div>
                     </div>
                   </nuxt-link>
                 </a-menu-item>
@@ -104,7 +111,7 @@ export default {
                     to="/admin/users"
                   >
                     <MdiShieldAccountOutline class="mt-1 group-hover:text-accent" />&nbsp;
-                    <span class="prose group-hover:text-primary">{{ $t('title.accountManagement') }}</span>
+                    <span class="prose dark:prose-invert group-hover:text-primary">{{ $t('title.accountManagement') }}</span>
                   </nuxt-link>
                 </a-menu-item> -->
 
@@ -119,7 +126,7 @@ export default {
                   >
                     <MdiLogout class="group-hover:text-accent" />&nbsp;
 
-                    <span class="prose group-hover:text-primary">
+                    <span class="prose dark:prose-invert group-hover:text-primary">
                       {{ $t('general.signOut') }}
                     </span>
                   </div>
@@ -138,7 +145,7 @@ export default {
         :collapsed="!isOpen"
         width="250"
         collapsed-width="50"
-        class="relative shadow-md h-full z-1 nc-left-sidebar h-[calc(100vh_-_var(--new-header-height))] !shadow-none border-gray-100 border-r-1 !overflow-x-hidden"
+        class="relative shadow-md h-full z-1 nc-left-sidebar h-[calc(100vh_-_var(--new-header-height))] !shadow-none border-nc-border-gray-light border-r-1 !overflow-x-hidden"
         :trigger="null"
         collapsible
         theme="light"
@@ -154,7 +161,7 @@ export default {
 
 <style scoped lang="scss">
 .nc-workspace-avatar {
-  @apply min-w-6 h-6 rounded-[6px] flex items-center justify-center text-white font-weight-bold uppercase;
+  @apply min-w-6 h-6 rounded-[6px] flex items-center justify-center text-nc-content-inverted-primary font-weight-bold uppercase;
   font-size: 0.7rem;
 }
 
@@ -216,7 +223,7 @@ export default {
     @apply flex gap-2 py-2 px-4 items-center;
 
     .nc-collab-avatar {
-      @apply w-6 h-6 rounded-full flex items-center justify-center text-white font-weight-bold uppercase;
+      @apply w-6 h-6 rounded-full flex items-center justify-center text-nc-content-inverted-primary font-weight-bold uppercase;
       font-size: 0.7rem;
     }
   }
@@ -227,15 +234,14 @@ export default {
 }
 
 .ant-layout-header {
-  @apply !h-20 bg-transparent;
-  border-bottom: 1px solid #f5f5f5;
+  @apply !h-20 bg-transparent border-b-1 border-nc-border-gray-medium;
 }
 
 .nc-quick-action-wrapper {
   @apply relative;
 
   input {
-    @apply h-10 w-60 bg-gray-100 rounded-md pl-9 pr-5 mr-2;
+    @apply h-10 w-60 bg-nc-bg-gray-light rounded-md pl-9 pr-5 mr-2;
   }
 
   .nc-quick-action-icon {
@@ -243,12 +249,12 @@ export default {
   }
 
   .nc-quick-action-shortcut {
-    @apply text-gray-400 absolute right-4 top-0;
+    @apply text-nc-content-gray-disabled absolute right-4 top-0;
   }
 }
 
 :deep(.ant-tabs-tab:not(ant-tabs-tab-active)) {
-  @apply !text-gray-500;
+  @apply !text-nc-content-gray-muted;
 }
 
 :deep(.ant-tabs-content) {

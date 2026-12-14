@@ -1,5 +1,12 @@
 import { Injectable } from '@nestjs/common';
-import { APIContext, AppEvents, EventType, ViewTypes } from 'nocodb-sdk';
+import {
+  APIContext,
+  AppEvents,
+  EventType,
+  NcBaseError,
+  ViewTypes,
+} from 'nocodb-sdk';
+import { Logger } from '@nestjs/common';
 import GridViewColumn from '../models/GridViewColumn';
 import GalleryViewColumn from '../models/GalleryViewColumn';
 import KanbanViewColumn from '../models/KanbanViewColumn';
@@ -16,16 +23,26 @@ import type {
 } from 'nocodb-sdk';
 import type { NcContext, NcRequest } from '~/interface/config';
 import type { MetaService } from '~/meta/meta.service';
+import type { ViewWebhookManager } from '~/utils/view-webhook-manager';
 import { AppHooksService } from '~/services/app-hooks/app-hooks.service';
 import { validatePayload } from '~/helpers';
-import { CalendarViewColumn, Column, View } from '~/models';
+import { assertViewConfigEditable } from '~/helpers/viewLockHelpers';
+import {
+  CalendarViewColumn,
+  Column,
+  GanttViewColumn,
+  TimelineViewColumn,
+  View,
+} from '~/models';
 import { NcError } from '~/helpers/catchError';
 import Noco from '~/Noco';
 import NocoSocket from '~/socket/NocoSocket';
+import { ViewWebhookManagerBuilder } from '~/utils/view-webhook-manager';
 
 @Injectable()
 export class ViewColumnsService {
-  constructor(private appHooksService: AppHooksService) {}
+  private logger = new Logger(ViewColumnsService.name);
+  constructor(protected appHooksService: AppHooksService) {}
 
   async columnList(
     context: NcContext,
@@ -41,12 +58,30 @@ export class ViewColumnsService {
       viewId: string;
       column: ViewColumnReqType;
       req: NcRequest;
+      viewWebhookManager?: ViewWebhookManager;
     },
+    ncMeta?: MetaService,
   ) {
     validatePayload(
       'swagger.json#/components/schemas/ViewColumnReq',
       param.column,
     );
+
+    const view = await View.get(context, param.viewId, false, ncMeta);
+    assertViewConfigEditable(context, view, param.req);
+
+    let viewWebhookManager: ViewWebhookManager;
+    if (!param.viewWebhookManager) {
+      viewWebhookManager =
+        param.viewWebhookManager ??
+        (
+          await (
+            await new ViewWebhookManagerBuilder(context, ncMeta).withModelId(
+              view.fk_model_id,
+            )
+          ).withViewId(view.id)
+        ).forUpdate();
+    }
 
     const viewColumn = await View.insertOrUpdateColumn(
       context,
@@ -57,11 +92,28 @@ export class ViewColumnsService {
         show: param.column.show,
       },
     );
-    // this.appHooksService.emit(AppEvents.VIEW_COLUMN_CREATE, {
-    //   viewColumn,
-    //   req: param.req,
-    //   context,
-    // });
+
+    const column = await Column.get(
+      context,
+      { colId: param.column.fk_column_id },
+      ncMeta,
+    );
+
+    if (view && column) {
+      this.appHooksService.emit(AppEvents.VIEW_COLUMN_CREATE, {
+        viewColumn,
+        view,
+        column,
+        req: param.req,
+        context,
+      });
+    }
+
+    if (viewWebhookManager) {
+      (
+        await viewWebhookManager.withNewViewId(viewWebhookManager.getViewId())
+      ).emit();
+    }
 
     return viewColumn;
   }
@@ -74,19 +126,25 @@ export class ViewColumnsService {
       column: ViewColumnUpdateReqType;
       req: NcRequest;
       internal?: boolean;
+      viewWebhookManager?: ViewWebhookManager;
     },
     ncMeta?: MetaService,
   ) {
+    if (context.schema_locked) {
+      NcError.get(context).schemaLocked();
+    }
+
     validatePayload(
       'swagger.json#/components/schemas/ViewColumnUpdateReq',
       param.column,
     );
 
-    const view = await View.get(context, param.viewId, ncMeta);
+    const view = await View.get(context, param.viewId, false, ncMeta);
 
     if (!view) {
-      NcError.viewNotFound(param.viewId);
+      NcError.get(context).viewNotFound(param.viewId);
     }
+    assertViewConfigEditable(context, view, param.req);
 
     const oldViewColumn = await View.getColumn(
       context,
@@ -94,6 +152,10 @@ export class ViewColumnsService {
       param.columnId,
       ncMeta,
     );
+
+    if (!oldViewColumn) {
+      NcError.get(context).fieldNotFound(param.columnId);
+    }
 
     const column = await Column.get(
       context,
@@ -103,6 +165,20 @@ export class ViewColumnsService {
       ncMeta,
     );
 
+    let viewWebhookManager: ViewWebhookManager;
+    if (!param.viewWebhookManager) {
+      viewWebhookManager =
+        param.viewWebhookManager ??
+        (
+          await (
+            await new ViewWebhookManagerBuilder(context, ncMeta).withModelId(
+              view.fk_model_id,
+            )
+          ).withViewId(view.id)
+        ).forUpdate();
+    }
+
+    // Grid width/group_by* go through GridColumnsService.gridColumnUpdate; gallery group_by* come here
     const result = await View.updateColumn(
       context,
       param.viewId,
@@ -143,6 +219,12 @@ export class ViewColumnsService {
       context.socket_id,
     );
 
+    if (viewWebhookManager) {
+      (
+        await viewWebhookManager.withNewViewId(viewWebhookManager.getViewId())
+      ).emit();
+    }
+
     return result;
   }
 
@@ -168,6 +250,7 @@ export class ViewColumnsService {
             >
           >;
       req: any;
+      viewWebhookManager?: ViewWebhookManager;
     },
   ) {
     const { viewId } = param;
@@ -177,19 +260,36 @@ export class ViewColumnsService {
       : param.columns?.[APIContext.VIEW_COLUMNS];
 
     if (!columns) {
-      NcError.badRequest('Invalid request - fields not found');
+      NcError.get(context).badRequest('Invalid request - fields not found');
     }
 
     const view = await View.get(context, viewId);
+
+    if (!view) {
+      NcError.get(context).viewNotFound('View not found');
+    }
+    assertViewConfigEditable(context, view, param.req);
+
+    // Build the webhook manager before opening the transaction — its async
+    // builder chain can throw on transient DB errors, which would otherwise
+    // leak an open trx between startTransaction and the try block.
+    let viewWebhookManager: ViewWebhookManager;
+    if (!param.viewWebhookManager) {
+      viewWebhookManager =
+        param.viewWebhookManager ??
+        (
+          await (
+            await new ViewWebhookManagerBuilder(context).withModelId(
+              view.fk_model_id,
+            )
+          ).withViewId(view.id)
+        ).forUpdate();
+    }
 
     const updateOrInsertOptions: Promise<any>[] = [];
 
     let result: any;
     const ncMeta = await Noco.ncMeta.startTransaction();
-
-    if (!view) {
-      NcError.notFound('View not found');
-    }
 
     try {
       const table = View.extractViewColumnsTableName(view);
@@ -364,6 +464,55 @@ export class ViewColumnsService {
               );
             }
             break;
+          case ViewTypes.TIMELINE:
+            // Timeline shares the Calendar-style column model (show/order +
+            // bold/italic/underline). Bulk import via columnsUpdate needs
+            // to reach the right column row; without this case, B/I/U +
+            // visibility silently get dropped on table duplicate.
+            if (existingCol) {
+              updateOrInsertOptions.push(
+                TimelineViewColumn.update(
+                  context,
+                  existingCol.id,
+                  column,
+                  ncMeta,
+                ),
+              );
+            } else {
+              updateOrInsertOptions.push(
+                TimelineViewColumn.insert(
+                  context,
+                  {
+                    ...(column as any),
+                    fk_view_id: viewId,
+                    fk_column_id: columnId,
+                  },
+                  ncMeta,
+                ),
+              );
+            }
+            break;
+          case ViewTypes.GANTT:
+            // Gantt mirrors Timeline — same column model shape. Same
+            // motivation: keep duplicate carrying B/I/U + visibility.
+            if (existingCol) {
+              updateOrInsertOptions.push(
+                GanttViewColumn.update(context, existingCol.id, column, ncMeta),
+              );
+            } else {
+              updateOrInsertOptions.push(
+                GanttViewColumn.insert(
+                  context,
+                  {
+                    ...(column as any),
+                    fk_view_id: viewId,
+                    fk_column_id: columnId,
+                  },
+                  ncMeta,
+                ),
+              );
+            }
+            break;
         }
       }
 
@@ -373,10 +522,18 @@ export class ViewColumnsService {
 
       await View.clearSingleQueryCache(context, view.fk_model_id, [view]);
 
+      if (viewWebhookManager) {
+        (
+          await viewWebhookManager.withNewViewId(viewWebhookManager.getViewId())
+        ).emit();
+      }
+
       return result;
     } catch (e) {
       await ncMeta.rollback();
-      throw e;
+      if (e instanceof NcError || e instanceof NcBaseError) throw e;
+      this.logger.error('Error updating view columns', e);
+      NcError.get(context).badRequest('Bad Request');
     }
   }
 

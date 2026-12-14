@@ -12,7 +12,7 @@ import {
   isLinksOrLTAR,
   readonlyMetaAllowedTypes,
 } from 'nocodb-sdk'
-import { RelationTypes, UITypes, UITypesName, substituteColumnIdWithAliasInFormula } from 'nocodb-sdk'
+import { RelationTypes, UITypes, substituteColumnIdWithAliasInFormula } from 'nocodb-sdk'
 
 const props = defineProps<{
   column: ColumnType
@@ -22,9 +22,10 @@ const props = defineProps<{
   hideIconTooltip?: boolean
   isHiddenCol?: boolean
   showLockIcon?: boolean
+  showMenuMobile?: boolean
 }>()
 
-const { t } = useI18n()
+const { t, te } = useI18n()
 
 const column = toRef(props, 'column')
 
@@ -37,6 +38,8 @@ const isExternalSource = computed(() =>
 const hideMenu = toRef(props, 'hideMenu')
 
 const { isMobileMode } = useGlobal()
+
+const isMobileMenuHidden = computed(() => props.hideMenu || (isMobileMode.value && !props.showMenuMobile))
 
 const editColumnDropdown = ref(false)
 
@@ -54,7 +57,7 @@ const isAllowedToEditField = computed(() => {
   return isAllowed(PermissionEntity.FIELD, column.value.id, PermissionKey.RECORD_FIELD_EDIT)
 })
 
-const { metas } = useMetas()
+const { getMetaByKey } = useMetas()
 
 const { isUIAllowed, isMetaReadOnly } = useRoles()
 
@@ -85,10 +88,11 @@ const relationColumnOptions = computed<LinkToAnotherRecordType | null>(() => {
   return null
 })
 
-const relatedTableMeta = computed(
-  () =>
-    relationColumnOptions.value?.fk_related_model_id && metas.value?.[relationColumnOptions.value?.fk_related_model_id as string],
-)
+const relatedTableMeta = computed(() => {
+  if (!relationColumnOptions.value?.fk_related_model_id) return null
+  const relatedBaseId = (relationColumnOptions.value as any)?.fk_related_base_id || meta.value?.base_id
+  return getMetaByKey(relatedBaseId, relationColumnOptions.value?.fk_related_model_id as string)
+})
 
 const relatedTableTitle = computed(() => relatedTableMeta.value?.title)
 
@@ -100,18 +104,22 @@ const tooltipMsg = computed(() => {
   let suffix = ''
   if (isLinksOrLTAR(column.value) && relatedTableTitle.value && isExternalSource.value) {
     if (isMm(column.value)) {
+      const mmBaseId = (column.value?.colOptions as any)?.fk_mm_base_id || meta.value?.base_id
       const mmTableMeta =
         tables.value?.find((t) => t.id === column.value?.colOptions?.fk_mm_model_id) ||
-        metas.value?.[column.value?.colOptions?.fk_mm_model_id as string]
-      suffix = mmTableMeta ? `\nJunction Table: ${mmTableMeta.title}` : ''
+        getMetaByKey(mmBaseId, column.value?.colOptions?.fk_mm_model_id as string)
+      suffix = mmTableMeta ? `\n${t('labels.junctionTable', { title: mmTableMeta.title })}` : ''
     } else if (isHm(column.value)) {
-      const fkColumn = metas.value?.[column.value?.colOptions?.fk_related_model_id as string]?.columns?.find(
+      const relatedBaseId = (column.value?.colOptions as any)?.fk_related_base_id || meta.value?.base_id
+      const fkColumn = getMetaByKey(relatedBaseId, column.value?.colOptions?.fk_related_model_id as string)?.columns?.find(
         (c) => c.id === column.value?.colOptions?.fk_child_column_id,
       )
-      suffix = fkColumn?.title?.startsWith('nc_') ? '' : `\nForeign Key Column: ${fkColumn.title}`
+      suffix =
+        !fkColumn?.title || fkColumn.title.startsWith('nc_') ? '' : `\n${t('labels.foreignKeyColumn', { title: fkColumn.title })}`
     } else if (isBt(column.value)) {
       const fkColumn = meta.value?.columns?.find((c) => c.id === column.value?.colOptions?.fk_child_column_id)
-      suffix = fkColumn?.title?.startsWith('nc_') ? '' : `\nForeign Key Column: ${fkColumn.title}`
+      suffix =
+        !fkColumn?.title || fkColumn.title.startsWith('nc_') ? '' : `\n${t('labels.foreignKeyColumn', { title: fkColumn.title })}`
     }
   }
 
@@ -128,8 +136,9 @@ const tooltipMsg = computed(() => {
       (column.value?.colOptions as FormulaType)?.formula,
       meta?.value?.columns as ColumnType[],
       (column.value?.colOptions as any)?.formula_raw,
+      (linkColumn) => getLinkedMetaColumns(getMetaByKey, linkColumn),
     )
-    return `Formula - ${formula}`
+    return t('labels.formulaTooltip', { formula })
   }
   return column?.value?.title || ''
 })
@@ -142,14 +151,10 @@ const columnOrder = ref<Pick<ColumnReqType, 'column_order'> | null>(null)
 
 const columnTypeName = computed(() => {
   if (column.value.uidt === UITypes.LinkToAnotherRecord && column.value.colOptions?.type === RelationTypes.ONE_TO_ONE) {
-    return UITypesName[UITypes.Links]
+    return getUidtI18nName(UITypes.Links, t, te)
   }
 
-  if (isAiButton(column.value)) {
-    return UITypesName.AIButton
-  }
-
-  return column.value.uidt ? UITypesName[column.value.uidt] : ''
+  return getColumnTypeI18nName(column.value, t, te)
 })
 
 const addField = async (payload: any) => {
@@ -171,14 +176,19 @@ watch(editColumnDropdown, (val) => {
 })
 
 const openHeaderMenu = (e?: MouseEvent, description = false) => {
-  if ((isExpandedForm.value && e?.type === 'dblclick') || isExpandedBulkUpdateForm.value || isSqlView.value) {
+  if (
+    (isExpandedForm.value && e?.type === 'dblclick') ||
+    isExpandedBulkUpdateForm.value ||
+    isSqlView.value ||
+    props.hideIconTooltip
+  ) {
     return
   }
 
   if (
     !isForm.value &&
     isUIAllowed('fieldEdit') &&
-    !isMobileMode.value &&
+    !isMobileMenuHidden.value &&
     (!isMetaReadOnly.value || readonlyMetaAllowedTypes.includes(column.value.uidt))
   ) {
     if (description) {
@@ -189,7 +199,7 @@ const openHeaderMenu = (e?: MouseEvent, description = false) => {
 }
 
 const openDropDown = (e: Event) => {
-  if (isForm.value || (!isUIAllowed('fieldEdit') && !isMobileMode.value)) return
+  if (isForm.value || (!isUIAllowed('fieldEdit') && !isMobileMenuHidden.value) || props.hideIconTooltip) return
 
   e.preventDefault()
   e.stopPropagation()
@@ -199,14 +209,20 @@ const openDropDown = (e: Event) => {
 
 const onVisibleChange = () => {
   editColumnDropdown.value = true
-  if (!editOrAddProviderRef.value?.shouldKeepModalOpen()) {
+  if (!editOrAddProviderRef.value?.shouldKeepModalOpen?.()) {
     editColumnDropdown.value = false
     enableDescription.value = false
   }
 }
 
 const onClick = (e: Event) => {
-  if (isMobileMode.value || !isUIAllowed('fieldEdit')) return
+  if (isMobileMenuHidden.value || !isUIAllowed('fieldEdit') || props.hideIconTooltip) return
+
+  // On mobile, only respond to clicks within the name wrapper
+  if (isMobileMode.value && props.showMenuMobile) {
+    const target = e.target as HTMLElement
+    if (!target?.closest('.nc-virtual-cell-name-wrapper')) return
+  }
 
   if (isDropDownOpen.value) {
     e.preventDefault()
@@ -224,20 +240,24 @@ const onClick = (e: Event) => {
 
 <template>
   <div
-    class="flex items-center w-full h-full text-small text-gray-500 font-weight-medium group"
+    class="flex items-center w-full h-full text-small text-nc-content-gray-muted font-weight-medium group"
     :class="{
-      'flex-col !items-start justify-center pt-0.5': isExpandedForm && !isMobileMode && !isExpandedBulkUpdateForm,
-      'bg-gray-100': isExpandedForm && !isExpandedBulkUpdateForm ? editColumnDropdown || isDropDownOpen : false,
-      'nc-cell-expanded-form-header cursor-pointer hover:bg-gray-100':
-        isExpandedForm && !isMobileMode && isUIAllowed('fieldEdit') && !isExpandedBulkUpdateForm,
+      'flex-col !items-start justify-center pt-0.5': isExpandedForm && !isMobileMenuHidden && !isExpandedBulkUpdateForm,
+      'nc-cell-expanded-form-header cursor-pointer hover:bg-nc-bg-gray-light':
+        isExpandedForm && !isMobileMenuHidden && !isMobileMode && isUIAllowed('fieldEdit') && !isExpandedBulkUpdateForm,
+      'cursor-pointer':
+        isExpandedForm && !isMobileMenuHidden && isMobileMode && isUIAllowed('fieldEdit') && !isExpandedBulkUpdateForm,
+      'bg-nc-bg-gray-light':
+        isExpandedForm && !isMobileMode && !isExpandedBulkUpdateForm ? editColumnDropdown || isDropDownOpen : false,
     }"
     @dblclick="openHeaderMenu"
     @click.right="openDropDown"
     @click="onClick"
   >
     <div
-      class="nc-virtual-cell-name-wrapper flex-1 flex items-center"
+      class="nc-virtual-cell-name-wrapper flex items-center"
       :class="{
+        'w-full flex-1': !(isMobileMode && props.showMenuMobile && isExpandedForm),
         'max-w-[calc(100%_-_23px)]': !isExpandedForm && !column.description?.length,
         'max-w-[calc(100%_-_44px)]': !isExpandedForm && column.description?.length,
         'max-w-full': isExpandedForm && !isExpandedBulkUpdateForm,
@@ -250,7 +270,7 @@ const onClick = (e: Event) => {
         </NcTooltip>
         <LazySmartsheetHeaderVirtualCellIcon v-else />
       </template>
-      <NcTooltip placement="bottom" class="truncate name pl-1" :show-on-truncate-only="!showTooltipAlways">
+      <NcTooltip placement="bottom" class="truncate name pl-1 rtl:(pr-1 pl-0)" :show-on-truncate-only="!showTooltipAlways">
         <template #title>
           <template v-for="(msg, i) in tooltipMsg.split('\n')" :key="i">
             <div>{{ msg }}</div>
@@ -266,7 +286,7 @@ const onClick = (e: Event) => {
         </span>
       </NcTooltip>
 
-      <span v-if="isVirtualColRequired(column, meta?.columns || []) || required" class="text-red-500">&nbsp;*</span>
+      <span v-if="isVirtualColRequired(column, meta?.columns || []) || required" class="text-nc-content-red-medium">&nbsp;*</span>
 
       <PermissionsTooltip
         v-if="!isAllowedToEditField"
@@ -281,7 +301,7 @@ const onClick = (e: Event) => {
       </PermissionsTooltip>
 
       <GeneralIcon
-        v-if="isExpandedForm && !isMobileMode && isUIAllowed('fieldEdit') && !isExpandedBulkUpdateForm && !hideMenu"
+        v-if="isExpandedForm && !isMobileMenuHidden && isUIAllowed('fieldEdit') && !isExpandedBulkUpdateForm"
         icon="arrowDown"
         class="nc-column-context-menu flex-none cursor-pointer ml-1 group-hover:visible w-4 h-4"
         :class="{
@@ -289,14 +309,31 @@ const onClick = (e: Event) => {
           invisible: !(editColumnDropdown || isDropDownOpen),
         }"
       />
+
+      <div class="flex-1" />
+      <SmartsheetHeaderDescriptionTooltip
+        v-if="column.description?.length && isExpandedForm && !hideMenu"
+        :description="column.description"
+      />
+      <NcTooltip
+        v-if="meta?.synced && column?.readonly && isExpandedForm && !isPublic"
+        class="flex items-center"
+        placement="bottom"
+      >
+        <template #title> {{ $t('tooltip.fieldIsExternallySynced') }} </template>
+        <GeneralIcon icon="ncZap" class="flex-none !w-3.5 !h-3.5 !text-nc-content-gray-disabled" />
+      </NcTooltip>
     </div>
 
-    <NcTooltip v-if="column.description?.length && isPublic && isGrid && !isExpandedForm && !hideMenu">
+    <NcTooltip
+      v-if="column.description?.length && isPublic && isGrid && !isExpandedForm && !hideMenu"
+      overlay-class-name="nc-tooltip-scrollable"
+    >
       <template #title>
         <div class="whitespace-pre-wrap break-words">{{ column.description }}</div>
       </template>
       <div>
-        <GeneralIcon icon="info" class="group-hover:opacity-100 !w-3.5 !h-3.5 !text-gray-500 flex-none" />
+        <GeneralIcon icon="info" class="group-hover:opacity-100 !w-3.5 !h-3.5 !text-nc-content-gray-muted flex-none" />
       </div>
     </NcTooltip>
 
@@ -318,10 +355,10 @@ const onClick = (e: Event) => {
       class="h-full"
       :trigger="['click']"
       :placement="isExpandedForm && !isExpandedBulkUpdateForm ? 'bottomLeft' : 'bottomRight'"
-      :overlay-class-name="`nc-dropdown-edit-column ${editColumnDropdown ? 'active' : ''}`"
+      :overlay-class-name="`nc-dropdown-edit-column ${editColumnDropdown ? 'active rounded-2xl' : ''}`"
       @visible-change="onVisibleChange"
     >
-      <div v-if="isExpandedForm && !isExpandedBulkUpdateForm" class="h-[1px]" @dblclick.stop>&nbsp;</div>
+      <div v-if="isExpandedForm && !isExpandedBulkUpdateForm" class="!h-[1px]" @dblclick.stop>&nbsp;</div>
       <div v-else />
       <template #overlay>
         <div class="nc-edit-or-add-provider-wrapper">

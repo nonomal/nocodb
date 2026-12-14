@@ -1,5 +1,5 @@
 <script lang="ts" setup>
-const { signOut, signedIn, isLoading, user, currentVersion } = useGlobal()
+const { signOut, signedIn, isLoading, user, currentVersion, appInfo } = useGlobal()
 
 useSidebar('nc-left-sidebar', { hasSidebar: false })
 
@@ -20,6 +20,18 @@ const logout = async () => {
 const { hooks } = useNuxtApp()
 
 const isDashboard = computed(() => !!route.params.typeOrId)
+
+const { productName, logoUrl, faviconUrl, isWhiteLabelled } = useBranding()
+
+const { isDragging: isLangBtnDragging, style: langBtnStyle, onPointerDown: onLangBtnPointerDown } = useDraggableFab()
+
+// A drop must not also open the language menu.
+function onLangBtnClickCapture(e: MouseEvent) {
+  if (!isLangBtnDragging.value) return
+
+  e.stopPropagation()
+  e.preventDefault()
+}
 
 /** when page suspensions have finished, check if a sidebar element was teleported into the layout */
 hooks.hook('page:finish', () => {
@@ -49,13 +61,26 @@ hooks.hook('page:finish', () => {
               {{ currentVersion }}
             </template>
             <div class="flex items-center gap-2">
-              <img v-if="!isDashboard" width="120" alt="NocoDB" src="~/assets/img/brand/nocodb-full.png" />
-              <img v-else width="25" alt="NocoDB" src="~/assets/img/icons/256x256.png" />
+              <template v-if="isWhiteLabelled && logoUrl">
+                <img
+                  :width="isDashboard ? 25 : 120"
+                  :alt="productName"
+                  :src="logoUrl"
+                  :class="isDashboard ? 'h-6 object-contain' : 'max-h-10 object-contain'"
+                />
+              </template>
+              <template v-else-if="isWhiteLabelled && isDashboard && faviconUrl">
+                <img width="25" :alt="productName" :src="faviconUrl" class="object-contain" />
+              </template>
+              <template v-else>
+                <img v-if="!isDashboard" width="120" alt="NocoDB" src="~/assets/img/brand/nocodb-full.png" />
+                <img v-else width="25" alt="NocoDB" src="~/assets/img/icons/256x256.png" />
+              </template>
             </div>
           </a-tooltip>
         </div>
 
-        <div class="!text-white flex justify-center">
+        <div class="!text-nc-content-inverted-primary flex justify-center">
           <div v-show="isLoading" class="flex items-center gap-2 ml-3" data-testid="nc-loading">
             {{ $t('general.loading') }}
 
@@ -65,13 +90,15 @@ hooks.hook('page:finish', () => {
 
         <div class="flex-1" />
 
-        <LazyGeneralReleaseInfo />
+        <DashboardMiniSidebarTheme placement="bottom" render-as-btn button-class="h-8 w-8" class="mr-3" />
+
+        <GeneralReleaseInfo />
 
         <a-tooltip placement="bottom" :mouse-enter-delay="1" class="mr-4">
           <template #title>{{ $t('labels.community.communityTranslated') }}</template>
 
           <div class="flex items-center">
-            <LazyGeneralLanguage class="cursor-pointer text-2xl hover:text-accent" />
+            <GeneralLanguage class="cursor-pointer text-2xl text-nc-content-gray hover:text-accent" />
           </div>
         </a-tooltip>
 
@@ -80,17 +107,21 @@ hooks.hook('page:finish', () => {
             <component
               :is="iconMap.threeDotVertical"
               data-testid="nc-menu-accounts"
-              class="md:text-xl cursor-pointer hover:text-accent nc-menu-accounts"
+              class="md:text-xl cursor-pointer text-nc-content-gray hover:text-accent nc-menu-accounts"
               @click.prevent
             />
 
             <template #overlay>
               <a-menu class="!py-0 leading-8 !rounded">
                 <a-menu-item key="0" data-testid="nc-menu-accounts__user-settings" class="!rounded-t">
-                  <nuxt-link v-e="['c:navbar:user:email']" class="nc-base-menu-item group !no-underline" to="/account/users">
+                  <nuxt-link
+                    v-e="['c:navbar:user:email']"
+                    class="nc-base-menu-item group !no-underline"
+                    :to="appInfo.isCloud ? '/account/users' : '/admin?tab=users-list'"
+                  >
                     <component :is="iconMap.accountCircle" class="mt-1 group-hover:text-accent" />&nbsp;
-                    <div class="prose group-hover:text-primary">
-                      <div>Account</div>
+                    <div class="prose dark:prose-invert group-hover:text-primary">
+                      <div>{{ $t('labels.account') }}</div>
                       <div class="text-xs text-gray-500">{{ email }}</div>
                     </div>
                   </nuxt-link>
@@ -104,7 +135,7 @@ hooks.hook('page:finish', () => {
                     to="/admin/users"
                   >
                     <MdiShieldAccountOutline class="mt-1 group-hover:text-accent" />&nbsp;
-                    <span class="prose group-hover:text-primary">{{ $t('title.accountManagement') }}</span>
+                    <span class="prose dark:prose-invert group-hover:text-primary">{{ $t('title.accountManagement') }}</span>
                   </nuxt-link>
                 </a-menu-item>
 
@@ -114,7 +145,7 @@ hooks.hook('page:finish', () => {
                   <div v-e="['a:navbar:user:sign-out']" class="nc-base-menu-item group" @click="logout">
                     <component :is="iconMap.signout" class="group-hover:text-accent" />&nbsp;
 
-                    <span class="prose group-hover:text-primary">
+                    <span class="prose dark:prose-invert group-hover:text-primary">
                       {{ $t('general.signOut') }}
                     </span>
                   </div>
@@ -125,15 +156,20 @@ hooks.hook('page:finish', () => {
         </template>
       </a-layout-header>
 
-      <NcTooltip
+      <div
         v-if="!signedIn && !route.params.baseId && !route.params.erdUuid && !ncIsIframe()"
-        placement="left"
         class="nc-lang-btn-wrapper"
+        :class="{ 'cursor-grabbing': isLangBtnDragging }"
+        :style="langBtnStyle"
+        @pointerdown="onLangBtnPointerDown"
+        @click.capture="onLangBtnClickCapture"
       >
-        <template #title>{{ $t('labels.community.communityTranslated') }}</template>
+        <NcTooltip placement="left" class="w-full h-full" :disabled="isLangBtnDragging">
+          <template #title>{{ $t('labels.community.communityTranslated') }}</template>
 
-        <LazyGeneralLanguage class="nc-lang-btn" />
-      </NcTooltip>
+          <GeneralLanguage class="nc-lang-btn text-white" />
+        </NcTooltip>
+      </div>
 
       <div class="w-full h-full overflow-hidden nc-layout-base-inner">
         <slot />
@@ -144,7 +180,7 @@ hooks.hook('page:finish', () => {
 
 <style lang="scss">
 .nc-lang-btn-wrapper {
-  @apply fixed bottom-10 right-10 z-99 w-12 h-12;
+  @apply fixed bottom-10 right-10 z-99 w-12 h-12 touch-none select-none;
 }
 
 .nc-lang-btn {
@@ -166,7 +202,7 @@ hooks.hook('page:finish', () => {
 }
 
 .nc-navbar {
-  @apply flex !bg-white items-center !pl-2 !pr-5;
+  @apply flex !bg-nc-bg-default items-center !pl-2 !pr-5;
 }
 
 .nc-layout-base-inner > div {

@@ -94,7 +94,7 @@ const newMentionNode = () => {
 
 <template>
   <div class="comment-bubble-menu bg-transparent flex-row rounded-lg flex">
-    <NcTooltip>
+    <NcTooltip hide-on-click>
       <template #title>
         <div class="flex flex-col items-center">
           <div>
@@ -104,6 +104,7 @@ const newMentionNode = () => {
         </div>
       </template>
       <NcButton
+        :aria-label="$t('labels.bold')"
         :class="{ 'is-active': editor?.isActive('bold') }"
         :tabindex="tabIndex"
         class="!h-7 !w-7 !hover:bg-nc-bg-gray-medium"
@@ -111,11 +112,11 @@ const newMentionNode = () => {
         type="text"
         @click="editor?.chain().focus().toggleBold().run()"
       >
-        <GeneralIcon icon="bold" />
+        <GeneralIcon icon="lucideBold" class="h-3.5 w-3.5" />
       </NcButton>
     </NcTooltip>
 
-    <NcTooltip :disabled="editor?.isActive('italic')">
+    <NcTooltip hide-on-click :disabled="editor?.isActive('italic')">
       <template #title>
         <div class="flex flex-col items-center">
           <div>
@@ -125,6 +126,7 @@ const newMentionNode = () => {
         </div>
       </template>
       <NcButton
+        :aria-label="$t('labels.italic')"
         :class="{ 'is-active': editor?.isActive('italic') }"
         :tabindex="tabIndex"
         class="!h-7 !w-7 !hover:bg-nc-bg-gray-medium"
@@ -132,10 +134,10 @@ const newMentionNode = () => {
         type="text"
         @click=";(editor?.chain().focus() as any).toggleItalic().run()"
       >
-        <GeneralIcon icon="italic" />
+        <GeneralIcon icon="lucideItalic" class="h-3.5 w-3.5" />
       </NcButton>
     </NcTooltip>
-    <NcTooltip>
+    <NcTooltip hide-on-click>
       <template #title>
         <div class="flex flex-col items-center">
           <div>
@@ -146,6 +148,7 @@ const newMentionNode = () => {
       </template>
 
       <NcButton
+        :aria-label="$t('labels.underline')"
         :class="{ 'is-active': editor?.isActive('underline') }"
         :tabindex="tabIndex"
         class="!h-7 !w-7 !hover:bg-nc-bg-gray-medium"
@@ -153,10 +156,10 @@ const newMentionNode = () => {
         type="text"
         @click="editor?.chain().focus().toggleUnderline().run()"
       >
-        <GeneralIcon icon="underline" />
+        <GeneralIcon icon="lucideUnderline" class="h-3.5 w-3.5" />
       </NcButton>
     </NcTooltip>
-    <NcTooltip>
+    <NcTooltip hide-on-click>
       <template #title>
         <div class="flex flex-col items-center">
           <div>
@@ -166,6 +169,7 @@ const newMentionNode = () => {
         </div>
       </template>
       <NcButton
+        :aria-label="$t('labels.strike')"
         :class="{ 'is-active': editor?.isActive('strike') }"
         :tabindex="tabIndex"
         class="!h-7 !w-7 !hover:bg-nc-bg-gray-medium"
@@ -173,13 +177,14 @@ const newMentionNode = () => {
         type="text"
         @click="editor?.chain().focus().toggleStrike().run()"
       >
-        <GeneralIcon icon="strike" />
+        <GeneralIcon icon="lucideStrikethrough" class="h-3.5 w-3.5" />
       </NcButton>
     </NcTooltip>
 
-    <NcTooltip>
+    <NcTooltip hide-on-click>
       <template #title> {{ $t('general.link') }}</template>
       <NcButton
+        :aria-label="$t('general.link')"
         :class="{ 'is-active': editor?.isActive('link') }"
         :tabindex="tabIndex"
         class="!h-7 !w-7 !hover:bg-nc-bg-gray-medium"
@@ -187,10 +192,10 @@ const newMentionNode = () => {
         type="text"
         @click="onToggleLink"
       >
-        <GeneralIcon icon="link2"></GeneralIcon>
+        <GeneralIcon icon="lucideLink" class="h-3.5 w-3.5"></GeneralIcon>
       </NcButton>
     </NcTooltip>
-    <NcTooltip v-if="appInfo.ee && !disableMention">
+    <NcTooltip v-if="appInfo.ee && !disableMention" hide-on-click>
       <template #title>
         <div class="flex flex-col items-center">
           <div>
@@ -200,6 +205,7 @@ const newMentionNode = () => {
         </div>
       </template>
       <NcButton
+        :aria-label="$t('labels.mention')"
         :class="{ 'is-active': editor?.isActive('suggestions') }"
         :tabindex="tabIndex"
         class="!h-7 !w-7 !hover:bg-nc-bg-gray-medium"
@@ -207,7 +213,7 @@ const newMentionNode = () => {
         type="text"
         @click="newMentionNode"
       >
-        <GeneralIcon icon="atSign" />
+        <GeneralIcon icon="lucideAtSign" class="h-3.5 w-3.5" />
       </NcButton>
     </NcTooltip>
   </div>

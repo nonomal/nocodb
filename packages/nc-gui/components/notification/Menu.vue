@@ -1,4 +1,15 @@
 <script lang="ts" setup>
+interface Props {
+  /** Interface surfaces render the compact (record-peek sized) card. */
+  compact?: boolean
+}
+
+const props = withDefaults(defineProps<Props>(), {
+  compact: false,
+})
+
+const { isMobileMode } = useGlobal()
+
 const isMiniSidebar = inject(IsMiniSidebarInj, undefined)
 
 const notificationStore = useNotification()
@@ -12,8 +23,9 @@ const isDropdownOpen = ref(false)
   <div class="cursor-pointer flex items-center">
     <NcDropdown
       v-model:visible="isDropdownOpen"
-      overlay-class-name="!shadow-none"
-      :placement="isMiniSidebar ? 'right' : 'bottomRight'"
+      :overlay-class-name="isMobileMode ? '!shadow-none !border-0 !rounded-none' : '!shadow-none'"
+      :placement="isMiniSidebar ? 'rightBottom' : 'bottomRight'"
+      :overlay-style="isMiniSidebar && !isMobileMode ? { marginLeft: '8px' } : {}"
       :trigger="['click']"
     >
       <div
@@ -34,7 +46,7 @@ const isDropdownOpen = ref(false)
           <span
             v-if="unreadCount"
             :key="unreadCount"
-            class="bg-red-500 w-2 h-2 border-1 border-white rounded-[6px] absolute top-[5px] left-[15px]"
+            class="bg-nc-red-500 w-2 h-2 border-1 border-nc-bg-gray-minisidebar rounded-[6px] absolute top-[5px] left-[15px]"
           ></span>
           <GeneralIcon
             icon="notification"
@@ -46,7 +58,7 @@ const isDropdownOpen = ref(false)
       </div>
 
       <template #overlay>
-        <NotificationCard @close="isDropdownOpen = false" />
+        <NotificationCard :compact="props.compact" @close="isDropdownOpen = false" />
       </template>
     </NcDropdown>
   </div>

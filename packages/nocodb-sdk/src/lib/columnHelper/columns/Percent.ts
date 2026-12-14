@@ -1,5 +1,10 @@
 import { SilentTypeConversionError } from '~/lib/error';
-import { parsePercentValue, serializePercentValue } from '..';
+import {
+  parsePercentValue,
+  precisionFormats,
+  progressBarShapes,
+  serializeDecimalValue,
+} from '..';
 import AbstractColumnHelper, {
   SerializerOrParserFnProps,
 } from '../column.interface';
@@ -9,14 +14,16 @@ import { ncIsNaN } from '~/lib/is';
 
 export class PercentHelper extends AbstractColumnHelper {
   columnDefaultMeta = {
+    precision: precisionFormats[2],
     is_progress: false,
+    shape: progressBarShapes[0],
   };
 
   serializeValue(
     value: any,
     params: SerializerOrParserFnProps['params']
   ): number | null {
-    value = serializePercentValue(value);
+    value = serializeDecimalValue(value, undefined, params);
 
     if (value === null) {
       if (params.isMultipleCellPaste || params.serializeSearchQuery) {
@@ -29,8 +36,11 @@ export class PercentHelper extends AbstractColumnHelper {
     return value;
   }
 
-  parseValue(value: any): string | number | null {
-    return parsePercentValue(value);
+  parseValue(
+    value: any,
+    params: SerializerOrParserFnProps['params']
+  ): string | number | null {
+    return parsePercentValue(value, params.col);
   }
 
   parsePlainCellValue(
@@ -41,7 +51,7 @@ export class PercentHelper extends AbstractColumnHelper {
       value = 0;
     }
 
-    return `${parsePercentValue(value) ?? ''}`;
+    return `${parsePercentValue(value, params.col) ?? ''}`;
   }
 
   // using string number fill handler

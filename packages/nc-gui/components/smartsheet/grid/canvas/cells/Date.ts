@@ -1,18 +1,32 @@
-import dayjs from 'dayjs'
+import { parseStoredDate } from 'nocodb-sdk'
 import { defaultOffscreen2DContext, isBoxHovered, renderSingleLineText, renderTagLabel, truncateText } from '../utils/canvas'
 import { parseFlexibleDate } from '~/utils/datetimeUtils'
 const defaultDateFormat = 'YYYY-MM-DD'
 
 export const DateCellRenderer: CellRenderer = {
   render: (ctx, props) => {
-    const { column, value, x, y, width, height, pv, padding, textColor = '#4a5268', selected, readonly } = props
+    const {
+      column,
+      value,
+      x,
+      y,
+      width,
+      height,
+      pv,
+      padding,
+      textColor = themeV4Colors.gray['600'],
+      getColor,
+      selected,
+      readonly,
+    } = props
 
     const dateFormat = parseProp(column?.meta)?.date_format ?? defaultDateFormat
     let formattedDate = ''
 
     if (!value && selected && !readonly) {
-      ctx.fillStyle = '#989FB1'
+      ctx.fillStyle = getColor(themeV4Colors.gray['400'])
       ctx.font = '400 13px Inter'
+      ctx.textBaseline = 'middle'
       const placeholderY = Math.max(y, 36)
       const truncatedFormat = truncateText(ctx, dateFormat, width - padding * 2)
       ctx.fillText(truncatedFormat, x + padding, placeholderY + 16)
@@ -20,7 +34,7 @@ export const DateCellRenderer: CellRenderer = {
     }
 
     if (value) {
-      const date = dayjs(/^\d+$/.test(value) ? +value : value, defaultDateFormat)
+      const date = parseStoredDate(value, defaultDateFormat)
       if (date.isValid()) {
         formattedDate = date.format(dateFormat)
       } else {
@@ -47,7 +61,7 @@ export const DateCellRenderer: CellRenderer = {
         text: formattedDate,
         maxWidth: width - padding * 2,
         fontFamily: `${pv ? 600 : 500} 13px Inter`,
-        fillStyle: pv ? '#3366FF' : textColor,
+        fillStyle: pv ? getColor(themeV4Colors.brand['500']) : getColor(textColor),
         height,
       })
 
@@ -70,9 +84,18 @@ export const DateCellRenderer: CellRenderer = {
     let text = ''
 
     if (value) {
-      const date = dayjs(/^\d+$/.test(value) ? +value : value, dateFormat)
+      // Stored value is Gregorian ISO — parse with the default format, then
+      // format with the column format (mirrors render()). Parsing with a Jalali
+      // dateFormat here yields an invalid date, so the click area is never
+      // computed and the cell can't be opened by mouse.
+      const date = parseStoredDate(value, defaultDateFormat)
       if (date.isValid()) {
         text = date.format(dateFormat)
+      } else {
+        const parsedDate = parseFlexibleDate(value)
+        if (parsedDate) {
+          text = parsedDate.format(dateFormat)
+        }
       }
     } else {
       text = dateFormat

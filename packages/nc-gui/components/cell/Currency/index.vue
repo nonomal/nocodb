@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import type { VNodeRef } from '@vue/runtime-core'
-import { roundUpToPrecision } from 'nocodb-sdk'
+import { ColumnHelper, UITypes, formatCurrencyValue, roundUpToPrecision } from 'nocodb-sdk'
 
 interface Props {
   modelValue: number | null | undefined
@@ -17,6 +17,8 @@ const { showNull } = useGlobal()
 
 const column = inject(ColumnInj)!
 
+const cellAriaLabel = useCellAriaLabel()
+
 const editEnabled = inject(EditModeInj, ref(false))
 
 const isEditColumn = inject(EditColumnInj, ref(false))
@@ -25,7 +27,7 @@ const readOnly = inject(ReadonlyInj, ref(false))
 
 const isExpandedFormOpen = inject(IsExpandedFormOpenInj, ref(false))!
 
-const isForm = inject(IsFormInj)!
+const isForm = inject(IsFormInj, ref(false))
 
 const _vModel = useVModel(props, 'modelValue', emit)
 
@@ -46,13 +48,13 @@ const vModel = computed({
   },
 })
 
+const { getCurrentCopiedCellClipboardData } = useNcClipboardData()
+
 const lastSaved = ref()
 
 const currencyMeta = computed(() => {
   return {
-    currency_locale: 'en-US',
-    currency_code: 'USD',
-    precision: 2,
+    ...ColumnHelper.getColumnDefaultMeta(UITypes.Currency),
     ...parseProp(column?.value?.meta),
   }
 })
@@ -66,12 +68,7 @@ const currency = computed(() => {
     // Round the value to the specified precision
     const roundedValue = roundUpToPrecision(Number(vModel.value), currencyMeta.value.precision ?? 2)
 
-    return new Intl.NumberFormat(currencyMeta.value.currency_locale || 'en-US', {
-      style: 'currency',
-      currency: currencyMeta.value.currency_code || 'USD',
-      minimumFractionDigits: currencyMeta.value.precision ?? 2,
-      maximumFractionDigits: currencyMeta.value.precision ?? 2,
-    }).format(roundedValue)
+    return formatCurrencyValue(Number(roundedValue), currencyMeta.value)
   } catch (e) {
     return vModel.value
   }
@@ -114,6 +111,22 @@ const onKeydownEnter = () => {
   }
 }
 
+const onPaste = (e: ClipboardEvent) => {
+  const value = e.clipboardData?.getData('text/plain')
+  if (!value) return
+
+  const storedData = getCurrentCopiedCellClipboardData(value)
+  if (storedData) {
+    const clipboardItem = storedData.dbCellValueArr?.[0]?.[0]
+    if (clipboardItem !== undefined && clipboardItem !== null && !isNaN(Number(clipboardItem))) {
+      e.preventDefault()
+      e.stopPropagation()
+      vModel.value = Number(clipboardItem)
+    }
+  }
+  // Fall through to browser native paste for external clipboard
+}
+
 onMounted(() => {
   lastSaved.value = vModel.value
 })
@@ -126,7 +139,7 @@ const showInputField = computed(
 <template>
   <div
     v-if="isForm && !isEditColumn && editEnabled && !hidePrefix"
-    class="nc-currency-code h-full !bg-gray-100 border-r border-gray-200 px-3 mr-1 flex items-center"
+    class="nc-currency-code h-full !bg-nc-bg-gray-light border-r border-nc-border-gray-medium px-3 mr-1 flex items-center"
   >
     <span>
       {{ currencyMeta.currency_code }}
@@ -137,11 +150,13 @@ const showInputField = computed(
     v-if="showInputField && inputType === 'number'"
     :ref="focus"
     v-model="vModel"
+    :aria-label="cellAriaLabel"
     type="number"
     class="nc-cell-field h-full border-none rounded-md py-1 outline-none focus:outline-none focus:ring-0"
     :class="isForm && !isEditColumn && !hidePrefix ? 'flex flex-1' : 'w-full'"
     :placeholder="placeholder"
     :disabled="readOnly"
+    @paste="onPaste"
     @blur="onBlur"
     @keydown.enter="onKeydownEnter"
     @keydown.down.stop
@@ -157,12 +172,14 @@ const showInputField = computed(
   <input
     v-else-if="showInputField"
     :ref="focus"
+    :aria-label="cellAriaLabel"
     :value="currency"
     type="text"
     class="nc-cell-field h-full border-none rounded-md py-1 outline-none focus:outline-none focus:ring-0"
     :class="isForm && !isEditColumn && !hidePrefix ? 'flex flex-1' : 'w-full'"
     :placeholder="placeholder"
     :disabled="readOnly"
+    @paste="onPaste"
     @focus="onFocus"
     @keydown.down.stop
     @keydown.left.stop

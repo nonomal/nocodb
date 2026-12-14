@@ -32,6 +32,10 @@ export const timeCellMaxWidthMap = {
   },
 }
 
+// DateTime cells give the date this share of the text area, up to the cap; the time gets the rest
+export const DATE_SLOT_RATIO = 0.6
+export const DATE_SLOT_MAX_WIDTH = 110
+
 export const EDIT_CELL_REDUCTION = {
   1: 0,
   2: 28,
@@ -48,9 +52,11 @@ export const getSingleMultiselectColOptions = (column: ColumnType) => {
   const colOptions: {
     options: (SelectOptionType & { value: string })[]
     optionsMap: Record<string, SelectOptionType & { value: string }>
+    isColorCodeEnabled: boolean
   } = {
     options: [],
     optionsMap: {},
+    isColorCodeEnabled: parseProp(column.meta)?.isColorCodeEnabled !== false,
   }
 
   const selectColOptions = column.colOptions as SelectOptionsType
@@ -60,8 +66,14 @@ export const getSingleMultiselectColOptions = (column: ColumnType) => {
   colOptions.options = selectColOptions.options
     .filter((op) => op.title !== '')
     .map((op) => {
-      if (op.order !== null) {
-        op.title = op.title?.replace(/^'/, '').replace(/'$/, '')
+      // malformed colOptions can carry non-string titles (e.g. numbers) — normalize so
+      // the optionsMap keys below match the stringified cell values used by renderers
+      if (!ncIsString(op.title) && !ncIsNullOrUndefined(op.title)) {
+        op.title = String(op.title)
+      }
+
+      if (op.order !== null && ncIsString(op.title)) {
+        op.title = op.title.replace(/^'/, '').replace(/'$/, '')
       }
 
       op.value = op.title
@@ -125,6 +137,7 @@ export const NO_EDITABLE_CELL = [
   UITypes.LastModifiedTime,
   UITypes.CreatedTime,
   UITypes.Formula,
+  UITypes.UUID,
 ]
 
 export const renderAsCellLookupOrLtarValue = [
@@ -204,4 +217,18 @@ export const validateBarcode = (value: string, column: ColumnType): { isValid: b
     barcodeCache.set(cacheKey, result)
     return result
   }
+}
+
+/**
+ * Helper to get the correct base ID for a related table in a Link/LTAR column.
+ * For cross-base links, this returns the fk_related_base_id from the column options.
+ * For same-base links, it returns the current base ID.
+ */
+export const getRelatedBaseId = (relationColumn: ColumnType | undefined, currentBaseId: string): string => {
+  if (!relationColumn) return currentBaseId
+
+  const colOptions = relationColumn.colOptions as any
+  // For cross-base links, use fk_related_base_id
+  // For same-base links, fk_related_base_id will be undefined, so use current base ID
+  return colOptions?.fk_related_base_id || currentBaseId
 }

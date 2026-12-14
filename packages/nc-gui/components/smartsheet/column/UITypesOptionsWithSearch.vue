@@ -12,7 +12,15 @@ const { options } = toRefs(props)
 
 const { isMetaReadOnly } = useRoles()
 
-const { showUpgradeToUseAiPromptField } = useEeConfig()
+const {
+  showUpgradeToUseAiPromptField,
+  showUpgradeToUseAiButtonField,
+  showUpgradeToUseColourField,
+  showUpgradeToUseUuidField,
+  showUpgradeToUseAutoNumberField,
+} = useEeConfig()
+
+const { t, te } = useI18n()
 
 const searchQuery = ref('')
 
@@ -23,13 +31,13 @@ const filteredOptions = computed(() => {
 
   return (options.value || []).filter((c) => {
     // Step 1: apply default filter
-    if (searchCompare([c.name, UITypesName[c.name]], searchQuery.value)) return true
+    if (searchCompare([c.name, UITypesName[c.name], getUidtI18nName(c.name, t, te)], searchQuery.value)) return true
 
     // Step 2: apply search basis options
     return searchCompare([...(UITypesSearchTerms[c.name] || [])], searchQuery.value, (matchKeyword) => {
       if (!matchKeyword) return
 
-      searchBasisInfoMap.value[c.name] = `Matched by keyword: ${matchKeyword}`
+      searchBasisInfoMap.value[c.name] = t('msg.matchedByKeyword', { matchKeyword })
     })
   })
 })
@@ -45,7 +53,25 @@ const isDisabledUIType = (type: UITypes) => {
 const onClick = (uidt: UITypes) => {
   if (!uidt || isDisabledUIType(uidt)) return
 
-  if (uidt === AIPrompt && showUpgradeToUseAiPromptField()) {
+  if (uidt === AIPrompt && showUpgradeToUseAiPromptField({ triggerSource: 'field-menu-ai-prompt' })) {
+    return
+  }
+
+  if (uidt === AIButton && showUpgradeToUseAiButtonField({ triggerSource: 'field-menu-ai-button' })) {
+    return
+  }
+
+  if (uidt === UITypes.Colour && showUpgradeToUseColourField({ triggerSource: 'field-menu-colour-field' })) {
+    return
+  }
+
+  // EE-only: gate UUID field type behind plan feature flag
+  if (uidt === UITypes.UUID && showUpgradeToUseUuidField({ triggerSource: 'field-menu-uuid-field' })) {
+    return
+  }
+
+  // EE-only: gate AutoNumber field type behind plan feature flag
+  if (uidt === UITypes.AutoNumber && showUpgradeToUseAutoNumberField({ triggerSource: 'field-menu-autonumber-field' })) {
     return
   }
 
@@ -82,7 +108,7 @@ const handleKeydownEnter = () => {
 
 onMounted(() => {
   searchQuery.value = ''
-  activeFieldIndex.value = options.value.findIndex((o) => o.name === UITypes.SingleLineText)
+  activeFieldIndex.value = options.value?.findIndex((o) => o.name === UITypes.SingleLineText) ?? -1
 })
 
 const { isSystem } = useColumnCreateStoreOrThrow()
@@ -90,7 +116,7 @@ const { isSystem } = useColumnCreateStoreOrThrow()
 
 <template>
   <div
-    class="flex-1 border-1 border-gray-200 rounded-lg flex flex-col pb-2"
+    class="flex-1 border-1 border-nc-border-gray-medium rounded-lg flex flex-col pb-2"
     data-testid="nc-column-uitypes-options-list-wrapper"
     @keydown.arrow-down.prevent="onArrowDown"
     @keydown.arrow-up.prevent="onArrowUp"
@@ -109,15 +135,17 @@ const { isSystem } = useColumnCreateStoreOrThrow()
         <template #prefix> <GeneralIcon icon="search" class="nc-search-icon h-4 w-4 mr-1" /> </template>
       </a-input>
     </div>
-    <div class="nc-column-list-wrapper flex-col w-full max-h-[290px] nc-scrollbar-thin !overflow-y-auto px-2">
-      <div v-if="!filteredOptions.length" class="px-2 py-6 text-gray-500 flex flex-col items-center gap-6">
+    <div
+      class="nc-column-list-wrapper flex-col w-full max-h-[290px] nc-scrollbar-thin !overflow-y-auto px-2 focus-visible:(shadow-none outline-none ring-0)"
+    >
+      <div v-if="!filteredOptions.length" class="px-2 py-6 text-nc-content-gray-muted flex flex-col items-center gap-6">
         <img
           src="~assets/img/placeholder/no-search-result-found.png"
           class="!w-[164px] flex-none"
-          alt="No search results found"
+          :alt="$t('title.noSearchResultsFound')"
         />
 
-        {{ options.length ? $t('title.noResultsMatchedYourSearch') : 'The list is empty' }}
+        {{ options?.length ? $t('title.noResultsMatchedYourSearch') : $t('title.theListIsEmpty') }}
       </div>
       <GeneralSourceRestrictionTooltip
         v-for="(option, index) in filteredOptions"
@@ -130,9 +158,9 @@ const { isSystem } = useColumnCreateStoreOrThrow()
           :class="[
             `nc-column-list-option-${index}`,
             {
-              'hover:bg-gray-100 cursor-pointer': !isDisabledUIType(option.name),
-              'bg-gray-100 nc-column-list-option-active': activeFieldIndex === index && !isDisabledUIType(option.name),
-              '!text-gray-400 cursor-not-allowed': isDisabledUIType(option.name),
+              'hover:bg-nc-bg-gray-light cursor-pointer': !isDisabledUIType(option.name),
+              'bg-nc-bg-gray-light nc-column-list-option-active': activeFieldIndex === index && !isDisabledUIType(option.name),
+              '!text-nc-content-gray-disabled cursor-not-allowed': isDisabledUIType(option.name),
               '!text-nc-content-purple-dark': [AIButton, AIPrompt].includes(option.name),
             },
           ]"
@@ -143,15 +171,15 @@ const { isSystem } = useColumnCreateStoreOrThrow()
             <component
               :is="option.icon"
               class="w-4 h-4"
-              :class="isDisabledUIType(option.name) ? '!text-gray-400' : 'text-gray-700'"
+              :class="isDisabledUIType(option.name) ? '!text-nc-content-gray-disabled' : 'text-nc-content-gray-subtle'"
             />
             <div
-              class="text-sm"
+              class="text-sm !text-nc-content-gray-subtle"
               :class="{
                 'flex-1': !searchBasisInfoMap[option.name],
               }"
             >
-              {{ UITypesName[option.name] }}
+              {{ getUidtI18nName(option.name, t, te) }}
             </div>
             <div v-if="searchBasisInfoMap[option.name]" class="flex-1 flex">
               <NcTooltip :title="searchBasisInfoMap[option.name]" class="flex cursor-help">
@@ -159,12 +187,16 @@ const { isSystem } = useColumnCreateStoreOrThrow()
               </NcTooltip>
             </div>
 
-            <span v-if="option.deprecated" class="!text-xs !text-gray-300">({{ $t('general.deprecated') }})</span>
-            <span v-if="option.isNew" class="text-sm text-nc-content-purple-dark bg-purple-50 px-2 rounded-md">{{
+            <span v-if="option.deprecated" class="!text-xs !text-nc-content-brand-hover">({{ $t('general.deprecated') }})</span>
+            <span v-if="option.isNew" class="text-sm text-nc-content-purple-dark bg-nc-bg-purple-light px-2 rounded-md">{{
               $t('general.new')
             }}</span>
           </div>
-          <GeneralIcon v-if="extraIcons && extraIcons[option.name]" class="!text-gray-500" :icon="extraIcons[option.name]" />
+          <GeneralIcon
+            v-if="extraIcons && extraIcons[option.name]"
+            class="!text-nc-content-gray-muted"
+            :icon="extraIcons[option.name]"
+          />
         </div>
       </GeneralSourceRestrictionTooltip>
     </div>

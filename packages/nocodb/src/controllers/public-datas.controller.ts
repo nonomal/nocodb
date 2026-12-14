@@ -10,14 +10,16 @@ import {
   UseInterceptors,
 } from '@nestjs/common';
 import { AnyFilesInterceptor } from '@nestjs/platform-express';
+import { QueryGuardInterceptor } from '~/interceptors/query-guard/query-guard.interceptor';
 import { PublicDatasService } from '~/services/public-datas.service';
 import { PublicApiLimiterGuard } from '~/guards/public-api-limiter.guard';
 import { TenantContext } from '~/decorators/tenant-context.decorator';
 import { NcContext, NcRequest } from '~/interface/config';
-import { Column } from '~/models';
+import { Column, View } from '~/models';
 import { AttachmentsService } from '~/services/attachments.service';
 import { NcError } from '~/helpers/catchError';
 
+@UseInterceptors(QueryGuardInterceptor)
 @UseGuards(PublicApiLimiterGuard)
 @Controller()
 export class PublicDatasController {
@@ -180,6 +182,10 @@ export class PublicDatasController {
   @Get([
     '/api/v1/db/public/shared-view/:sharedViewUuid/rows/:rowId/mm/:columnId',
     '/api/v2/public/shared-view/:sharedViewUuid/rows/:rowId/mm/:columnId',
+    '/api/v1/db/public/shared-view/:sharedViewUuid/rows/:rowId/ln/:columnId',
+    '/api/v2/public/shared-view/:sharedViewUuid/rows/:rowId/ln/:columnId',
+    '/api/v1/db/public/shared-view/:sharedViewUuid/rows/:rowId/om/:columnId',
+    '/api/v2/public/shared-view/:sharedViewUuid/rows/:rowId/om/:columnId',
   ])
   async publicMmList(
     @TenantContext() context: NcContext,
@@ -236,6 +242,20 @@ export class PublicDatasController {
     @Param('rowId') rowId: string,
     @Query('urlOrPath') urlOrPath: string,
   ) {
+    const view = await View.getByUUID(context, sharedViewUuid);
+
+    if (!view) NcError.viewNotFound(sharedViewUuid);
+
+    await view.getColumns();
+
+    const isColumnVisible = view.columns.some(
+      (c) => c.fk_column_id === columnId && c.show,
+    );
+
+    if (!isColumnVisible) {
+      NcError.fieldNotFound(columnId);
+    }
+
     const column = await Column.get(context, {
       colId: columnId,
     });
@@ -280,13 +300,16 @@ export class PublicDatasController {
     return response;
   }
 
-  @Post(['/api/v2/public/shared-view/:sharedViewUuid/bulk/group'])
-  async bulkGroupBy(
+  @Post([
+    '/api/v1/db/public/shared-view/:sharedViewUuid/bulk/aggregate',
+    '/api/v2/public/shared-view/:sharedViewUuid/bulk/aggregate',
+  ])
+  async bulkDataAggregate(
     @TenantContext() context: NcContext,
     @Req() req: NcRequest,
     @Param('sharedViewUuid') sharedViewUuid: string,
   ) {
-    const response = await this.publicDatasService.bulkGroupBy(context, {
+    const response = await this.publicDatasService.bulkAggregate(context, {
       query: req.query,
       password: req.headers?.['xc-password'] as string,
       sharedViewUuid,

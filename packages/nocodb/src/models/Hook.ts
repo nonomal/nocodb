@@ -23,6 +23,12 @@ import Noco from '~/Noco';
 import NocoCache from '~/cache/NocoCache';
 import { extractProps } from '~/helpers/extractProps';
 import { NcError } from '~/helpers/catchError';
+import { isReplay } from '~/helpers/replayScope';
+import {
+  getModelContext,
+  setModelContext,
+  throwMissingContext,
+} from '~/helpers/modelContext';
 
 export default class Hook implements HookType {
   id?: string;
@@ -50,27 +56,53 @@ export default class Hook implements HookType {
   version?: 'v1' | 'v2' | 'v3';
   trigger_field?: boolean;
   trigger_fields?: string[];
+  comment_config?: HookType['comment_config'];
+  deleted?: BoolType;
 
   constructor(
     hook: Partial<Hook | HookReqType> & {
       version?: string;
       operation?: string | string[];
+      comment_config?: HookType['comment_config'] | string;
     },
   ) {
     Object.assign(this, hook);
     if (hook.version === 'v3' && typeof hook.operation === 'string') {
       this.operation = operationCodeToArr(hook.operation);
     }
+    // `comment_config` is persisted as serialized JSON (like `notification`);
+    // expose it as a parsed object to consumers.
+    if (typeof hook.comment_config === 'string') {
+      try {
+        this.comment_config = JSON.parse(hook.comment_config);
+      } catch {
+        this.comment_config = null;
+      }
+    }
+  }
+
+  get context(): NcContext {
+    const ctx = getModelContext(this);
+    if (ctx) return ctx;
+    if (this.fk_workspace_id && this.base_id) {
+      return {
+        workspace_id: this.fk_workspace_id,
+        base_id: this.base_id,
+      } as NcContext;
+    }
+    throwMissingContext('Hook');
   }
 
   public static async get(
     context: NcContext,
     hookId: string,
+    includeDeleted = false,
     ncMeta = Noco.ncMeta,
   ) {
     let hook =
       hookId &&
       (await NocoCache.get(
+        context,
         `${CacheScope.HOOK}:${hookId}`,
         CacheGetType.TYPE_OBJECT,
       ));
@@ -92,14 +124,17 @@ export default class Hook implements HookType {
           (field) => field.fk_column_id,
         );
       }
-      await NocoCache.set(`${CacheScope.HOOK}:${hookId}`, hook);
+      await NocoCache.set(context, `${CacheScope.HOOK}:${hookId}`, hook);
     }
-    return hook && new Hook(hook);
+    if (hook?.deleted && !includeDeleted) return null;
+    const instance = hook && new Hook(hook);
+    if (instance) setModelContext(instance, context);
+    return instance;
   }
 
-  public async getFilters(context: NcContext, ncMeta = Noco.ncMeta) {
+  public async getFilters(ncMeta = Noco.ncMeta) {
     return await Filter.rootFilterListByHook(
-      context,
+      this.context,
       { hookId: this.id },
       ncMeta,
     );
@@ -112,10 +147,11 @@ export default class Hook implements HookType {
       event?: HookType['event'];
       operation?: HookType['operation'][0];
       affectedColumns?: string[];
+      includeDeleted?: boolean;
     },
     ncMeta = Noco.ncMeta,
   ) {
-    const cachedList = await NocoCache.getList(CacheScope.HOOK, [
+    const cachedList = await NocoCache.getList(context, CacheScope.HOOK, [
       param.fk_model_id,
     ]);
     let { list: hooks } = cachedList;
@@ -156,7 +192,15 @@ export default class Hook implements HookType {
           }
         }
       }
-      await NocoCache.setList(CacheScope.HOOK, [param.fk_model_id], hooks);
+      await NocoCache.setList(
+        context,
+        CacheScope.HOOK,
+        [param.fk_model_id],
+        hooks,
+      );
+    }
+    if (!param.includeDeleted) {
+      hooks = hooks.filter((h) => !h.deleted);
     }
     // filter event & operation
     if (param.event) {
@@ -176,21 +220,33 @@ export default class Hook implements HookType {
           : h.operation?.toLowerCase() ===
             (param.operation as unknown as string)?.toLowerCase(),
       );
-      if (
-        param.operation === 'update' ||
-        (param.operation as any) === 'bulkUpdate'
-      ) {
-        hooks = hooks.filter((hook) => {
-          return (
-            !hook.trigger_field ||
-            hook.trigger_fields?.some((field) =>
-              param.affectedColumns?.includes(field),
-            )
-          );
-        });
-      }
+      hooks = Hook.filterByAffectedColumns(
+        hooks,
+        param.operation,
+        param.affectedColumns,
+      );
     }
-    return hooks?.map((h) => new Hook(h));
+    return hooks?.map((h) => setModelContext(new Hook(h), context));
+  }
+
+  /** On an update, drop the trigger-field hooks whose fields the write didn't change. */
+  static filterByAffectedColumns<
+    T extends { trigger_field?: boolean; trigger_fields?: string[] },
+  >(
+    hooks: T[],
+    operation: HookType['operation'][0] | undefined,
+    affectedColumns: string[] | undefined,
+  ): T[] {
+    if (operation !== 'update' && (operation as any) !== 'bulkUpdate') {
+      return hooks;
+    }
+    return hooks.filter(
+      (hook) =>
+        !hook.trigger_field ||
+        // `undefined` = diff unknown; `[]` = nothing changed, so skip.
+        affectedColumns === undefined ||
+        hook.trigger_fields?.some((field) => affectedColumns.includes(field)),
+    );
   }
 
   public static async insert(
@@ -219,10 +275,25 @@ export default class Hook implements HookType {
         'base_id',
         'source_id',
         'trigger_field',
+        'comment_config',
       ]);
 
     if (insertObj.notification && typeof insertObj.notification === 'object') {
       insertObj.notification = JSON.stringify(insertObj.notification);
+    }
+
+    if (
+      insertObj.comment_config &&
+      typeof insertObj.comment_config === 'object'
+    ) {
+      insertObj.comment_config = JSON.stringify(
+        insertObj.comment_config,
+      ) as any;
+    }
+
+    // Replay-only: preserve sandbox entity ID for idempotent merge
+    if (isReplay() && hook.id) {
+      insertObj.id = hook.id;
     }
 
     const model = await Model.getByIdOrName(
@@ -261,13 +332,15 @@ export default class Hook implements HookType {
     }
 
     await NocoCache.incrHashField(
+      'root',
       `${CacheScope.RESOURCE_STATS}:workspace:${context.workspace_id}`,
       PlanLimitTypes.LIMIT_WEBHOOK_PER_WORKSPACE,
       1,
     );
 
-    return this.get(context, id, ncMeta).then(async (hook) => {
+    return this.get(context, id, false, ncMeta).then(async (hook) => {
       await NocoCache.appendToList(
+        context,
         CacheScope.HOOK,
         [hook.fk_model_id],
         `${CacheScope.HOOK}:${id}`,
@@ -305,10 +378,25 @@ export default class Hook implements HookType {
         'version',
         'source_id',
         'trigger_field',
+        'comment_config',
       ]);
 
     if (insertObj.notification && typeof insertObj.notification === 'object') {
       insertObj.notification = JSON.stringify(insertObj.notification);
+    }
+
+    if (
+      insertObj.comment_config &&
+      typeof insertObj.comment_config === 'object'
+    ) {
+      insertObj.comment_config = JSON.stringify(
+        insertObj.comment_config,
+      ) as any;
+    }
+
+    // Replay-only: preserve sandbox entity ID for idempotent merge
+    if (isReplay() && hook.id) {
+      insertObj.id = hook.id;
     }
 
     const model = await Model.getByIdOrName(
@@ -343,13 +431,15 @@ export default class Hook implements HookType {
     }
 
     await NocoCache.incrHashField(
+      'root',
       `${CacheScope.RESOURCE_STATS}:workspace:${context.workspace_id}`,
       PlanLimitTypes.LIMIT_WEBHOOK_PER_WORKSPACE,
       1,
     );
 
-    return this.get(context, id, ncMeta).then(async (hook) => {
+    return this.get(context, id, false, ncMeta).then(async (hook) => {
       await NocoCache.appendToList(
+        context,
         CacheScope.HOOK,
         [hook.fk_model_id],
         `${CacheScope.HOOK}:${id}`,
@@ -384,6 +474,7 @@ export default class Hook implements HookType {
         'active',
         'version',
         'trigger_field',
+        'comment_config',
       ]);
 
     if (
@@ -399,6 +490,15 @@ export default class Hook implements HookType {
 
     if (updateObj.notification && typeof updateObj.notification === 'object') {
       updateObj.notification = JSON.stringify(updateObj.notification);
+    }
+
+    if (
+      updateObj.comment_config &&
+      typeof updateObj.comment_config === 'object'
+    ) {
+      (updateObj as any).comment_config = JSON.stringify(
+        updateObj.comment_config,
+      );
     }
 
     // [DEPRECATED]: should not need to check for v3
@@ -442,9 +542,35 @@ export default class Hook implements HookType {
       updateObj.trigger_fields = hook.trigger_fields;
     }
 
-    await NocoCache.update(`${CacheScope.HOOK}:${hookId}`, updateObj);
+    await NocoCache.update(context, `${CacheScope.HOOK}:${hookId}`, updateObj);
 
-    return this.get(context, hookId, ncMeta);
+    return this.get(context, hookId, false, ncMeta);
+  }
+
+  static async softDelete(
+    context: NcContext,
+    hookId: string,
+    deleted: boolean,
+    ncMeta = Noco.ncMeta,
+  ) {
+    await ncMeta.metaUpdate(
+      context.workspace_id,
+      context.base_id,
+      MetaTable.HOOKS,
+      { deleted },
+      hookId,
+    );
+    await NocoCache.update(context, `${CacheScope.HOOK}:${hookId}`, {
+      deleted,
+    });
+
+    // Adjust workspace resource stats cache: -1 on trash, +1 on restore.
+    await NocoCache.incrHashField(
+      'root',
+      `${CacheScope.RESOURCE_STATS}:workspace:${context.workspace_id}`,
+      PlanLimitTypes.LIMIT_WEBHOOK_PER_WORKSPACE,
+      deleted ? -1 : 1,
+    );
   }
 
   static async delete(context: NcContext, hookId: any, ncMeta = Noco.ncMeta) {
@@ -459,6 +585,7 @@ export default class Hook implements HookType {
     );
     for (const filter of filterList) {
       await NocoCache.deepDel(
+        context,
         `${CacheScope.FILTER_EXP}:${filter.id}`,
         CacheDelDirection.CHILD_TO_PARENT,
       );
@@ -466,14 +593,25 @@ export default class Hook implements HookType {
     }
     // Delete Hook
     await NocoCache.deepDel(
+      context,
       `${CacheScope.HOOK}:${hookId}`,
       CacheDelDirection.CHILD_TO_PARENT,
     );
 
     await NocoCache.incrHashField(
+      'root',
       `${CacheScope.RESOURCE_STATS}:workspace:${context.workspace_id}`,
       PlanLimitTypes.LIMIT_WEBHOOK_PER_WORKSPACE,
       -1,
+    );
+
+    await ncMeta.metaDelete(
+      context.workspace_id,
+      context.base_id,
+      MetaTable.HOOK_TRIGGER_FIELDS,
+      {
+        fk_hook_id: hookId,
+      },
     );
 
     return await ncMeta.metaDelete(
@@ -495,6 +633,21 @@ export default class Hook implements HookType {
       MetaTable.COL_BUTTON,
       {
         condition: { fk_webhook_id: hookId },
+      },
+    );
+  }
+
+  static async deleteTriggersByColumnId(
+    context: NcContext,
+    columnId: string,
+    ncMeta = Noco.ncMeta,
+  ) {
+    await ncMeta.metaDelete(
+      context.workspace_id,
+      context.base_id,
+      MetaTable.HOOK_TRIGGER_FIELDS,
+      {
+        fk_column_id: columnId,
       },
     );
   }

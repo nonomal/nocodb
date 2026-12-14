@@ -1,7 +1,9 @@
 # compiled output
 /dist
+/dist-*
 /node_modules
 nc
+tsconfig.tsbuildinfo
 
 # Logs
 logs
@@ -41,10 +43,19 @@ export/**
 
 # test dbs
 test_sakila_?.db
+test_meta.db
+
+# local/CI-generated MSSQL data-DB config for the pg-meta+mssql-data PW lane
+mssql-data-db.json
+
+# local/CI-generated Oracle data-DB config for the pg-meta+oracle-data PW lane
+oracle-data-db.json
 
 # ignoring to avoid commiting those files
 # nc-gui dir is copied for building local docker.
+/e2e-dist/
 /docker/main.js
+/docker/*.main.js
 /docker/nc-gui/
 /docker/public/
 
@@ -52,3 +63,9 @@ test_sakila_?.db
 
 # ignore root .env
 /.env
+
+# AI SDK DevTools local capture (NC_AI_DEVTOOLS=true) — never commit
+.devtools/
+# Local trace output (NC_TRACE=jsonl)
+perf-traces/
+profiles/

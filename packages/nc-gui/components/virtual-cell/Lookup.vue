@@ -1,12 +1,24 @@
 <script lang="ts" setup>
-import type { ColumnType, LinkToAnotherRecordType, LookupType } from 'nocodb-sdk'
-import { RelationTypes, UITypes, isVirtualCol } from 'nocodb-sdk'
+import { type ColumnType, type LinkToAnotherRecordType, type LookupType, isBtLikeV2Junction, isMMOrMMLike } from 'nocodb-sdk'
+import {
+  FormulaDataTypes,
+  RelationTypes,
+  UITypes,
+  getLinkRecordDisplayValue,
+  isVirtualCol,
+  resolveLookupDisplay,
+  resolveLookupLinkTarget,
+} from 'nocodb-sdk'
 
-const { metas, getMeta } = useMetas()
+const { getMeta, getMetaByKey, metas } = useMetas()
+
+const { isMobileMode } = useGlobal()
 
 const column = inject(ColumnInj, ref())
 
 const row = inject(RowInj)!
+
+const parentMeta = inject(MetaInj, ref())
 
 const cellValue = inject(CellValueInj, ref())
 
@@ -42,9 +54,15 @@ provide(RowHeightInj, providedHeightRef)
 
 const dropdownInitialHeight = ref(0)
 
+// Helper to get the correct base ID for related table (handles cross-base links)
+const getRelatedBaseId = (col: ColumnType | undefined) => {
+  if (!col) return parentMeta.value?.base_id
+  return (col.colOptions as any)?.fk_related_base_id || parentMeta.value?.base_id
+}
+
 const relationColumn = computed(() => {
-  if (column.value?.fk_model_id) {
-    return metas.value[column.value.fk_model_id]?.columns?.find(
+  if (column.value?.fk_model_id && parentMeta.value?.base_id) {
+    return getMetaByKey(parentMeta.value.base_id, column.value.fk_model_id)?.columns?.find(
       (c: ColumnType) => c.id === (column.value?.colOptions as LookupType)?.fk_relation_column_id,
     )
   }
@@ -54,38 +72,173 @@ const relationColumn = computed(() => {
 watch(
   column,
   async (newColumn) => {
-    if (!newColumn?.fk_model_id || metas.value[newColumn?.fk_model_id]) return
-    await getMeta(newColumn.fk_model_id)
+    if (!newColumn?.fk_model_id || getMetaByKey(parentMeta.value?.base_id, newColumn?.fk_model_id)) return
+    if (parentMeta.value?.base_id) await getMeta({ baseId: parentMeta.value.base_id, tableIdOrTitle: newColumn.fk_model_id })
   },
   { immediate: true },
 )
 
+// Set once the related meta request settles, so the fallback below only covers
+// missing access, not the loading window
+const relatedMetaResolved = ref(false)
+
 watch(
   relationColumn,
   async (relationCol: { colOptions: LinkToAnotherRecordType }) => {
-    if (relationCol && relationCol.colOptions) await getMeta(relationCol.colOptions.fk_related_model_id!)
+    relatedMetaResolved.value = false
+    if (relationCol && relationCol.colOptions) {
+      const relatedBaseId = getRelatedBaseId(relationCol as ColumnType)
+      if (relatedBaseId)
+        await getMeta({ baseId: relatedBaseId, tableIdOrTitle: relationCol.colOptions.fk_related_model_id!, disableError: true })
+    }
+    relatedMetaResolved.value = true
   },
   { immediate: true },
 )
 
 const lookupTableMeta = computed<Record<string, any> | undefined>(() => {
-  if (relationColumn.value && relationColumn.value?.colOptions)
-    return metas.value[relationColumn.value.colOptions.fk_related_model_id!]
-
+  if (relationColumn.value && relationColumn.value?.colOptions) {
+    const relatedBaseId = getRelatedBaseId(relationColumn.value as ColumnType)
+    if (relatedBaseId) return getMetaByKey(relatedBaseId, relationColumn.value.colOptions.fk_related_model_id!)
+  }
   return undefined
 })
 
-const lookupColumn = computed(
+const lookupColumn = computed<ColumnType | undefined>(() => {
+  const col = lookupTableMeta.value?.columns?.find(
+    (c: any) => c.id === (column.value?.colOptions as LookupType)?.fk_lookup_column_id,
+  ) as ColumnType | undefined
+  if (col || !column.value || !relationColumn.value || !relatedMetaResolved.value) return col
+
+  // Partial/missing related meta (no access to the related base) — render the value plainly
+  return getFallbackLookupColumn(column.value, cellValue.value)
+})
+
+// A chain ending at a Link formats the Link's display column; values are its linked records
+const lookupParams = computed(() => {
+  const ownerMeta = column.value?.fk_model_id ? getMetaByKey(parentMeta.value?.base_id, column.value.fk_model_id) : undefined
+  return ownerMeta ? { col: column.value, meta: ownerMeta, metas: metas.value } : null
+})
+
+const lookupDisplay = computed(() =>
+  lookupColumn.value ? resolveLookupDisplay(column.value?.meta, lookupColumn.value, lookupParams.value) : undefined,
+)
+
+const linkDisplayColumn = computed(() => lookupDisplay.value?.linkDisplayColumn)
+
+// Apply the lookup column's own formatting override (meta.display_type +
+// meta.display_column_meta) on top of the resolved child column. Returns the same
+// child column reference when no override is configured (inherit-by-default).
+const effectiveLookupColumn = computed(() => lookupDisplay.value?.column ?? lookupColumn.value)
+
+// True when a number/date formatting override is active — the value then renders as
+// a plain scalar cell of the chosen display type, even for computed Formula/Rollup
+// children (so the override wins over their native formatting).
+const hasDisplayOverride = computed(() => !!lookupColumn.value && effectiveLookupColumn.value !== lookupColumn.value)
+
+// Resolve the leaf of a nested lookup chain (Lookup -> Lookup -> ... -> X).
+// When the chain ends in an Attachment, the value is already a flat array of
+// attachment objects and must render as a single strip — not one nested cell
+// per file (which stacks them vertically).
+const lookupLeafColumn = computed<ColumnType | undefined>(() => {
+  if (!lookupColumn.value) return undefined
+  if (lookupColumn.value.uidt !== UITypes.Lookup) return lookupColumn.value
+
+  let nextCol: ColumnType | undefined = lookupColumn.value
+  let ownMeta: Record<string, any> | undefined = lookupTableMeta.value
+  let guard = 0
+  while (nextCol && nextCol.uidt === UITypes.Lookup && guard++ < 20) {
+    const lkOpt = nextCol.colOptions as LookupType
+    const relCol = ownMeta?.columns?.find((c: ColumnType) => c.id === lkOpt.fk_relation_column_id)
+    const relOpt = relCol?.colOptions as LinkToAnotherRecordType | undefined
+    if (!relCol || !relOpt?.fk_related_model_id) return undefined
+
+    // Fall back to the current hop's own table base (NOT the root parent base),
+    // so multi-hop chains crossing into another base resolve correctly.
+    const baseId = ((relOpt as any)?.fk_related_base_id as string | undefined) || ownMeta?.base_id
+    const relMeta = baseId ? getMetaByKey(baseId, relOpt.fk_related_model_id) : undefined
+    if (!relMeta) return undefined
+
+    ownMeta = relMeta
+    nextCol = relMeta.columns?.find((c: ColumnType) => c.id === lkOpt.fk_lookup_column_id)
+  }
+  return nextCol
+})
+
+const isAttachmentLeafLookup = computed(
   () =>
-    lookupTableMeta.value?.columns?.find((c: any) => c.id === (column.value?.colOptions as LookupType)?.fk_lookup_column_id) as
-      | ColumnType
-      | undefined,
+    !!lookupColumn.value &&
+    lookupColumn.value.uidt === UITypes.Lookup &&
+    !!lookupLeafColumn.value &&
+    isAttachment(lookupLeafColumn.value),
+)
+
+// A "multi-value" leaf packs several values into a single related record, so one
+// arrValue element maps to many rendered chips: User / CreatedBy / LastModifiedBy
+// (comma-joined user ids or an array of users) and MultiSelect (comma-joined option
+// titles). Used to count actual values for the dropdown gate. Splitting on ',' is
+// safe here — user ids are comma-free nanoids and MultiSelect option titles are
+// validated to reject commas (columns.service.ts / SelectOptions.vue).
+const isMultiValueLeafLookup = computed(
+  () =>
+    !!lookupLeafColumn.value &&
+    [UITypes.User, UITypes.CreatedBy, UITypes.LastModifiedBy, UITypes.MultiSelect].includes(
+      lookupLeafColumn.value.uidt as UITypes,
+    ),
+)
+
+// Ensure every table meta in the lookup chain is loaded so lookupLeafColumn can
+// resolve; re-runs as metas arrive (getMetaByKey is reactive).
+watch(
+  [lookupColumn, lookupTableMeta],
+  async () => {
+    if (!lookupColumn.value || lookupColumn.value.uidt !== UITypes.Lookup) return
+
+    let nextCol: ColumnType | undefined = lookupColumn.value
+    let ownMeta: Record<string, any> | undefined = lookupTableMeta.value
+    let guard = 0
+    while (nextCol && nextCol.uidt === UITypes.Lookup && guard++ < 20) {
+      const lkOpt = nextCol.colOptions as LookupType
+      const relCol = ownMeta?.columns?.find((c: ColumnType) => c.id === lkOpt.fk_relation_column_id)
+      const relOpt = relCol?.colOptions as LinkToAnotherRecordType | undefined
+      if (!relCol || !relOpt?.fk_related_model_id) return
+
+      // Fall back to the current hop's own table base (NOT the root parent base),
+      // so multi-hop chains crossing into another base resolve correctly.
+      const baseId = ((relOpt as any)?.fk_related_base_id as string | undefined) || ownMeta?.base_id
+      if (!baseId) return
+
+      const relMeta = getMetaByKey(baseId, relOpt.fk_related_model_id)
+      if (!relMeta) {
+        await getMeta({ baseId, tableIdOrTitle: relOpt.fk_related_model_id, disableError: true })
+        return
+      }
+
+      ownMeta = relMeta
+      nextCol = relMeta.columns?.find((c: ColumnType) => c.id === lkOpt.fk_lookup_column_id)
+    }
+  },
+  { immediate: true },
+)
+
+// A chain ending at a Link needs the Link's related table to resolve linkDisplayColumn
+watch(
+  lookupParams,
+  async (params) => {
+    if (!params || !parseProp(column.value?.meta)?.display_type) return
+
+    const target = resolveLookupLinkTarget(params)
+    if (!target?.relatedBaseId || getMetaByKey(target.relatedBaseId, target.relatedModelId)) return
+
+    await getMeta({ baseId: target.relatedBaseId, tableIdOrTitle: target.relatedModelId, disableError: true })
+  },
+  { immediate: true },
 )
 
 watch(
-  [lookupColumn, rowHeight],
+  [lookupColumn, rowHeight, isAttachmentLeafLookup],
   () => {
-    if (lookupColumn.value && !isAttachment(lookupColumn.value)) {
+    if (lookupColumn.value && !isAttachment(lookupColumn.value) && !isAttachmentLeafLookup.value) {
       providedHeightRef.value = 1
     } else {
       providedHeightRef.value = rowHeight.value
@@ -101,7 +254,7 @@ const arrValue = computed(() => {
     lookupColumn.value?.uidt === UITypes.Checkbox &&
     [RelationTypes.BELONGS_TO, RelationTypes.ONE_TO_ONE].includes(relationColumn.value?.colOptions?.type)
   ) {
-    const hasLink = !!(row && row.value?.row[relationColumn.value?.title])
+    const hasLink = !!row?.value?.row?.[relationColumn.value?.title]
 
     if (!cellValue.value && !hasLink) return []
 
@@ -112,7 +265,8 @@ const arrValue = computed(() => {
 
   // if lookup column is Attachment and relation type is Belongs/OneToOne to wrap the value in an array
   // since the attachment component expects an array or JSON string array
-  if (lookupColumn.value?.uidt === UITypes.Attachment) {
+  // (also handles nested lookups whose leaf is an Attachment)
+  if (lookupColumn.value?.uidt === UITypes.Attachment || isAttachmentLeafLookup.value) {
     if ([RelationTypes.BELONGS_TO, RelationTypes.ONE_TO_ONE].includes(relationColumn.value?.colOptions?.type)) {
       return ncIsArray(cellValue.value) ? cellValue.value : [cellValue.value]
     }
@@ -147,7 +301,37 @@ const arrValue = computed(() => {
 
 provide(MetaInj, lookupTableMeta)
 
+// Resolved download context for attachment lookups. MetaInj below is swapped to
+// the related table, so the nested attachment cell can no longer address the
+// attachment via its own (model, row). Expose the parent table's modelId, the
+// parent row's pk and the lookup columnId so the attachment cell downloads via
+// the parent row's lookup column (which the user is authorised to read).
+// See https://github.com/nocodb/nocodb/issues — lookup attachment download.
+const lookupAttachmentDownloadCtx = computed(() => {
+  const modelId = parentMeta.value?.id
+  const columnId = column.value?.id
+  if (!modelId || !columnId) return null
+
+  const rowId = extractPkFromRow(row?.value?.row, (parentMeta.value?.columns as ColumnType[]) || [])
+  if (rowId === null || rowId === undefined || rowId === '') return null
+
+  return {
+    workspaceId: parentMeta.value?.fk_workspace_id,
+    baseId: parentMeta.value?.base_id,
+    modelId,
+    columnId,
+    rowId: String(rowId),
+  }
+})
+
+provide(LookupAttachmentDownloadInj, lookupAttachmentDownloadCtx)
+
 provide(IsUnderLookupInj, ref(true))
+
+provide(LookupColumnInj, column)
+
+// Only the dropdown's chips open their record (LookupChipScope), not nested lookups' cells.
+provide(LookupChipOpensRecordInj, ref(false))
 
 provide(CellUrlDisableOverlayInj, ref(true))
 
@@ -177,10 +361,24 @@ const isSearchable = computed(() => {
   return searchableUITypes.includes(lookupColumn.value.uidt! as UITypes)
 })
 
+// Number of values the dropdown would show. arrValue counts related records, but a
+// multi-value leaf (User family / MultiSelect) packs several comma-joined values into
+// one element — so a single linked record with multiple values must still open the
+// dropdown.
+const dropdownValueCount = computed(() => {
+  if (!isMultiValueLeafLookup.value) return arrValue.value.length
+
+  return arrValue.value.reduce((count, v) => {
+    if (v === null || v === undefined) return count
+    if (ncIsArray(v)) return count + v.length
+    if (ncIsString(v)) return count + v.split(',').filter((val) => val.trim()).length
+    return count + 1
+  }, 0)
+})
+
 const disableDropdown = computed(() => {
   if (!lookupColumn.value) return true
-  if (arrValue.value.length < 2) return true
-  return false
+  return dropdownValueCount.value < 2
 })
 
 const filteredArrValues = computed(() => {
@@ -192,6 +390,11 @@ const filteredArrValues = computed(() => {
 const dropdownVisible = ref(false)
 
 const triggerRef = ref<HTMLDivElement | null>(null)
+
+const { width: triggerWidth } = useElementSize(triggerRef)
+
+// Dropdown matches the cell (column or form field) width, never narrower than 300px.
+const dropdownWidth = computed(() => Math.max(300, Math.round(triggerWidth.value)))
 
 const randomClass = `lookup-${Math.floor(Math.random() * 99999)}`
 
@@ -236,12 +439,15 @@ onMounted(() => {
 onUnmounted(() => {
   onDivDataCellEventHook?.off(toggleDropdown)
   cellClickHook?.off(toggleDropdown)
+  cellEventHook?.off(onCellEvent)
 })
 
 watch(dropdownVisible, (val) => {
   setTimeout(() => {
     if (val && dropdownOverlayRef.value) {
-      dropdownOverlayRef.value?.querySelector<HTMLInputElement>('.lookup-search-input input')?.focus()
+      if (!isMobileMode.value) {
+        dropdownOverlayRef.value?.querySelector<HTMLInputElement>('.lookup-search-input input')?.focus()
+      }
 
       if (dropdownOverlayRef.value.clientHeight) {
         dropdownInitialHeight.value = dropdownOverlayRef.value.clientHeight
@@ -277,7 +483,7 @@ const smartsheetCellClass = computed(() => {
 })
 
 const cellHeight = computed(() =>
-  isGroupByLabel.value || (lookupColumn.value && isAttachment(lookupColumn.value))
+  isGroupByLabel.value || (lookupColumn.value && (isAttachment(lookupColumn.value) || isAttachmentLeafLookup.value))
     ? undefined
     : rowHeight.value
     ? `${rowHeight.value === 1 ? rowHeightInPx['1'] - 4 : rowHeightInPx[`${rowHeight.value}`] - (isGrid.value ? 17 : 0)}px`
@@ -291,8 +497,47 @@ const handleCloseDropdown = (e: MouseEvent) => {
   }
 }
 
+// A linked-record chip that opens its record (expanded form / detail sheet) closes the
+// dropdown, else it stays on top of what opened. Capture phase: the chip stops propagation.
+function closeOnRecordChipClick(e: MouseEvent) {
+  if ((e.target as HTMLElement | null)?.closest('.chip.cursor-pointer')) dropdownVisible.value = false
+}
+
+// bt/oo lookups render one cell per value; mm/hm render one cell for the whole array.
+const isSingleRecordLinkLookup = computed(() => {
+  const col = lookupColumn.value
+  if (col?.uidt !== UITypes.LinkToAnotherRecord) return false
+
+  return (
+    isBtLikeV2Junction(col) ||
+    (!isMMOrMMLike(col) &&
+      [RelationTypes.BELONGS_TO, RelationTypes.ONE_TO_ONE].includes(
+        (col.colOptions as LinkToAnotherRecordType)?.type as RelationTypes,
+      ))
+  )
+})
+
 const badgedVirtualColumns = [UITypes.Rollup, UITypes.Formula]
 const isBadgedVirtualColumn = computed(() => badgedVirtualColumns.includes(lookupColumn.value?.uidt as UITypes))
+
+// Detect formula URL lookups:
+// 1. Formula using URL() function — value contains URI::() pattern (detected via replaceUrlsWithLink)
+// 2. Formula referencing a URL field like {URL} — parsed_tree.referencedColumn.uidt is URL
+const isFormulaUrlLookup = computed(() => {
+  if (lookupColumn.value?.uidt !== UITypes.Formula) return false
+
+  const colOptions = lookupColumn.value?.colOptions as Record<string, any>
+
+  // Case 2: formula references a URL column (e.g. {URL_field})
+  if (colOptions?.parsed_tree?.referencedColumn?.uidt === UITypes.URL) return true
+
+  // Case 1: formula uses URL() function — values contain URI::() pattern
+  if (colOptions?.parsed_tree?.dataType === FormulaDataTypes.STRING) {
+    return arrValue.value.some((v: any) => ncIsString(v) && typeof replaceUrlsWithLink(v) === 'string')
+  }
+
+  return false
+})
 
 const extensionConfig = inject(ExtensionConfigInj, ref({ isPageDesignerPreviewPanel: false }))
 const { getPossibleAttachmentSrc } = useAttachment()
@@ -305,6 +550,14 @@ const attachmentUrl = computed(() => getPossibleAttachmentSrc(arrValue.value[0])
     :src="attachmentUrl"
     class="object-contain h-full w-full"
   />
+  <div v-else-if="column && column.colOptions && column.colOptions.error" class="nc-cell-field">
+    <NcTooltip placement="bottom" class="text-nc-content-orange-dark">
+      <template #title>
+        <span class="font-bold">{{ column.colOptions.error }}</span>
+      </template>
+      <span>{{ $t('labels.errorShort') }}</span>
+    </NcTooltip>
+  </div>
   <NcDropdown
     v-else
     :disabled="disableDropdown"
@@ -326,21 +579,27 @@ const attachmentUrl = computed(() => getPossibleAttachmentSrc(arrValue.value[0])
         class="h-full w-full overflow-hidden"
         :class="{
           'nc-cell-lookup-scroll': rowHeight === 1,
-          'flex gap-1': !(lookupColumn && isAttachment(lookupColumn) && arrValue[0] && ncIsObject(arrValue[0])),
+          'flex gap-1': !(
+            lookupColumn &&
+            (isAttachment(lookupColumn) || isAttachmentLeafLookup) &&
+            arrValue[0] &&
+            ncIsObject(arrValue[0])
+          ),
         }"
         @click="handleCloseDropdown"
       >
         <template v-if="lookupColumn">
+          <!-- Nested lookup whose leaf is an Attachment — render as a single strip -->
+          <div v-if="isAttachmentLeafLookup && arrValue[0] && ncIsObject(arrValue[0])">
+            <LazySmartsheetCell :model-value="arrValue" :column="lookupLeafColumn" :edit-enabled="false" :read-only="true" />
+          </div>
           <!-- Render virtual cell -->
-          <div v-if="isVirtualCol(lookupColumn) && !isBadgedVirtualColumn" class="flex h-full virtual-lookup-cells">
+          <div
+            v-else-if="isVirtualCol(lookupColumn) && !isBadgedVirtualColumn && !hasDisplayOverride"
+            class="flex h-full virtual-lookup-cells"
+          >
             <!-- If non-belongs-to and non-one-to-one LTAR column then pass the array value, else iterate and render -->
-            <template
-              v-if="
-                lookupColumn.uidt !== UITypes.LinkToAnotherRecord ||
-                (lookupColumn.uidt === UITypes.LinkToAnotherRecord &&
-                  [RelationTypes.BELONGS_TO, RelationTypes.ONE_TO_ONE].includes(lookupColumn.colOptions.type))
-              "
-            >
+            <template v-if="lookupColumn.uidt !== UITypes.LinkToAnotherRecord || isSingleRecordLinkLookup">
               <LazySmartsheetVirtualCell
                 v-for="(v, i) of arrValue"
                 :key="i"
@@ -389,7 +648,7 @@ const attachmentUrl = computed(() => getPossibleAttachmentSrc(arrValue.value[0])
                     class="flex-none"
                     :class="{
                       'bg-nc-bg-default rounded-full': !isAttachment(lookupColumn),
-                      'border-gray-200 rounded border-1 max-w-full': ![
+                      'border-nc-border-gray-medium rounded border-1 max-w-full': ![
                         UITypes.Attachment,
                         UITypes.MultiSelect,
                         UITypes.SingleSelect,
@@ -400,13 +659,22 @@ const attachmentUrl = computed(() => getPossibleAttachmentSrc(arrValue.value[0])
                       'min-h-0 min-w-0': isAttachment(lookupColumn),
                     }"
                   >
+                    <LazySmartsheetCell
+                      v-if="hasDisplayOverride"
+                      :model-value="linkDisplayColumn ? getLinkRecordDisplayValue(v, linkDisplayColumn) : v"
+                      :column="effectiveLookupColumn"
+                      :edit-enabled="false"
+                      :virtual="true"
+                      :read-only="true"
+                      :class="smartsheetCellClass"
+                    />
                     <LazySmartsheetVirtualCell
-                      v-if="lookupColumn.uidt === UITypes.Rollup"
+                      v-else-if="lookupColumn.uidt === UITypes.Rollup || isFormulaUrlLookup"
                       :edit-enabled="false"
                       :read-only="true"
                       :model-value="v"
                       :column="lookupColumn"
-                      class="px-2"
+                      :class="isFormulaUrlLookup ? 'px-2 nc-formula-url-lookup' : 'px-2'"
                     />
                     <LazySmartsheetCell
                       v-else
@@ -435,9 +703,10 @@ const attachmentUrl = computed(() => getPossibleAttachmentSrc(arrValue.value[0])
       <div
         v-if="lookupColumn"
         ref="dropdownOverlayRef"
-        class="w-[300px] max-h-[320px] flex flex-col rounded-sm lookup-dropdown outline-none"
+        class="max-w-[90vw] max-h-[320px] flex flex-col rounded-sm lookup-dropdown outline-none"
         :class="[randomClass]"
         :style="{
+          width: `${dropdownWidth}px`,
           minHeight: dropdownInitialHeight ? `${dropdownInitialHeight}px` : undefined,
         }"
         tabindex="0"
@@ -448,7 +717,7 @@ const attachmentUrl = computed(() => getPossibleAttachmentSrc(arrValue.value[0])
             <GeneralIcon icon="search" class="text-nc-content-gray-muted" />
           </template>
         </a-input>
-        <div class="flex flex-wrap gap-2 items-start overflow-y-auto px-3 py-2">
+        <div class="flex flex-wrap gap-2 items-start overflow-y-auto px-3 py-2" @click.capture="closeOnRecordChipClick">
           <div v-if="search && !filteredArrValues.length" class="px-2 text-gray-500 flex flex-col items-center gap-6 text-center">
             <img
               src="~assets/img/placeholder/no-search-result-found.png"
@@ -458,15 +727,19 @@ const attachmentUrl = computed(() => getPossibleAttachmentSrc(arrValue.value[0])
 
             {{ $t('title.noResultsMatchedYourSearch') }}
           </div>
-          <template v-else-if="isVirtualCol(lookupColumn) && !isBadgedVirtualColumn">
+          <div
+            v-else-if="isAttachmentLeafLookup && arrValue[0] && ncIsObject(arrValue[0])"
+            class="nc-lookup-attachment-wrapper"
+            @click="handleCloseDropdown"
+          >
+            <LazySmartsheetCell :model-value="arrValue" :column="lookupLeafColumn" :edit-enabled="false" :read-only="true" />
+          </div>
+          <VirtualCellComponentsLookupChipScope
+            v-else-if="isVirtualCol(lookupColumn) && !isBadgedVirtualColumn && !hasDisplayOverride"
+            :unclamp-row-height="lookupColumn.uidt === UITypes.LinkToAnotherRecord && !isSingleRecordLinkLookup"
+          >
             <!-- If non-belongs-to and non-one-to-one LTAR column then pass the array value, else iterate and render -->
-            <template
-              v-if="
-                lookupColumn.uidt !== UITypes.LinkToAnotherRecord ||
-                (lookupColumn.uidt === UITypes.LinkToAnotherRecord &&
-                  [RelationTypes.BELONGS_TO, RelationTypes.ONE_TO_ONE].includes(lookupColumn.colOptions.type))
-              "
-            >
+            <template v-if="lookupColumn.uidt !== UITypes.LinkToAnotherRecord || isSingleRecordLinkLookup">
               <LazySmartsheetVirtualCell
                 v-for="(v, i) of filteredArrValues"
                 :key="i"
@@ -476,7 +749,15 @@ const attachmentUrl = computed(() => getPossibleAttachmentSrc(arrValue.value[0])
                 :read-only="true"
               />
             </template>
-          </template>
+
+            <LazySmartsheetVirtualCell
+              v-else
+              :edit-enabled="false"
+              :read-only="true"
+              :model-value="filteredArrValues"
+              :column="lookupColumn"
+            />
+          </VirtualCellComponentsLookupChipScope>
           <template v-else>
             <div
               v-if="isAttachment(lookupColumn) && arrValue[0] && ncIsObject(arrValue[0])"
@@ -493,7 +774,7 @@ const attachmentUrl = computed(() => getPossibleAttachmentSrc(arrValue.value[0])
                 class="flex-none"
                 :class="{
                   'bg-nc-bg-default rounded-full': !isAttachment(lookupColumn),
-                  'border-gray-200 rounded border-1 max-w-full': ![
+                  'border-nc-border-gray-medium rounded border-1 max-w-full': ![
                     UITypes.Attachment,
                     UITypes.MultiSelect,
                     UITypes.SingleSelect,
@@ -505,13 +786,22 @@ const attachmentUrl = computed(() => getPossibleAttachmentSrc(arrValue.value[0])
                 }"
                 @click="handleCloseDropdown"
               >
+                <LazySmartsheetCell
+                  v-if="hasDisplayOverride"
+                  :model-value="linkDisplayColumn ? getLinkRecordDisplayValue(v, linkDisplayColumn) : v"
+                  :column="effectiveLookupColumn"
+                  :edit-enabled="false"
+                  :virtual="true"
+                  :read-only="true"
+                  :class="smartsheetCellClass"
+                />
                 <LazySmartsheetVirtualCell
-                  v-if="lookupColumn.uidt === UITypes.Rollup"
+                  v-else-if="lookupColumn.uidt === UITypes.Rollup || isFormulaUrlLookup"
                   :edit-enabled="false"
                   :read-only="true"
                   :model-value="v"
                   :column="lookupColumn"
-                  class="px-2"
+                  :class="isFormulaUrlLookup ? 'px-2 nc-formula-url-lookup' : 'px-2'"
                 />
                 <LazySmartsheetCell
                   v-else
@@ -540,11 +830,16 @@ const attachmentUrl = computed(() => getPossibleAttachmentSrc(arrValue.value[0])
 
 .nc-cell-lookup-scroll:hover {
   &::-webkit-scrollbar-thumb {
-    @apply bg-gray-200;
+    @apply bg-nc-bg-gray-medium;
   }
 }
 .nc-lookup-cell .nc-text-area-clamped-text {
   @apply !mr-1;
+}
+
+.nc-formula-url-lookup .nc-cell-field,
+.nc-formula-url-lookup .nc-cell-field-link {
+  @apply !py-0;
 }
 
 .nc-lookup-cell {

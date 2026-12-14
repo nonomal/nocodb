@@ -37,6 +37,8 @@ const availableModels = ref<{ value: string; label: string }[]>([])
 
 const isLoadingAvailableModels = ref<boolean>(false)
 
+const isGlobalIntegration = computed(() => !!vFkIntegrationId.value?.startsWith('global_'))
+
 const onIntegrationChange = async (newFkINtegrationId?: string) => {
   if (!vFkIntegrationId.value && !newFkINtegrationId) return
 
@@ -48,6 +50,11 @@ const onIntegrationChange = async (newFkINtegrationId?: string) => {
 
   if (lastIntegrationId.value !== newFkINtegrationId) {
     vModel.value = undefined
+  }
+
+  if (newFkINtegrationId?.startsWith('global_')) {
+    vModel.value = undefined
+    return
   }
 
   isLoadingAvailableModels.value = true
@@ -87,13 +94,13 @@ onMounted(async () => {
 <template>
   <NcDropdown v-model:visible="isDropdownOpen" :trigger="['click']" placement="bottomRight" overlay-class-name="overflow-hidden">
     <slot>
-      <GeneralIcon icon="ncSettings" class="text-gray-500 cursor-pointer" />
+      <GeneralIcon icon="ncSettings" class="text-nc-content-gray-muted cursor-pointer" />
     </slot>
 
     <template #overlay>
       <div class="flex flex-col w-[320px] overflow-hidden">
-        <div class="flex items-center justify-between w-full p-3 bg-purple-50">
-          <span class="text-sm font-bold text-nc-content-gray">Settings</span>
+        <div class="flex items-center justify-between w-full p-3 bg-nc-bg-purple-light">
+          <span class="text-sm font-bold text-nc-content-gray">{{ $t('labels.settings') }}</span>
           <!-- Todo: add docs link  -->
           <a
             target="_blank"
@@ -105,13 +112,13 @@ onMounted(async () => {
         <div class="flex flex-col p-3 text-sm gap-3">
           <!-- Integration Select -->
           <div class="flex items-center gap-2">
-            <span class="text-nc-content-gray w-2/6">Integration</span>
+            <span class="text-nc-content-gray w-2/6">{{ $t('general.integration') }}</span>
             <div v-if="showTooltip" class="w-1/6 flex justify-end">
               <NcTooltip placement="top">
                 <template #title>
-                  <span>Integration to use for this operation</span>
+                  <span>{{ $t('tooltip.aiIntegrationForOperation') }}</span>
                 </template>
-                <GeneralIcon icon="info" class="text-sm text-gray-500" />
+                <GeneralIcon icon="info" class="text-sm text-nc-content-gray-muted" />
               </NcTooltip>
             </div>
             <a-form-item class="flex-1 !my-0 min-w-0">
@@ -119,7 +126,7 @@ onMounted(async () => {
                 v-model:value="vFkIntegrationId"
                 class="w-full nc-select-shadow nc-ai-input"
                 size="middle"
-                placeholder="- select integration -"
+                :placeholder="$t('placeholder.aiSelectIntegration')"
                 @change="onIntegrationChange"
               >
                 <a-select-option v-for="integration in aiIntegrations" :key="integration.id" :value="integration.id">
@@ -143,14 +150,20 @@ onMounted(async () => {
             </a-form-item>
           </div>
           <!-- Model Select -->
-          <div class="flex items-center gap-2">
-            <span class="text-nc-content-gray w-2/6">Model</span>
+          <div v-if="isGlobalIntegration" class="flex items-center gap-2">
+            <span class="text-nc-content-gray w-2/6">{{ $t('labels.model') }}</span>
+            <span class="flex-1 text-nc-content-gray-muted nc-ai-model-auto-note">
+              {{ $t('labels.aiModelAutoSelected') }}
+            </span>
+          </div>
+          <div v-else class="flex items-center gap-2">
+            <span class="text-nc-content-gray w-2/6">{{ $t('labels.model') }}</span>
             <div v-if="showTooltip" class="w-1/6 flex justify-end">
               <NcTooltip placement="top">
                 <template #title>
-                  <span>Model to use for this operation</span>
+                  <span>{{ $t('tooltip.aiModelForOperation') }}</span>
                 </template>
-                <GeneralIcon icon="info" class="text-sm text-gray-500" />
+                <GeneralIcon icon="info" class="text-sm text-nc-content-gray-muted" />
               </NcTooltip>
             </div>
 
@@ -159,7 +172,7 @@ onMounted(async () => {
                 v-model:value="vModel"
                 class="w-full nc-select-shadow nc-ai-input"
                 size="middle"
-                placeholder="- select model -"
+                :placeholder="$t('placeholder.aiSelectModel')"
                 :disabled="!vFkIntegrationId || availableModels.length === 0"
                 :loading="isLoadingAvailableModels"
               >
@@ -190,7 +203,7 @@ onMounted(async () => {
                 <template #title>
                   <span>Randomness of the response</span>
                 </template>
-                <GeneralIcon icon="info" class="text-sm text-gray-500" />
+                <GeneralIcon icon="info" class="text-sm text-nc-content-gray-muted" />
               </NcTooltip>
             </div>
             <div class="flex-1">

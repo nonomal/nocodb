@@ -7,6 +7,7 @@ import { AppHooksService } from '~/services/app-hooks/app-hooks.service';
 import { NcError } from '~/helpers/catchError';
 import { validatePayload } from '~/helpers';
 import { ApiToken } from '~/models';
+import { withParsedIpAllowlist } from '~/helpers/ipAllowlist';
 
 @Injectable()
 export class ApiTokensService {
@@ -16,18 +17,18 @@ export class ApiTokensService {
     // Check if user logged in via SSO
     const ssoClientId = (param.req.user as any)?.extra?.sso_client_id;
 
-    if (ssoClientId) {
-      // User logged in via SSO - show both SSO and normal tokens
-      return await ApiToken.list(param.userId);
-    } else {
-      // User logged in normally - only show non-SSO tokens
-      return await ApiToken.listForNonSsoUser(param.userId);
-    }
+    // SSO sessions see SSO and normal tokens; others only non-SSO tokens.
+    const tokens = ssoClientId
+      ? await ApiToken.list(param.userId)
+      : await ApiToken.listForNonSsoUser(param.userId);
+
+    return withParsedIpAllowlist(tokens);
   }
   async apiTokenCreate(param: {
     userId: string;
     tokenBody: ApiTokenReqType;
     req: NcRequest;
+    baseId?: string;
   }) {
     validatePayload(
       'swagger.json#/components/schemas/ApiTokenReq',
@@ -37,10 +38,14 @@ export class ApiTokensService {
     // Get SSO client ID if user logged in via SSO
     const ssoClientId = (param.req.user as any)?.extra?.sso_client_id;
 
+    param.tokenBody.description = param.tokenBody.description?.trim();
     const token = await ApiToken.insert({
       ...param.tokenBody,
       fk_user_id: param.userId,
       fk_sso_client_id: ssoClientId || null,
+      // Confine the token to the base it was created under. Account-wide
+      // creation (org-tokens.controller) leaves this undefined → null.
+      base_id: param.baseId ?? null,
     });
 
     this.appHooksService.emit(AppEvents.API_TOKEN_CREATE, {
@@ -55,6 +60,9 @@ export class ApiTokensService {
 
   async apiTokenDelete(param: { tokenId: string; user: User; req: NcRequest }) {
     const apiToken = await ApiToken.get(param.tokenId);
+    if (!apiToken) {
+      NcError.notFound('Token not found');
+    }
     if (
       !extractRolesObj(param.user.roles)[OrgUserRoles.SUPER_ADMIN] &&
       apiToken.fk_user_id !== param.user.id

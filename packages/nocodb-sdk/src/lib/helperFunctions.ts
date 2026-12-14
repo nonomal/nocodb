@@ -1,6 +1,6 @@
-import UITypes, { isLinksOrLTAR, isNumericCol } from './UITypes';
+import UITypes, { isLinksOrLTAR, isNumericCol, isVirtualCol } from './UITypes';
 import { RelationTypes, RolesObj, RolesType } from './globals';
-import { ClientType } from './enums';
+import { ClientType, IntegrationCategoryType } from './enums';
 import {
   ColumnType,
   FormulaType,
@@ -8,6 +8,11 @@ import {
   LinkToAnotherRecordType,
 } from './Api';
 import { FormulaDataTypes } from './formula/enums';
+import {
+  getRollupResultUidt,
+  isRollupColOptions,
+  isRollupFormula,
+} from './formula/rollupFormula';
 import { ncIsNull, ncIsUndefined } from '~/lib/is';
 
 // import {RelationTypes} from "./globals";
@@ -33,7 +38,7 @@ const isSystemColumn = (col): boolean =>
 const isSelfReferencingTableColumn = (col): boolean => {
   return (
     col &&
-    (col.uidt === UITypes.Links || col.uidt === UITypes.LinkToAnotherRecord) &&
+    isLinksOrLTAR(col) &&
     (col?.fk_model_id || col?.colOptions?.fk_model_id) &&
     col?.colOptions?.fk_related_model_id &&
     (col?.fk_model_id || col?.colOptions?.fk_model_id) ===
@@ -64,13 +69,21 @@ const stringifyRolesObj = (roles?: RolesObj | null): string => {
   return rolesArr.join(',');
 };
 const getAvailableRollupForColumn = (column: ColumnType) => {
-  if ([UITypes.Formula].includes(column.uidt as UITypes)) {
+  // a formula rollup aggregates as its result type, like a formula
+  const isFormulaRollup =
+    column.uidt === UITypes.Rollup &&
+    isRollupColOptions(column.colOptions) &&
+    isRollupFormula(column.colOptions);
+  if (isFormulaRollup || column.uidt === UITypes.Formula) {
     return getAvailableRollupForFormulaType(
-      (column.colOptions as FormulaType as any).parsed_tree?.dataType ??
+      (column.colOptions as FormulaType as any)?.parsed_tree?.dataType ??
         FormulaDataTypes.UNKNOWN
     );
   } else {
-    return getAvailableRollupForUiType(column.uidt);
+    // a min/max date rollup aggregates as a date
+    return getAvailableRollupForUiType(
+      getRollupResultUidt(column) ?? column.uidt
+    );
   }
 };
 const getAvailableRollupForUiType = (type: string) => {
@@ -84,13 +97,14 @@ const getAvailableRollupForUiType = (type: string) => {
       UITypes.LastModifiedTime,
     ].includes(type as UITypes)
   ) {
-    return ['count', 'min', 'max', 'countDistinct'];
+    return ['count', 'countAll', 'min', 'max', 'countDistinct'];
   }
   if (isNumericCol(type as UITypes)) {
     // Number, Currency, Percent, Duration, Rating, Decimal
     return [
       'sum',
       'count',
+      'countAll',
       'min',
       'max',
       'avg',
@@ -111,20 +125,21 @@ const getAvailableRollupForUiType = (type: string) => {
       UITypes.JSON,
     ].includes(type as UITypes)
   ) {
-    return ['count', 'countDistinct'];
+    return ['count', 'countAll', 'countDistinct'];
   }
   if ([UITypes.Checkbox].includes(type as UITypes)) {
-    return ['count', 'sum'];
+    return ['count', 'countAll', 'sum'];
   }
   if ([UITypes.Attachment].includes(type as UITypes)) {
     return [];
   }
   if ([UITypes.SingleSelect, UITypes.MultiSelect].includes(type as UITypes)) {
-    return ['count', 'countDistinct'];
+    return ['count', 'countAll', 'countDistinct'];
   }
   return [
     'sum',
     'count',
+    'countAll',
     'min',
     'max',
     'avg',
@@ -138,12 +153,13 @@ const getAvailableRollupForFormulaType = (type: FormulaDataTypes) => {
   switch (type) {
     case FormulaDataTypes.DATE:
     case FormulaDataTypes.INTERVAL: {
-      return ['count', 'min', 'max', 'countDistinct'];
+      return ['count', 'countAll', 'min', 'max', 'countDistinct'];
     }
     case FormulaDataTypes.NUMERIC: {
       return [
         'sum',
         'count',
+        'countAll',
         'min',
         'max',
         'avg',
@@ -153,16 +169,104 @@ const getAvailableRollupForFormulaType = (type: FormulaDataTypes) => {
       ];
     }
     case FormulaDataTypes.BOOLEAN: {
-      return ['count', 'sum'];
+      return ['count', 'countAll', 'sum'];
     }
     case FormulaDataTypes.STRING: {
-      return ['count', 'countDistinct'];
+      return ['count', 'countAll', 'countDistinct'];
     }
     case FormulaDataTypes.UNKNOWN:
     default: {
-      return ['count'];
+      return ['count', 'countAll'];
     }
   }
+};
+
+/**
+ * Whether a column in the linked table can be the target of a Rollup.
+ * The listed virtual types are the ones `genRollupSelectv2` lowers to a
+ * correlated subquery; every other virtual type has no column to aggregate,
+ * so rolling it up emits broken SQL.
+ */
+const isRollupAggregatableColumn = (
+  col: UITypes | { uidt: UITypes | string }
+) => {
+  const uidt = (typeof col === 'object' ? col?.uidt : col) as UITypes;
+  return (
+    !isVirtualCol(uidt) ||
+    [
+      UITypes.Formula,
+      UITypes.Rollup,
+      UITypes.CreatedTime,
+      UITypes.CreatedBy,
+      UITypes.LastModifiedTime,
+      UITypes.LastModifiedBy,
+    ].includes(uidt)
+  );
+};
+
+/**
+ * Whether a field of the linked table can be what a rollup formula's `values`
+ * reads. Beyond the aggregatable fields: Links (each record's link count) and
+ * Lookup / LinkToAnotherRecord, whose values are flattened across the next link.
+ */
+const isRollupFormulaTargetColumn = (
+  col: UITypes | { uidt: UITypes | string }
+) => {
+  const uidt = typeof col === 'object' ? col?.uidt : col;
+  return (
+    isRollupAggregatableColumn(col) ||
+    uidt === UITypes.Links ||
+    uidt === UITypes.Lookup ||
+    uidt === UITypes.LinkToAnotherRecord
+  );
+};
+
+/** Rollup functions that always return integer values — no decimal precision needed */
+const integerRollupFunctions: string[] = ['count', 'countAll', 'countDistinct'];
+
+/** Rollup functions that preserve the source column type (integer in → integer out) */
+const integerPreservingRollupFunctions: string[] = [
+  'sum',
+  'min',
+  'max',
+  'sumDistinct',
+];
+
+/** Check if a column UIType stores integer values */
+const isIntegerUiType = (column: ColumnType) =>
+  [
+    UITypes.Number,
+    UITypes.ID,
+    UITypes.AutoNumber,
+    UITypes.Rating,
+    UITypes.Links,
+  ].includes(column.uidt as UITypes);
+
+/**
+ * Returns parsed rollup column meta with `precision` stripped when the
+ * source column type + rollup function combination doesn't support it.
+ * Prevents stale precision from old column configs affecting rendering.
+ */
+const getRollupColumnMeta = (
+  rollupMeta: any,
+  childUidt: UITypes,
+  rollupFunction: string
+) => {
+  const meta = parseProp(rollupMeta);
+
+  if (meta.precision != null) {
+    const isInteger =
+      integerRollupFunctions.includes(rollupFunction) ||
+      (isIntegerUiType({ uidt: childUidt } as ColumnType) &&
+        integerPreservingRollupFunctions.includes(rollupFunction));
+
+    if (isInteger) {
+      const { precision: _, ...rest } = meta;
+      return rest;
+    }
+  }
+
+  return meta;
 };
 
 const getRenderAsTextFunForUiType = (type: UITypes) => {
@@ -175,15 +279,17 @@ const getRenderAsTextFunForUiType = (type: UITypes) => {
       UITypes.CreatedTime,
       UITypes.LastModifiedTime,
       UITypes.Currency,
+      UITypes.Percent,
       UITypes.Duration,
     ].includes(type)
   ) {
-    return ['count', 'countDistinct'];
+    return ['count', 'countAll', 'countDistinct'];
   }
 
   return [
     'sum',
     'count',
+    'countAll',
     'avg',
     'min',
     'max',
@@ -247,6 +353,12 @@ export {
   getAvailableRollupForUiType,
   getAvailableRollupForFormulaType,
   getRenderAsTextFunForUiType,
+  isRollupAggregatableColumn,
+  isRollupFormulaTargetColumn,
+  integerRollupFunctions,
+  integerPreservingRollupFunctions,
+  isIntegerUiType,
+  getRollupColumnMeta,
   populateUniqueFileName,
   roundUpToPrecision,
 };
@@ -255,7 +367,6 @@ const testDataBaseNames = {
   [ClientType.MYSQL]: null,
   mysql: null,
   [ClientType.PG]: 'postgres',
-  oracledb: 'xe',
   [ClientType.SQLITE]: 'a.sqlite',
 };
 
@@ -263,7 +374,9 @@ export const getTestDatabaseName = (db: {
   client: ClientType;
   connection?: { database?: string };
 }) => {
-  if (db.client === ClientType.PG || db.client === ClientType.SNOWFLAKE)
+  if (
+    [ClientType.PG, ClientType.SNOWFLAKE, ClientType.ORACLE].includes(db.client)
+  )
     return db.connection?.database;
   return testDataBaseNames[db.client as keyof typeof testDataBaseNames];
 };
@@ -272,21 +385,54 @@ export const integrationCategoryNeedDefault = (category: IntegrationsType) => {
   return [IntegrationsType.Ai].includes(category);
 };
 
-export function parseProp(v: any): any {
+/**
+ * Per-environment config overrides are only meaningful for integrations whose
+ * config is a set of credentials that legitimately differs between production and
+ * staging/custom environments — i.e. Auth and AI integrations. Database sources,
+ * Sync connectors and workflow nodes do NOT support environments.
+ *
+ * Accepts either enum since the two share identical string values ('auth', 'ai');
+ * the runtime comparison is on those values.
+ */
+export const integrationSupportsEnvironments = (
+  category?: IntegrationsType | IntegrationCategoryType
+): boolean => {
+  return category === IntegrationsType.Auth || category === IntegrationsType.Ai;
+};
+
+/**
+ * Whether an integration can be switched to per-user credentials
+ * (`credential_mode: 'per_user'`). Two-level opt-in: only AUTH integrations
+ * qualify (the credential must BE a user identity at the provider), and the
+ * integration package must declare `allowsPerUserCredentials` on its manifest
+ * (effectively OAuth2 authorization-code providers only — API-key auth has no
+ * user identity). The instance-level oauth check (`config.type === 'oauth'`)
+ * is enforced server-side at mode-set time, not here.
+ */
+export const integrationSupportsPerUserCredentials = (
+  category?: IntegrationsType | IntegrationCategoryType,
+  manifest?: { allowsPerUserCredentials?: boolean }
+): boolean => {
+  return (
+    category === IntegrationsType.Auth && !!manifest?.allowsPerUserCredentials
+  );
+};
+
+export function parseProp(v: any, fallbackVal = {}): any {
   if (ncIsUndefined(v) || ncIsNull(v)) return {};
   try {
-    return typeof v === 'string' ? JSON.parse(v) ?? {} : v;
+    return typeof v === 'string' ? JSON.parse(v) ?? fallbackVal : v;
   } catch {
-    return {};
+    return fallbackVal;
   }
 }
 
-export function stringifyProp(v: any): string {
+export function stringifyProp(v: any, fallbackVal = '{}'): string {
   if (ncIsUndefined(v) || ncIsNull(v)) return '{}';
   try {
-    return typeof v === 'string' ? v : JSON.stringify(v) ?? '{}';
+    return typeof v === 'string' ? v : JSON.stringify(v) ?? fallbackVal;
   } catch {
-    return '{}';
+    return fallbackVal;
   }
 }
 
@@ -304,6 +450,19 @@ export function stringifyHelper(v: any): string {
   } catch {
     return v;
   }
+}
+
+/**
+ * An integer string past 2^53, normalized, else null. Such values are kept as
+ * text so a BIGINT keeps every digit.
+ */
+export function unsafeIntegerString(value: unknown): string | null {
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  if (!/^[+-]?\d+$/.test(trimmed) || Number.isSafeInteger(Number(trimmed))) {
+    return null;
+  }
+  return BigInt(trimmed).toString();
 }
 
 export function toSafeInteger(value: number) {

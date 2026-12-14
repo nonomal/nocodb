@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { PlanFeatureTypes, PlanTitles } from 'nocodb-sdk'
+import { PlanFeatureTypes } from 'nocodb-sdk'
 import {
   type BaseType,
   type LinkToAnotherRecordType,
@@ -27,7 +27,7 @@ const basesStore = useBases()
 
 const { createProject: _createProject, loadProjects } = basesStore
 
-const { openTable } = useTablesStore()
+const { openTable, loadProjectTables } = useTablesStore()
 
 const baseStore = useBase()
 
@@ -47,7 +47,11 @@ const { refreshCommandPalette } = useCommandPalette()
 
 const { workspacesList, activeWorkspace } = useWorkspace()
 
+const { appInfo } = useGlobal()
+
 const { getFeature } = useEeConfig()
+
+const isEeActive = computed(() => isEeUI && appInfo.value?.ee)
 
 // #region target base
 const wsDropdownOpen = ref(false)
@@ -56,12 +60,15 @@ const targetWorkspace = ref(activeWorkspace)
 const targetBase = ref(activeBase.value)
 
 const targetTableMeta = computedAsync(async () => {
-  return getMeta(props.table.id!)
+  return getMeta({ baseId: activeBase.value?.id, tableIdOrTitle: props.table.id! })
 })
 
 const canTargetOtherBase = computed(() => {
   if (!targetTableMeta.value || (targetTableMeta.value.columns?.length ?? 0) === 0) return false
-  return isEeUI && !targetTableMeta.value.columns?.some((col) => [UITypes.Links, UITypes.LinkToAnotherRecord].includes(col.uidt!))
+  return (
+    isEeActive.value &&
+    !targetTableMeta.value.columns?.some((col) => [UITypes.Links, UITypes.LinkToAnotherRecord].includes(col.uidt!))
+  )
 })
 
 const isTargetOtherWsSufficientPlan = computed(() => {
@@ -69,7 +76,7 @@ const isTargetOtherWsSufficientPlan = computed(() => {
 })
 
 const workspaceOptions = computed(() => {
-  if (!isEeUI || !activeWorkspace) return []
+  if (!isEeActive.value || !activeWorkspace) return []
   if (!isTargetOtherWsSufficientPlan.value) return [activeWorkspace]
 
   return workspacesList.filter((ws) =>
@@ -84,7 +91,7 @@ const isTargetOtherBaseSufficientPlan = computed(() => {
 const targetBases: Ref<BaseType[]> = ref([])
 
 const refreshTargetBases = async () => {
-  if (!isEeUI || !targetWorkspace.value) {
+  if (!isEeActive.value || !targetWorkspace.value) {
     targetBases.value = []
     return
   }
@@ -162,35 +169,58 @@ const _duplicate = async () => {
       }) => {
         if (data.status !== 'close') {
           if (data.status === JobStatus.COMPLETED) {
-            const sourceTable = await getMeta(props.table.id!)
-            if (sourceTable) {
-              for (const col of sourceTable.columns || []) {
-                if ([UITypes.Links, UITypes.LinkToAnotherRecord].includes(col.uidt as UITypes)) {
-                  if (col && col.colOptions) {
-                    const relatedTableId = (col.colOptions as LinkToAnotherRecordType)?.fk_related_model_id
-                    if (relatedTableId) {
-                      await getMeta(relatedTableId, true)
+            try {
+              const sourceTable = await getMeta({ baseId: activeBase.value?.id, tableIdOrTitle: props.table.id! })
+              if (sourceTable) {
+                for (const col of sourceTable.columns || []) {
+                  if ([UITypes.Links, UITypes.LinkToAnotherRecord].includes(col.uidt as UITypes)) {
+                    if (col && col.colOptions) {
+                      const relatedTableId = (col.colOptions as LinkToAnotherRecordType)?.fk_related_model_id
+                      const relatedBaseId = (col.colOptions as any)?.fk_related_base_id || activeBase.value?.id
+                      if (relatedTableId && relatedBaseId) {
+                        await getMeta({ baseId: relatedBaseId, tableIdOrTitle: relatedTableId, force: true })
+                      }
                     }
                   }
                 }
               }
+
+              if (!isContextDifferent) {
+                await loadTables()
+                refreshCommandPalette()
+                const newTable = tables.value.find((el) => el.id === data?.data?.result?.id)
+
+                openTable(newTable!)
+              } else {
+                // Load target base tables if target workspace is the same as active workspace
+                if (targetWorkspace.value?.id === activeWorkspace?.id) {
+                  await loadProjectTables(targetBase.value.id!, true)
+                  refreshCommandPalette()
+                }
+
+                // TODO: navigating to specified base?
+                message.success(t(`msg.success.tableDuplicatedInOtherBase`))
+              }
+            } catch (_e: any) {
+              // ignore
             }
-
-            if (!isContextDifferent) {
-              await loadTables()
-              refreshCommandPalette()
-              const newTable = tables.value.find((el) => el.id === data?.data?.result?.id)
-
-              openTable(newTable!)
-            } else {
-              // TODO: navigating to specified base?
-              message.success(t(`msg.success.tableDuplicatedInOtherBase`))
+            if (data.data?.result?.droppedAttachments) {
+              message.warning(t('msg.warning.attachmentsNotCopied', { count: data.data.result.droppedAttachments }))
+            }
+            if (data.data?.result?.skippedPersonalViews) {
+              message.warning(t('msg.warning.personalViewsNotCopied', { count: data.data.result.skippedPersonalViews }))
             }
             isLoading.value = false
             dialogShow.value = false
           } else if (data.status === JobStatus.FAILED) {
             message.error(t('msg.error.failedToDuplicateTable'))
-            await loadTables()
+
+            try {
+              await loadTables()
+            } catch (_e: any) {
+              // ignore
+            }
+
             isLoading.value = false
             dialogShow.value = false
           }
@@ -277,7 +307,7 @@ onMounted(() => {
         </div>
       </div>
 
-      <div v-if="isEeUI" class="mb-5">
+      <div v-if="isEeActive" class="mb-5">
         <NcDivider divider-class="!my-5" />
 
         <div v-if="isTargetOtherWsSufficientPlan" class="text-nc-content-gray font-medium leading-5 mb-2">
@@ -285,7 +315,7 @@ onMounted(() => {
           <div class="flex items-center content-center gap-2">
             <NcTooltip :disabled="canTargetOtherBase" class="mt-2 flex-1">
               <template v-if="!canTargetOtherBase" #title>
-                <span> This table contains linked records that reference data in the current base. </span>
+                <span> {{ $t('msg.info.duplicateTableLinkedRecords') }} </span>
               </template>
               <NcListDropdown v-model:is-open="wsDropdownOpen" :disabled="!canTargetOtherBase" default-slot-wrapper-class="gap-2">
                 <GeneralWorkspaceIcon size="small" :workspace="targetWorkspace!" />
@@ -346,13 +376,8 @@ onMounted(() => {
             <LazyPaymentUpgradeBadge
               class="mt-2"
               :feature="PlanFeatureTypes.FEATURE_DUPLICATE_TABLE_TO_OTHER_WS"
-              :plan-title="PlanTitles.ENTERPRISE"
               :content="$t('upgrade.upgradeToDuplicateTableToOtherWs')"
-              :on-click-callback="
-                () => {
-                  dialogShow = false
-                }
-              "
+              :on-click-callback="() => (dialogShow = false)"
             />
           </div>
         </div>
@@ -364,7 +389,7 @@ onMounted(() => {
             <NcTooltip :disabled="canTargetOtherBase && isTargetOtherBaseSufficientPlan" class="mt-2 flex-1">
               <template v-if="!canTargetOtherBase || !isTargetOtherBaseSufficientPlan" #title>
                 <span v-if="!canTargetOtherBase">
-                  This table contains linked records that reference data in the current base.
+                  {{ $t('msg.info.duplicateTableLinkedRecords') }}
                 </span>
                 <span v-if="!isTargetOtherBaseSufficientPlan">
                   {{ $t('upgrade.upgradeToDuplicateTableToOtherBase') }}
@@ -377,7 +402,15 @@ onMounted(() => {
               >
                 <template v-if="!!targetBase">
                   <div class="flex-1 capitalize truncate flex gap-1">
-                    <GeneralProjectIcon :color="parseProp(targetBase?.meta ?? {}).iconColor" size="small" />
+                    <GeneralProjectIcon
+                      :color="parseProp(targetBase?.meta ?? {}).iconColor"
+                      :icon="parseProp(targetBase?.meta ?? {}).icon"
+                      :managed-app="{
+                        managed_app_master: targetBase?.managed_app_master,
+                        managed_app_id: targetBase?.managed_app_id,
+                      }"
+                      size="small"
+                    />
                     {{ targetBase?.title }}
                   </div>
                 </template>
@@ -422,7 +455,15 @@ onMounted(() => {
                     </template>
 
                     <template #listItemExtraLeft="{ option: optionItem }">
-                      <GeneralProjectIcon :color="parseProp(optionItem.meta).iconColor" size="small" />
+                      <GeneralProjectIcon
+                        :color="parseProp(optionItem.meta).iconColor"
+                        :icon="parseProp(optionItem.meta).icon"
+                        :managed-app="{
+                          managed_app_master: optionItem.managed_app_master,
+                          managed_app_id: optionItem.managed_app_id,
+                        }"
+                        size="small"
+                      />
                     </template>
                     <template #listItemExtraRight="{ option: optionItem }">
                       <div v-if="activeBase?.id === optionItem.id" class="text-nc-content-gray-muted leading-4.5 text-xs">
@@ -437,11 +478,7 @@ onMounted(() => {
               class="mt-2"
               :feature="PlanFeatureTypes.FEATURE_DUPLICATE_TABLE_TO_OTHER_BASE"
               :content="$t('upgrade.upgradeToDuplicateTableToOtherBase')"
-              :on-click-callback="
-                () => {
-                  dialogShow = false
-                }
-              "
+              :on-click-callback="() => (dialogShow = false)"
             />
           </div>
         </div>
@@ -452,7 +489,7 @@ onMounted(() => {
         $t('general.cancel')
       }}</NcButton>
       <NcButton key="submit" v-e="['a:table:duplicate']" type="primary" size="small" :loading="isLoading" @click="_duplicate">
-        Duplicate Table
+        {{ $t('labels.duplicateTable') }}
       </NcButton>
     </div>
   </GeneralModal>

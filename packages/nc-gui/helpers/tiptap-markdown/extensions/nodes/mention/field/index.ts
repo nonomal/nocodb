@@ -1,6 +1,7 @@
 import TipTapMention from '@tiptap/extension-mention'
 import type MarkdownIt from 'markdown-it'
 import regexp from 'markdown-it-regexp'
+import { encode } from 'html-entities'
 import type { UserType } from 'nocodb-sdk'
 
 // Todo: Update user mention to field mention
@@ -29,12 +30,16 @@ export const parseFieldMention = (
       className += ' nc-current-user'
     }
 
-    return `<span class="${className}" data-id='${JSON.stringify({
+    const dataId = JSON.stringify({
       id: bUser?.id,
       email: bUser?.email,
       name: bUser?.display_name ?? '',
       isSameUser: bUser?.id === currentUser?.id,
-    })}'  data-type="mention">${isReadonly ? '<span>@</span>' : '@'}${processedContent}</span>`
+    })
+
+    return `<span class="${className}" data-id="${encode(dataId)}" data-type="mention">${
+      isReadonly ? '<span>@</span>' : '@'
+    }${encode(processedContent ?? '')}</span>`
   })
 }
 
@@ -78,7 +83,9 @@ export const FieldMention = TipTapMention.extend({
         serialize(state: any, node: any) {
           const user = node.attrs.id
           if (user?.id) {
-            state.write(`@(${user.id}|${user.email ?? ''}|${user.name ?? ''})`)
+            const mention = `@(${user.id}|${user.email ?? ''}|${user.name ?? ''})`
+            // A bare pipe would end the table cell; markdown-it drops the `\` before the mention is parsed.
+            state.write(state.inTable ? mention.replace(/\|/g, '\\|') : mention)
           }
         },
         parse: {

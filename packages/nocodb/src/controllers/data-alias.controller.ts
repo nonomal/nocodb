@@ -11,8 +11,10 @@ import {
   Req,
   Res,
   UseGuards,
+  UseInterceptors,
 } from '@nestjs/common';
 import { Response } from 'express';
+import { QueryGuardInterceptor } from '~/interceptors/query-guard/query-guard.interceptor';
 import { GlobalGuard } from '~/guards/global/global.guard';
 import { parseHrtimeToMilliSeconds } from '~/helpers';
 import { Acl } from '~/middlewares/extract-ids/extract-ids.middleware';
@@ -22,6 +24,7 @@ import { TenantContext } from '~/decorators/tenant-context.decorator';
 import { NcContext, NcRequest } from '~/interface/config';
 
 @Controller()
+@UseInterceptors(QueryGuardInterceptor)
 @UseGuards(DataApiLimiterGuard, GlobalGuard)
 export class DataAliasController {
   constructor(private readonly datasService: DatasService) {}
@@ -44,6 +47,7 @@ export class DataAliasController {
     @Query('includeSortAndFilterColumns')
     includeSortAndFilterColumns: string,
   ) {
+    context.cache = true;
     const startTime = process.hrtime();
     const responseData = await this.datasService.dataList(context, {
       query: req.query,
@@ -54,6 +58,8 @@ export class DataAliasController {
       getHiddenColumns: getHiddenColumns === 'true',
       includeSortAndFilterColumns: includeSortAndFilterColumns === 'true',
       includeRowColorColumns: req.query.include_row_color === 'true',
+      includeButtonFilterColumns:
+        req.query.include_button_filter_columns === 'true',
     });
     const elapsedMilliSeconds = parseHrtimeToMilliSeconds(
       process.hrtime(startTime),
@@ -98,6 +104,7 @@ export class DataAliasController {
     @Param('tableName') tableName: string,
     @Param('viewName') viewName: string,
   ) {
+    context.cache = true;
     return await this.datasService.dataGroupBy(context, {
       query: req.query,
       baseName: baseName,
@@ -118,6 +125,7 @@ export class DataAliasController {
     @Param('tableName') tableName: string,
     @Param('viewName') viewName: string,
   ) {
+    context.cache = true;
     return await this.datasService.dataGroupByCount(context, {
       query: req.query,
       baseName: baseName,
@@ -139,6 +147,7 @@ export class DataAliasController {
     @Param('tableName') tableName: string,
     @Param('viewName') viewName: string,
   ) {
+    context.cache = true;
     const countResult = await this.datasService.dataCount(context, {
       query: req.query,
       baseName: baseName,
@@ -242,6 +251,7 @@ export class DataAliasController {
     @Query('opt') opt: string,
     @Query('getHiddenColumn') getHiddenColumn: string,
   ) {
+    context.cache = true;
     return await this.datasService.dataRead(context, {
       baseName: baseName,
       tableName: tableName,
@@ -267,6 +277,7 @@ export class DataAliasController {
     @Param('viewName') viewName: string,
     @Param('rowId') rowId: string,
   ) {
+    context.cache = true;
     const exists = await this.datasService.dataExist(context, {
       baseName: baseName,
       tableName: tableName,
@@ -294,6 +305,7 @@ export class DataAliasController {
     @Param('viewName') viewName: string,
     @Param('columnId') columnId: string,
   ) {
+    context.cache = true;
     const startTime = process.hrtime();
     const groupedData = await this.datasService.groupedDataList(context, {
       baseName: baseName,

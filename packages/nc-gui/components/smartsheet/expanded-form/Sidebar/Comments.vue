@@ -1,57 +1,271 @@
 <script setup lang="ts">
+import dayjs from 'dayjs'
 import tippy from 'tippy.js'
-import { ProjectRoles, WorkspaceRolesToProjectRoles } from 'nocodb-sdk'
-import type { CommentType, WorkspaceUserRoles } from 'nocodb-sdk'
+import type { ColumnType } from 'nocodb-sdk'
+import type { CommentThread, CommentTypeExtended } from '~/composables/useRowComments'
+import { commentDrafts } from '~/composables/useRowComments'
+import { threadComments } from '~/composables/useCommentThreadList'
 
-const { user, appInfo } = useGlobal()
+/**
+ * Copy URL builds a base-data deep link — hosts whose consumers have no data
+ * route (interface record sheets) hide it.
+ */
+const props = defineProps<{
+  hideCopyUrl?: boolean
+  hideRoleInfo?: boolean
+  /**
+   * Narrow the feed to a comment kind (the interface discussion panel's
+   * comment filters). When SET, resolved comments are hidden unless
+   * `showResolved` — classic mounts pass nothing and see everything.
+   */
+  commentFilter?: 'all' | 'record' | 'onAttachments' | 'withAttachments' | 'mentions' | 'unread'
+  /**
+   * Include resolved comments (the "Show resolved comments" toggle —
+   * offered for the all/record filters only; attachment filters stay
+   * open-comments-only).
+   */
+  showResolved?: boolean
+  /** Search box open — toggled by the host header's search icon. */
+  showSearch?: boolean
+  /** Show the record's field changes between the comments. */
+  showRevisions?: boolean
+  /** Cell comments: show only this field's threads; new threads are about it. */
+  fieldId?: string | null
+  /** Keeps an unsent comment under this key, so closing and reopening restores it. */
+  draftKey?: string
+}>()
 
-const { dashboardUrl } = useDashboard()
+const emits = defineEmits<{
+  (e: 'update:showSearch', value: boolean): void
+  (e: 'update:showResolved', value: boolean): void
+}>()
 
-const { isUIAllowed } = useRoles()
+const { user } = useGlobal()
 
-const { copy } = useCopy()
+const { t } = useI18n()
 
-const route = useRoute()
-
-const hasEditPermission = computed(() => isUIAllowed('commentEdit'))
-
-const { isExpandedFormCommentMode } = storeToRefs(useConfigStore())
-
-const basesStore = useBases()
-
-const { basesUser } = storeToRefs(basesStore)
+const { $e } = useNuxtApp()
 
 const meta = inject(MetaInj, ref())
 
+const { isExpandedFormCommentMode, expandedFormCommentFieldId } = storeToRefs(useConfigStore())
+
+// Hosted inside the attachment viewer — new comments tag the open image
+// (pin-less annotation) so they count toward its badge.
+const viewerCommentAnchor = inject(AttachmentViewerCommentAnchorInj, ref(null))
+
 const {
-  deleteComment,
-  resolveComment,
   isCommentsLoading,
   comments,
-  loadComments,
-  updateComment,
   saveComment: _saveComment,
-  primaryKey,
   parsedHtmlComments,
+  primaryKey,
+  commentsRowId,
+  threads,
+  isCommentExtrasEnabled,
+  isCommentUnread,
+  acknowledgeUnread,
+  commentFieldId,
 } = useRowCommentsOrThrow()
 
-const editCommentValue = ref<CommentType>()
+/** Field picked from a comment's field chip (record view only). */
+const fieldFilterId = ref<string | null>(null)
+
+const activeFieldId = computed(() => props.fieldId ?? fieldFilterId.value)
+
+const columnById = computed(() => {
+  const map: Record<string, ColumnType> = {}
+  for (const col of (meta.value?.columns ?? []) as ColumnType[]) {
+    if (col.id) map[col.id] = col
+  }
+  return map
+})
+
+/** The record panel is narrowed to one field's threads (not the cell popover, which is always one field). */
+const isFieldFiltered = computed(() => !!fieldFilterId.value && !props.fieldId)
+
+// The composer names the field a new comment goes to.
+const composerPlaceholder = computed(() => {
+  const column = activeFieldId.value ? columnById.value[activeFieldId.value] : undefined
+  return column?.title
+    ? t('activity.cellComments.commentOnFieldPlaceholder', { field: column.title })
+    : `${t('general.comment')}...`
+})
+
+// New threads are about the field in focus.
+watch(
+  activeFieldId,
+  (id) => {
+    commentFieldId.value = id ?? null
+  },
+  { immediate: true },
+)
+
+// A field label badge clears the filter by clearing the shared field.
+watch(commentFieldId, (id) => {
+  if (!id && fieldFilterId.value && !props.fieldId) fieldFilterId.value = null
+})
+
+watch(primaryKey, (pk, prev) => {
+  if (prev && pk !== prev) fieldFilterId.value = null
+})
+
+function filterByField(fieldId?: string | null) {
+  if (props.fieldId || !fieldId || !columnById.value[fieldId]) return
+  fieldFilterId.value = fieldId
+  $e('c:comment:field:filter')
+}
+
+// Absent in the attachment viewer and other hosts without a record form.
+const expandedFormStore = useExpandedFormStore()
+
+const {
+  isCommentAttachmentsEnabled,
+  pendingAttachments,
+  isUploading: isAttachmentUploading,
+  openFilePicker,
+  handlePaste: handleAttachmentPaste,
+  handleDrop: handleAttachmentDrop,
+  removeAttachment,
+  clearAttachments,
+} = useCommentAttachments()
 
 const commentsWrapperEl = ref<HTMLDivElement>()
 
-const isEditing = ref<boolean>(false)
+const searchQuery = ref('')
 
-const isCommentMode = ref(false)
+const isSearching = computed(() => !!props.showSearch && !!searchQuery.value.trim())
 
-const hoveredCommentId = ref<null | string>(null)
+const commentList = useProvideCommentThreadList({
+  containerEl: commentsWrapperEl,
+  hideCopyUrl: () => !!props.hideCopyUrl,
+  hideRoleInfo: () => !!props.hideRoleInfo,
+  isSearching: () => isSearching.value,
+})
+
+const {
+  hasEditPermission,
+  annotationRefByCommentId,
+  deepLinkCommentId,
+  hoveredCommentId,
+  threadExpansion,
+  scrollToComment,
+  revealComment,
+  handleResetHoverEffect,
+  firstName,
+  handleKeyPress,
+} = commentList
+
+function mentionsMe(commentItem: CommentTypeExtended) {
+  return !!user.value?.id && !!commentItem.comment?.includes(`@(${user.value.id}|`)
+}
+
+// The rendered list — the caller's filter applied over the loaded threads. A
+// thread filters as a unit: annotation anchoring is inherited by replies
+// (annotationRefByCommentId) and 'record' is its complement; the other filters
+// keep a thread when any of its comments match. Resolved threads are hidden
+// unless the toggle is on — it is only offered for the all/record filters.
+const visibleThreads = computed(() => {
+  if (activeFieldId.value) {
+    const fieldThreads = threads.value.filter((t) => t.root.fk_column_id === activeFieldId.value)
+    return props.showResolved ? fieldThreads : fieldThreads.filter((t) => !t.root.resolved_by)
+  }
+
+  const filter = props.commentFilter
+  if (!filter) return threads.value
+
+  let list = threads.value
+
+  if (filter === 'record') list = list.filter((t) => !t.root.id || !annotationRefByCommentId.value[t.root.id])
+  else if (filter === 'onAttachments') list = list.filter((t) => !!t.root.id && !!annotationRefByCommentId.value[t.root.id])
+  else if (filter === 'withAttachments') list = list.filter((t) => threadComments(t).some((c) => !!c.attachments?.length))
+  else if (filter === 'mentions') list = list.filter((t) => threadComments(t).some(mentionsMe))
+  else if (filter === 'unread') list = list.filter((t) => threadComments(t).some(isCommentUnread))
+
+  const includeResolved = props.showResolved && (filter === 'all' || filter === 'record')
+  if (!includeResolved) list = list.filter((t) => !t.root.resolved_by)
+
+  return list
+})
+
+/** A cell thread with only resolved threads says so, instead of inviting a first comment. */
+const hiddenResolvedCount = computed(() => {
+  if (!props.fieldId || props.showResolved) return 0
+  return threads.value.filter((t) => t.root.fk_column_id === props.fieldId && t.root.resolved_by).length
+})
+
+const { unreadComments, firstUnreadRootId, isJumpToUnreadDismissed, isFirstUnreadBelow, jumpToUnread, shouldHoldScroll } =
+  useCommentListUnread(
+    commentList,
+    commentsWrapperEl,
+    visibleThreads,
+    // Each attachment-viewer open is a new visit: load the read state again.
+    !inject(AttachmentViewerCommentAnchorInj, null),
+  )
+
+type FeedEntry =
+  | { type: 'thread'; key: string; at?: string; thread: CommentThread }
+  | { type: 'audit'; key: string; at?: string; audit: any }
+
+// Threads in order, with the record's field changes between them when asked for.
+const feedEntries = computed<FeedEntry[]>(() => {
+  const entries: FeedEntry[] = visibleThreads.value.map((thread) => ({
+    type: 'thread',
+    key: thread.root.id!,
+    at: thread.root.created_at,
+    thread,
+  }))
+
+  if (!props.showRevisions || !expandedFormStore) return entries
+
+  for (const audit of expandedFormStore.consolidatedAudits.value) {
+    entries.push({ type: 'audit', key: `audit-${audit.id}`, at: (audit as any).created_at, audit })
+  }
+
+  return entries.sort((a, b) => dayjs(a.at).valueOf() - dayjs(b.at).valueOf())
+})
+
+const pinnedComment = computed(() =>
+  isCommentExtrasEnabled.value ? comments.value.find((c) => !!getCommentMeta(c).pinned) : undefined,
+)
 
 const commentInputRef = ref<any>()
 
-const comment = ref('')
+function focusComposer() {
+  // At the end, so typing continues a restored draft
+  nextTick(() => commentInputRef.value?.focusEditor?.('end'))
+}
 
-const router = useRouter()
+// A cell thread opens focused. The composer renders only once comments have loaded.
+if (props.fieldId) {
+  const stop = watch(commentInputRef, (el) => {
+    if (!el) return
+    stop()
+    focusComposer()
+  })
+}
 
-const baseUsers = computed(() => (meta.value?.base_id ? basesUser.value.get(meta.value?.base_id) || [] : []))
+// A field picked elsewhere (a cell thread's expand button, a field label badge) filters this panel.
+watch(
+  expandedFormCommentFieldId,
+  (id) => {
+    if (props.fieldId || !id) return
+    expandedFormCommentFieldId.value = null
+    // A leftover from another table must never tag this record's comments
+    if (!columnById.value[id]) return
+    fieldFilterId.value = id
+    focusComposer()
+  },
+  { immediate: true },
+)
+
+const comment = ref(props.draftKey ? commentDrafts.get(props.draftKey) ?? '' : '')
+
+watch(comment, (value) => {
+  if (!props.draftKey) return
+  if (value.trim()) commentDrafts.set(props.draftKey, value)
+  else commentDrafts.delete(props.draftKey)
+})
 
 const debouncedLoadCommentEditedTooltip = useDebounceFn(loadCommentEditedTooltip, 1000)
 
@@ -65,7 +279,10 @@ function scrollComments() {
 }
 
 const saveComment = async () => {
-  if (!comment.value.trim()) return
+  if (!comment.value.trim() && !pendingAttachments.value.length) return
+
+  // don't post mid-upload — wait for files to finish
+  if (isAttachmentUploading.value) return
 
   while (comment.value.endsWith('<br />') || comment.value.endsWith('\n')) {
     if (comment.value.endsWith('<br />')) {
@@ -75,7 +292,14 @@ const saveComment = async () => {
     }
   }
 
-  isCommentMode.value = true
+  // User is posting — drop any pending deep-link so the scroll watchers
+  // scroll to their new comment at the bottom instead of jumping back.
+  deepLinkCommentId.value = null
+
+  // Whoever answers has read what was there.
+  acknowledgeUnread()
+
+  const tempAttachments = [...pendingAttachments.value]
 
   // Optimistic Insert
   comments.value = [
@@ -83,16 +307,19 @@ const saveComment = async () => {
     {
       id: `temp-${new Date().getTime()}`,
       comment: comment.value,
+      attachments: tempAttachments,
       created_at: new Date().toISOString(),
       created_by: user.value?.id,
       created_by_email: user.value?.email,
       created_display_name: user.value?.display_name ?? '',
+      created_display_name_short: extractUserDisplayNameOrEmail(user.value),
       created_by_meta: user.value?.meta ?? '',
     },
   ]
 
   const tempCom = comment.value
   comment.value = ''
+  clearAttachments()
 
   commentInputRef?.value?.setEditorContent('', true)
   await nextTick(() => {
@@ -100,7 +327,11 @@ const saveComment = async () => {
   })
 
   try {
-    await _saveComment(tempCom)
+    await _saveComment(
+      tempCom,
+      tempAttachments,
+      viewerCommentAnchor.value ? { annotation: { attachment: viewerCommentAnchor.value } } : undefined,
+    )
     await nextTick(() => {
       isExpandedFormCommentMode.value = true
     })
@@ -110,136 +341,42 @@ const saveComment = async () => {
   }
 }
 
-const copyComment = async (comment: CommentType) => {
-  await copy(
-    encodeURI(
-      `${dashboardUrl?.value}#/${route.params.typeOrId}/${route.params.baseId}/${meta.value?.id}?rowId=${primaryKey.value}&commentId=${comment.id}`,
-    ),
-  )
+function tryScrollToDeepLinkComment(): boolean {
+  const id = deepLinkCommentId.value
+  if (!id) return false
+  const el = document.querySelector(`.${id}`)
+  if (!el) return false
+  scrollToComment(id)
+  hoveredCommentId.value = id
+  onClickOutside(el as HTMLDivElement, handleResetHoverEffect)
+  return true
 }
 
-function scrollToComment(commentId: string) {
-  const commentEl = document.querySelector(`.${commentId}`)
-  if (commentEl) {
-    commentEl.scrollIntoView({
-      behavior: 'smooth',
-      block: 'center',
-    })
-  }
+// The link survives the list remounting while comments load, and a notification clicked with the panel open.
+useCommentDeepLinkFromRoute(deepLinkCommentId, primaryKey)
+
+function closeSearch() {
+  searchQuery.value = ''
+  emits('update:showSearch', false)
 }
 
-function onCancel(e: KeyboardEvent) {
-  if (!isEditing.value) return
-  e.preventDefault()
-  e.stopPropagation()
-  editCommentValue.value = undefined
-  loadComments()
-  isEditing.value = false
-  editCommentValue.value = undefined
-}
-
-function editComment(comment: CommentType) {
-  editCommentValue.value = {
-    ...comment,
-  }
-  isEditing.value = true
-  nextTick(() => {
-    scrollToComment(comment.id!)
-  })
-}
-
-const value = computed({
-  get() {
-    return editCommentValue.value?.comment || ''
-  },
-  set(val) {
-    if (!editCommentValue.value) return
-    editCommentValue.value.comment = val
-  },
-})
-
-async function onEditComment() {
-  if (!isEditing.value || !editCommentValue.value?.comment) return
-
-  while (editCommentValue.value.comment.endsWith('<br />') || editCommentValue.value.comment.endsWith('\n')) {
-    if (editCommentValue.value.comment.endsWith('<br />')) {
-      editCommentValue.value.comment = editCommentValue.value.comment.slice(0, -6)
-    } else {
-      editCommentValue.value.comment = editCommentValue.value.comment.slice(0, -2)
-    }
-  }
-
-  isCommentMode.value = true
-
-  const tempCom = {
-    ...editCommentValue.value,
-  }
-
-  isEditing.value = false
-  editCommentValue.value = undefined
-  await updateComment(tempCom.id!, {
-    comment: tempCom.comment,
-  })
-
-  loadComments()
-}
-
-const createdBy = (
-  comment: CommentType & {
-    created_display_name?: string
-  },
-) => {
-  if (comment.created_by === user.value?.id) {
-    return 'You'
-  } else if (comment.created_display_name?.trim()) {
-    return comment.created_display_name || 'Shared source'
-  } else if (comment.created_by_email) {
-    return comment.created_by_email
-  } else {
-    return 'Shared source'
-  }
-}
-
-function handleResetHoverEffect() {
-  if (!hoveredCommentId.value) return
-
-  hoveredCommentId.value = null
-}
-
-watch(commentsWrapperEl, () => {
+watch(commentsWrapperEl, (el) => {
+  if (!el) return
   setTimeout(() => {
     nextTick(() => {
-      const query = router.currentRoute.value.query
-      const commentId = query.commentId
-      if (commentId) {
-        router.push({
-          query: {
-            rowId: query.rowId,
-          },
-        })
-        scrollToComment(commentId as string)
-
-        hoveredCommentId.value = commentId as string
-
-        onClickOutside(document.querySelector(`.${hoveredCommentId.value}`)! as HTMLDivElement, handleResetHoverEffect)
-      } else {
-        scrollComments()
+      // Deep-link in progress (initial mount OR remount after the loader
+      // toggled) — anchor on the linked comment. If the comment isn't in
+      // the DOM yet, the length watcher will retry once comments load.
+      // Either way, skip the bottom-scroll so we don't jump away from the
+      // linked comment.
+      if (deepLinkCommentId.value) {
+        tryScrollToDeepLinkComment()
+        return
       }
+      scrollComments()
     })
   }, 100)
 })
-
-const getUserRole = (email: string) => {
-  const user = baseUsers.value.find((user) => user.email === email)
-  if (!user) return ProjectRoles.NO_ACCESS
-
-  return (
-    user.roles ??
-    (user.workspace_roles
-      ? WorkspaceRolesToProjectRoles[user.workspace_roles as WorkspaceUserRoles] ?? ProjectRoles.NO_ACCESS
-      : ProjectRoles.NO_ACCESS)
-  )
-}
 
 const tooltipInstances: any[] = []
 
@@ -250,10 +387,14 @@ function loadCommentEditedTooltip() {
     const tooltip = Object.values(el.attributes).find((attr) => attr.name === 'data-tooltip')
     if (!tooltip) return
 
+    const content = document.createElement('span')
+    content.className = 'tooltip nc-rich-link-tooltip-popup'
+    content.textContent = tooltip.value
+
     const instance = tippy(el, {
-      content: `<span class="tooltip nc-rich-link-tooltip-popup">${tooltip.value}</span>`,
+      content,
       placement: 'top',
-      allowHTML: true,
+      allowHTML: false,
       arrow: true,
       animation: 'fade',
       duration: 0,
@@ -268,12 +409,6 @@ function resetTooltipInstances() {
   tooltipInstances.length = 0
 }
 
-const handleKeyPress = (event: KeyboardEvent) => {
-  if (event.key !== 'Escape') {
-    event.stopPropagation()
-  }
-}
-
 watch(
   comments,
   () => {
@@ -282,244 +417,237 @@ watch(
   { immediate: true },
 )
 
+watch([() => comments.value?.length ?? 0, commentsRowId], ([length, rowId], [prevLength, prevRowId]) => {
+  // Keyed on the list's row, not primaryKey: the row and its comments load separately on prev/next.
+  const isArrival = rowId === prevRowId && !!prevLength && length > prevLength
+  if (isArrival && shouldHoldScroll(comments.value[comments.value.length - 1])) return
+
+  nextTick(() => {
+    // Deep-link target still in scope (only cleared on user post / row
+    // change) — keep anchoring on it rather than snapping to bottom.
+    if (deepLinkCommentId.value) {
+      tryScrollToDeepLinkComment()
+      return
+    }
+    // A reply lands inside its thread, not at the end of the list.
+    if (comments.value[comments.value.length - 1]?.parent_comment_id) return
+    scrollComments()
+  })
+})
+
+watch(primaryKey, () => {
+  searchQuery.value = ''
+})
+
 watch(
-  () => comments.value?.length,
-  () => {
-    nextTick(() => {
-      scrollComments()
-    })
+  () => props.showRevisions,
+  (show) => {
+    if (show && expandedFormStore && !expandedFormStore.audits.value.length) expandedFormStore.loadAudits()
+  },
+  { immediate: true },
+)
+
+watch(
+  () => props.showSearch,
+  (open) => {
+    if (!open) searchQuery.value = ''
   },
 )
 
 onBeforeUnmount(() => {
   resetTooltipInstances()
+
+  // Switching feeds unmounts the list; it comes back with search closed.
+  if (props.showSearch) emits('update:showSearch', false)
 })
 </script>
 
 <template>
   <div
-    class="h-full"
     :class="{
       'pb-1': !hasEditPermission,
+      'h-full': !fieldId,
+      'flex flex-col min-h-0': fieldId,
     }"
   >
-    <div v-if="isCommentsLoading" class="flex flex-col items-center justify-center w-full h-full">
+    <div v-if="isCommentsLoading" class="flex flex-col items-center justify-center w-full" :class="fieldId ? 'py-10' : 'h-full'">
       <GeneralLoader size="xlarge" />
     </div>
-    <div v-else class="flex flex-col h-full">
-      <div v-if="comments.length === 0" class="flex flex-col my-1 text-center justify-center h-full nc-scrollbar-thin">
-        <div class="text-center text-3xl text-nc-content-gray-subtle">
-          <GeneralIcon icon="commentHere" />
-        </div>
-        <div class="font-medium text-center my-6 text-nc-content-gray-muted">
-          {{ hasEditPermission ? $t('activity.startCommenting') : $t('activity.noCommentsYet') }}
-        </div>
+    <!-- A cell thread sizes to its content; the record panel fills its column. -->
+    <div v-else class="flex flex-col" :class="fieldId ? 'min-h-0' : 'h-full'">
+      <div v-if="showSearch" class="flex-none px-3 pt-2 pb-1">
+        <SmartsheetExpandedFormCommentSearchBar
+          v-model:query="searchQuery"
+          :container="commentsWrapperEl"
+          :refresh-on="[visibleThreads, parsedHtmlComments, threadExpansion]"
+          @close="closeSearch"
+        />
       </div>
-      <div v-else ref="commentsWrapperEl" class="flex flex-col h-full py-1 nc-scrollbar-thin">
-        <div
-          v-for="(commentItem, index) of comments"
-          :key="commentItem.id"
-          :class="[
-            {
-              'mt-auto': index === 0,
-            },
-            commentItem.id,
-          ]"
-          class="nc-comment-item"
-          @mouseover="handleResetHoverEffect"
-        >
-          <div
-            :class="{
-              'hover:bg-nc-bg-gray-light': editCommentValue?.id !== commentItem!.id,
-              'nc-hovered-comment bg-nc-bg-gray-light': hoveredCommentId === commentItem!.id
-        }"
-            class="group gap-3 overflow-hidden px-3 py-2 transition-colors"
-          >
-            <div class="flex items-start justify-between">
-              <div
-                class="flex items-start gap-3 flex-1"
-                :class="{
-                  'w-[calc(100%)] group-hover:w-[calc(100%_-_50px)]': !appInfo.ee,
-                  'w-[calc(100%_-_44px)] group-hover:w-[calc(100%_-_72px)]': appInfo.ee && commentItem.resolved_by,
-                  'w-[calc(100%_-_16px)] group-hover:w-[calc(100%_-_72px)]':
-                    appInfo.ee && !commentItem.resolved_by && hasEditPermission,
-                  'w-[calc(100%_-_16px)] group-hover:w-[calc(100%_-_44px)]':
-                    appInfo.ee && !commentItem.resolved_by && !hasEditPermission,
-                }"
-              >
-                <GeneralUserIcon
-                  :user="{
-                    display_name: commentItem?.created_display_name,
-                    email: commentItem?.created_by_email,
-                    meta: commentItem?.created_by_meta,
-                  }"
-                  class="mt-0.5"
-                  size="medium"
-                />
-                <div class="flex h-[28px] items-center gap-3 w-[calc(100%_-_40px)]">
-                  <NcDropdown placement="topLeft" :trigger="['hover']" class="flex-none max-w-[calc(100%_-_72px)]">
-                    <div class="truncate text-nc-content-gray font-medium !text-small !leading-[18px] overflow-hidden">
-                      {{ createdBy(commentItem) }}
-                    </div>
-
-                    <template #overlay>
-                      <div class="bg-nc-bg-default rounded-lg">
-                        <div class="flex items-center gap-4 py-3 px-2">
-                          <GeneralUserIcon
-                            class="border-1 border-nc-border-gray-medium rounded-full"
-                            :user="{
-                              display_name: commentItem?.created_display_name,
-                              email: commentItem?.created_by_email,
-                              meta: commentItem?.created_by_meta,
-                            }"
-                            size="base"
-                          />
-                          <div class="flex flex-col">
-                            <div class="font-semibold text-nc-content-gray">
-                              {{ createdBy(commentItem) }}
-                            </div>
-                            <div class="text-xs text-nc-content-gray-subtle2">
-                              {{ commentItem.created_by_email }}
-                            </div>
-                          </div>
-                        </div>
-                        <div
-                          v-if="isUIAllowed('dataEdit')"
-                          class="px-3 rounded-b-lg !text-[13px] items-center text-nc-content-gray-subtle2 flex gap-1 bg-nc-bg-gray-light py-1.5"
-                        >
-                          Has <RolesBadge size="sm" :border="false" :role="getUserRole(commentItem.created_by_email!)" />
-                          role in base
-                        </div>
-                      </div>
-                    </template>
-                  </NcDropdown>
-                  <div class="text-xs text-nc-content-gray-muted">
-                    {{ timeAgo(commentItem.created_at!) }}
-                  </div>
-                </div>
-              </div>
-              <div class="flex items-center">
-                <NcDropdown
-                  v-if="!editCommentValue"
-                  class="nc-comment-more-actions !hidden !group-hover:block"
-                  overlay-class-name="!min-w-[160px]"
-                  placement="bottomRight"
-                >
-                  <NcButton
-                    class="nc-expand-form-more-actions !hover:bg-nc-bg-gray-medium !w-7 !h-7 !bg-transparent"
-                    size="xsmall"
-                    type="text"
-                  >
-                    <GeneralIcon class="text-md" icon="threeDotVertical" />
-                  </NcButton>
-                  <template #overlay>
-                    <NcMenu variant="small">
-                      <NcMenuItem
-                        v-if="user && commentItem.created_by_email === user.email && hasEditPermission"
-                        v-e="['c:comment-expand:comment:edit']"
-                        @click="editComment(commentItem)"
-                      >
-                        <div class="flex gap-2 items-center">
-                          <component :is="iconMap.rename" class="cursor-pointer" />
-                          {{ $t('general.edit') }}
-                        </div>
-                      </NcMenuItem>
-                      <NcMenuItem v-e="['c:comment-expand:comment:copy']" @click="copyComment(commentItem)">
-                        <div class="flex gap-2 items-center">
-                          <component :is="iconMap.copy" class="cursor-pointer" />
-                          {{ $t('general.copy') }} URL
-                        </div>
-                      </NcMenuItem>
-                      <template v-if="user && commentItem.created_by_email === user.email && hasEditPermission">
-                        <NcDivider />
-                        <NcMenuItem v-e="['c:row-expand:comment:delete']" danger @click="deleteComment(commentItem.id!)">
-                          <div class="flex gap-2 items-center">
-                            <GeneralIcon icon="delete" class="cursor-pointer" />
-                            {{ $t('general.delete') }}
-                          </div>
-                        </NcMenuItem>
-                      </template>
-                    </NcMenu>
-                  </template>
-                </NcDropdown>
-                <div v-if="appInfo.ee">
-                  <NcTooltip v-if="!commentItem.resolved_by && hasEditPermission">
-                    <NcButton
-                      class="nc-resolve-comment-btn !w-7 !h-7 !bg-transparent !hover:bg-nc-bg-gray-medium !hidden !group-hover:block"
-                      size="xsmall"
-                      type="text"
-                      @click="resolveComment(commentItem.id!)"
-                    >
-                      <GeneralIcon class="text-md" icon="checkCircle" />
-                    </NcButton>
-
-                    <template #title>{{ $t('activity.clickToResolve') }}</template>
-                  </NcTooltip>
-
-                  <NcTooltip v-else-if="commentItem.resolved_by">
-                    <template #title>{{ `${$t('activity.resolvedBy')} ${commentItem.resolved_display_name}` }}</template>
-                    <NcButton
-                      class="!h-7 !w-7 !bg-transparent !hover:bg-nc-bg-gray-medium text-semibold"
-                      size="xsmall"
-                      type="text"
-                      @click="resolveComment(commentItem.id!)"
-                    >
-                      <GeneralIcon class="text-md rounded-full bg-nc-fill-green-dark text-white" icon="checkFill" />
-                    </NcButton>
-                  </NcTooltip>
-                </div>
-              </div>
-            </div>
-            <div
-              :class="{
-                'mt-3': commentItem.id === editCommentValue?.id,
-              }"
-              class="flex-1 flex flex-col gap-1 max-w-[calc(100%)]"
+      <div
+        v-if="(activeFieldId ? visibleThreads.length === 0 : comments.length === 0) && !feedEntries.length"
+        class="flex flex-col my-1 text-center justify-center nc-scrollbar-thin"
+        :class="fieldId ? 'py-4' : 'h-full'"
+      >
+        <div class="text-center text-nc-content-gray-subtle opacity-40" :class="fieldId ? 'text-xl' : 'text-3xl'">
+          <GeneralIcon v-if="hiddenResolvedCount" icon="ncCheckCircle" class="h-8 w-8" />
+          <GeneralIcon v-else icon="commentHere" />
+        </div>
+        <div class="text-center px-6" :class="fieldId ? 'mt-2' : 'my-4'">
+          <template v-if="hiddenResolvedCount">
+            <div class="font-medium text-nc-content-gray-muted">{{ $t('activity.cellComments.noOpenComments') }}</div>
+            <button
+              type="button"
+              class="mt-1 h-6 px-1.5 rounded-md text-captionSm font-medium text-nc-content-brand hover:bg-nc-brand-100 cursor-pointer"
+              data-testid="nc-cell-comments-show-resolved-link"
+              @click="emits('update:showResolved', true)"
             >
-              <SmartsheetExpandedFormRichComment
-                v-if="commentItem.id === editCommentValue?.id && hasEditPermission"
-                v-model:value="value"
-                autofocus
-                autofocus-to-end
-                :hide-options="false"
-                class="expanded-form-comment-edit-input cursor-text expanded-form-comment-input !py-2 !px-2 !m-0 w-full !border-1 !border-nc-border-gray-medium !rounded-lg !bg-nc-bg-default !text-nc-content-gray !text-small !leading-18px !max-h-[240px]"
-                data-testid="expanded-form-comment-input"
-                @save="onEditComment"
-                @keydown.esc="onCancel"
-                @keydown="handleKeyPress"
-                @blur="
-                  () => {
-                    editCommentValue = undefined
-                    isEditing = false
-                  }
-                "
-                @keydown.enter.exact.prevent="onEditComment"
-              />
-
-              <div v-else class="space-y-1 pl-9">
-                <div
-                  class="nc-rich-text-content !text-small !leading-18px !text-nc-content-gray"
-                  v-html="parsedHtmlComments[commentItem.id]"
-                ></div>
-              </div>
-            </div>
+              {{ $t('activity.cellComments.showResolvedCount', { count: hiddenResolvedCount }, hiddenResolvedCount) }}
+            </button>
+          </template>
+          <div v-else class="font-medium text-nc-content-gray-muted">
+            {{ hasEditPermission ? $t('activity.startCommenting') : $t('activity.noCommentsYet') }}
+          </div>
+          <div v-if="hasEditPermission && !fieldId" class="text-xs text-nc-content-gray-subtle2 mt-2">
+            {{ $t('activity.startCommentingDescription') }}
           </div>
         </div>
       </div>
-      <div v-if="hasEditPermission" class="px-3 pb-3 nc-comment-input !rounded-br-2xl gap-2 flex">
+      <!-- Comments exist but the active filter matches none -->
+      <div
+        v-else-if="visibleThreads.length === 0 && !feedEntries.length"
+        class="flex flex-col my-1 text-center justify-center h-full nc-scrollbar-thin"
+        data-testid="nc-comments-no-filter-match"
+        :class="{ 'py-4': fieldId }"
+      >
+        <div class="text-center text-3xl text-nc-content-gray-subtle opacity-40">
+          <GeneralIcon icon="commentHere" />
+        </div>
+        <div class="text-center my-4 px-6 font-medium text-nc-content-gray-muted">
+          {{ $t('labels.noCommentsMatchFilter') }}
+        </div>
+      </div>
+      <template v-else>
+        <button
+          v-if="pinnedComment"
+          type="button"
+          class="nc-comment-pinned flex-none mx-3 mt-2 mb-1 flex items-center gap-2 rounded-lg border-1 border-nc-border-brand-medium bg-nc-bg-brand px-2.5 py-1.5 text-left text-small cursor-pointer hover:border-nc-border-brand"
+          data-testid="nc-comment-pinned"
+          @click="revealComment(pinnedComment.id!)"
+        >
+          <GeneralIcon icon="ncPin" class="flex-none w-3.5 h-3.5 text-nc-content-brand" />
+          <span class="min-w-0 flex-1 truncate text-nc-content-gray">
+            <span class="font-semibold">{{ firstName(pinnedComment) }}:</span>
+            {{ commentPlainText(pinnedComment) }}
+          </span>
+          <GeneralIcon icon="chevronRight" class="flex-none w-3.5 h-3.5 text-nc-content-gray-muted" />
+        </button>
+
+        <div
+          ref="commentsWrapperEl"
+          class="relative flex flex-col pt-4 pb-1 nc-scrollbar-thin"
+          :class="fieldId ? 'min-h-0' : 'h-full'"
+        >
+          <!-- A cell thread reads top-down; the record feed stays bottom-aligned like a chat. -->
+          <div v-if="!fieldId" class="mt-auto" />
+          <template v-for="entry of feedEntries" :key="entry.key">
+            <SmartsheetExpandedFormSidebarCommentActivity v-if="entry.type === 'audit'" :audit="entry.audit" />
+
+            <SmartsheetExpandedFormSidebarCommentThread
+              v-else
+              :thread="entry.thread"
+              :show-new-divider="entry.thread.root.id === firstUnreadRootId"
+              :show-field="!activeFieldId"
+              :column-by-id="columnById"
+              @filter-field="filterByField"
+            />
+          </template>
+
+          <button
+            v-if="unreadComments.length && isFirstUnreadBelow && !isJumpToUnreadDismissed"
+            type="button"
+            class="nc-comment-jump-unread sticky bottom-2 z-20 mx-auto mt-2 flex flex-none items-center gap-1.5 rounded-full bg-nc-fill-primary px-3 py-1 text-xs font-semibold text-white shadow-md cursor-pointer hover:bg-nc-fill-primary-hover"
+            data-testid="nc-comment-jump-unread"
+            @click="jumpToUnread"
+          >
+            <GeneralIcon icon="arrowDown" class="w-3.5 h-3.5" />
+            {{ $t('activity.commentThread.newComments', { count: unreadComments.length }, unreadComments.length) }}
+          </button>
+        </div>
+      </template>
+      <SmartsheetExpandedFormCommentTypingIndicator v-if="isEeUI && hasEditPermission" :draft="comment" />
+      <!-- Field filter, attached to the composer so it's seen while writing -->
+      <div
+        v-if="isFieldFiltered"
+        class="nc-comment-field-filter flex-none px-3 bg-nc-bg-elevated relative z-10"
+        :class="hasEditPermission ? 'pt-1' : 'py-2'"
+        data-testid="nc-comment-field-filter"
+      >
+        <div
+          class="flex items-center gap-1.5 h-8 pl-2.5 pr-1 border-1 border-nc-border-brand-medium bg-nc-bg-brand text-captionSm"
+          :class="hasEditPermission ? 'rounded-t-lg border-b-0' : 'rounded-lg'"
+        >
+          <span class="flex-none text-nc-content-gray-subtle">{{ $t('activity.cellComments.showingOnly') }}</span>
+          <span class="truncate font-medium text-nc-content-gray">{{ columnById[fieldFilterId!]?.title }}</span>
+          <div class="flex-1" />
+          <button
+            type="button"
+            class="flex-none h-6 px-1.5 rounded-md text-captionSm font-medium text-nc-content-brand hover:bg-nc-brand-100 cursor-pointer"
+            data-testid="nc-comment-field-filter-clear"
+            @click="fieldFilterId = null"
+          >
+            {{ $t('general.showAll') }}
+          </button>
+        </div>
+      </div>
+      <div
+        v-if="hasEditPermission"
+        class="px-3 pb-3 nc-comment-input !rounded-br-2xl gap-2 flex relative z-10 bg-nc-bg-elevated"
+        :class="isFieldFiltered ? 'pt-0' : 'pt-1'"
+        @paste="isCommentAttachmentsEnabled ? handleAttachmentPaste($event) : undefined"
+        @dragover.prevent
+        @drop="isCommentAttachmentsEnabled ? handleAttachmentDrop($event) : undefined"
+      >
         <SmartsheetExpandedFormRichComment
           ref="commentInputRef"
           v-model:value="comment"
           :hide-options="false"
-          :placeholder="`${$t('general.comment')}...`"
+          :extra-save-enabled="pendingAttachments.length > 0"
+          :placeholder="composerPlaceholder"
           class="expanded-form-comment-input !py-2 !px-2 cursor-text border-1 rounded-lg w-full bg-transparent !text-nc-content-gray !text-small !leading-18px !max-h-[240px]"
+          :class="{ '!rounded-t-none': isFieldFiltered }"
           :autofocus="isExpandedFormCommentMode"
           data-testid="expanded-form-comment-input"
           @focus="isExpandedFormCommentMode = false"
           @keydown="handleKeyPress"
           @save="saveComment"
           @keydown.enter.exact.prevent="saveComment"
-        />
+        >
+          <template v-if="pendingAttachments.length" #attachments>
+            <SmartsheetExpandedFormCommentAttachments
+              :attachments="pendingAttachments"
+              editable
+              class="px-1 pt-1"
+              @remove="removeAttachment"
+            />
+          </template>
+          <template v-if="isCommentAttachmentsEnabled" #bottom-bar-start>
+            <NcTooltip :title="$t('activity.attachFile')" placement="top">
+              <NcButton
+                v-e="['c:comment:attach-file']"
+                type="text"
+                size="xsmall"
+                class="nc-comment-attach-btn !h-7 !w-7"
+                :loading="isAttachmentUploading"
+                :disabled="isAttachmentUploading"
+                data-testid="nc-comment-attach-btn"
+                :aria-label="$t('activity.attachFile')"
+                @click="openFilePicker"
+              >
+                <GeneralIcon v-if="!isAttachmentUploading" icon="lucidePaperclip" class="h-3.5 w-3.5" />
+              </NcButton>
+            </NcTooltip>
+          </template>
+        </SmartsheetExpandedFormRichComment>
       </div>
     </div>
   </div>
@@ -531,33 +659,16 @@ onBeforeUnmount(() => {
   box-shadow: none;
   &:focus,
   &:focus-within {
-    @apply min-h-16 !bg-nc-bg-default border-nc-border-brand;
-    box-shadow: 0px 0px 0px 2px rgba(51, 102, 255, 0.24);
+    @apply min-h-16 !bg-nc-bg-elevated border-nc-border-brand;
+    box-shadow: 0px 0px 0px 2px rgba(var(--nc-brand-accent-rgb), 0.24);
   }
   &::placeholder {
     @apply !text-gray-400;
   }
 }
 
-:deep(.expanded-form-comment-edit-input .nc-comment-rich-editor) {
-  @apply bg-nc-bg-default;
-}
-
-.nc-hovered-comment {
-  .nc-expand-form-more-actions,
-  .nc-resolve-comment-btn {
-    @apply !block;
-  }
-}
-
-:deep(.nc-rich-link-tooltip) {
-  @apply text-nc-content-gray-muted;
-}
-
-.nc-rich-text-content {
-  p {
-    @apply !m-0 !leading-5;
-  }
+[theme='dark'] .expanded-form-comment-input {
+  background-color: var(--nc-bg-input) !important;
 }
 </style>
 

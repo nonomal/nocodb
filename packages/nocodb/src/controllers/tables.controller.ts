@@ -46,6 +46,8 @@ export class TablesController {
         sourceId,
         includeM2M: includeM2M === 'true',
         roles: extractRolesObj(req.user.base_roles),
+        user: req.user,
+        isPublicBase: (req.user as any)?.isPublicBase === true,
       }),
     );
   }
@@ -121,7 +123,6 @@ export class TablesController {
   ) {
     const result = await this.tablesService.tableDelete(context, {
       tableId: req.params.tableId,
-      user: (req as any).user,
       req,
     });
 

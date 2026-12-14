@@ -1,10 +1,30 @@
-import type { CalendarType, FilterType, GalleryType, KanbanType, MapType, RowColoringInfo, SortType, ViewType } from 'nocodb-sdk'
-import { ViewTypes, ViewTypes as _ViewTypes } from 'nocodb-sdk'
+import type {
+  CalendarType,
+  FilterType,
+  GalleryType,
+  KanbanType,
+  MapType,
+  RowColoringInfo,
+  SortType,
+  TimelineType,
+  ViewType,
+} from 'nocodb-sdk'
+import {
+  ProjectRoles,
+  ViewSettingOverrideOptions,
+  ViewTypes,
+  WorkspaceUserRoles,
+  ViewTypes as _ViewTypes,
+  getFirstNonPersonalView,
+} from 'nocodb-sdk'
 import { acceptHMRUpdate, defineStore } from 'pinia'
 import { useTitle } from '@vueuse/core'
 import type { ViewPageType } from '~/lib/types'
+import { INTERFACE_VIEW_ID_PREFIX } from '~/lib/interfaceData'
 import { getFormattedViewTabTitle } from '~/helpers/parsers/parserHelpers'
-import { DlgViewCreate } from '#components'
+import { DlgViewCopyViewConfigFromAnotherView, DlgViewCreate } from '#components'
+import { userLocalStorageInfoManager } from '#imports'
+import { getI18n } from '~/plugins/a.i18n'
 
 // Types and Interfaces
 interface RecentView {
@@ -17,18 +37,26 @@ interface RecentView {
   tableName: string
   workspaceId: string
   baseId: string
+  /** ISO time the view was last opened in this session. */
+  viewedAt?: string
+  /** Lane bases are left out of the workspace base list, so pruning can't prove one gone. */
+  isLane?: boolean
 }
 
 export const useViewsStore = defineStore('viewsStore', () => {
-  const { $api, $e } = useNuxtApp()
+  const { $api, $e, $eventBus } = useNuxtApp()
 
-  const { ncNavigateTo } = useGlobal()
+  const { t } = getI18n().global
+
+  const { appInfo, ncNavigateTo, user } = useGlobal()
 
   const router = useRouter()
 
   const { meta: metaKey, control } = useMagicKeys()
 
   const bases = useBases()
+
+  const { getMeta } = useMetas()
 
   const tablesStore = useTablesStore()
 
@@ -40,15 +68,22 @@ export const useViewsStore = defineStore('viewsStore', () => {
 
   const { sharedView } = useSharedView()
 
-  const { openedProject } = storeToRefs(bases)
+  const { openedProject, activeProjectId } = storeToRefs(bases)
 
   const { activeWorkspaceId } = storeToRefs(workspaceStore)
 
   const { activeTable } = storeToRefs(tablesStore)
 
+  const { isFeatureEnabled } = useBetaFeatureToggle()
+
+  const { blockCardFieldHeaderVisibility, blockListView, showUpgradeToUseListView, showEEFeatures } = useEeConfig()
+
   const route = router.currentRoute
 
   const allRecentViews = ref<RecentView[]>([])
+
+  // Helper function to create composite key: baseId:tableId
+  const getViewsKey = (baseId: string, tableId: string) => `${baseId}:${tableId}`
 
   const viewsByTable = ref<Map<string, ViewType[]>>(new Map())
 
@@ -76,19 +111,45 @@ export const useViewsStore = defineStore('viewsStore', () => {
   )
 
   const views = computed({
-    get: () => (tablesStore.activeTableId ? viewsByTable.value.get(tablesStore.activeTableId) : []) ?? [],
+    get: () => {
+      if (!tablesStore.activeTableId) return []
+
+      // Try to get the base_id from activeTable
+      if (activeTable.value?.base_id) {
+        const key = getViewsKey(activeTable.value.base_id, tablesStore.activeTableId)
+        return viewsByTable.value.get(key) ?? []
+      }
+
+      // Fallback: Search through all keys to find a match for this tableId
+      // This handles the case when activeTable.base_id is not yet available (e.g., direct URL load)
+      for (const [k, views] of viewsByTable.value) {
+        if (k.endsWith(`:${tablesStore.activeTableId}`)) {
+          return views
+        }
+      }
+
+      return []
+    },
     set: (value) => {
       if (!tablesStore.activeTableId) return
-      if (!value) return viewsByTable.value.delete(tablesStore.activeTableId)
 
-      viewsByTable.value.set(tablesStore.activeTableId, value)
+      // For setting, we need the base_id
+      if (!activeTable.value?.base_id) {
+        console.warn('Cannot set views without base_id')
+        return
+      }
+
+      const key = getViewsKey(activeTable.value.base_id, tablesStore.activeTableId)
+      if (!value) return viewsByTable.value.delete(key)
+
+      viewsByTable.value.set(key, value)
     },
   })
 
   const activeViewTitleOrId = computed(() => {
     if (!route.value.params.viewTitle?.length) {
       // find the default view and navigate to it, if not found navigate to the first one
-      const defaultView = views.value?.find((v) => v.is_default) || views.value?.[0]
+      const defaultView = getFirstNonPersonalView(views.value)
 
       return defaultView?.id
     }
@@ -98,10 +159,14 @@ export const useViewsStore = defineStore('viewsStore', () => {
 
   const openedViewsTab = computed<ViewPageType>(() => {
     // For types in ViewPageType type
-    if (!route.value.params?.slugs || route.value.params.slugs?.length === 0) return 'view'
+    if (!route.value.params?.slugs || route.value.params.slugs?.length <= 1) return 'view'
 
-    if (['field', 'permissions', 'relation', 'api', 'webhook'].includes(route.value.params.slugs[0] as ViewPageType)) {
-      return route.value.params.slugs[0] as ViewPageType
+    if (
+      ['field', 'permissions', 'relation', 'api', 'webhook', 'rls', 'templates', 'dates'].includes(
+        route.value.params.slugs[1] as ViewPageType,
+      )
+    ) {
+      return route.value.params.slugs[1] as ViewPageType
     }
 
     return 'view'
@@ -138,34 +203,106 @@ export const useViewsStore = defineStore('viewsStore', () => {
     },
   })
 
+  const activeViewUrlSlug = computed(() => {
+    return route.value.params.slugs?.[0] || ''
+  })
+
+  const activeViewReadableUrlSlug = computed(() => {
+    if (sharedView.value || !activeView.value) return ''
+
+    return getViewReadableUrlSlug({ tableTitle: activeTable.value?.title, viewOrViewTitle: activeView.value })
+  })
+
   const isActiveViewLocked = computed(() => activeView.value?.lock_type === 'locked')
   const isLockedView = computed(() => activeView.value?.lock_type === 'locked')
+
+  const isActiveViewFieldHeaderVisible = computed(() => {
+    const viewMeta = parseProp((activeView.value?.view as GalleryType | KanbanType)?.meta)
+
+    // Synthetic interface views carry the builder's "Display field names" toggle
+    // in their meta and bypass the view-feature plan gate — the toggle belongs to
+    // the interface builder surface, not the view settings UI the gate protects.
+    if (activeView.value?.id?.startsWith(INTERFACE_VIEW_ID_PREFIX)) {
+      return viewMeta?.is_field_header_visible ?? true
+    }
+
+    // If card field header visibility is not enabled or blocked, return true to show header by default
+    if (blockCardFieldHeaderVisibility.value || !isEeUI) return true
+
+    return viewMeta?.is_field_header_visible ?? true
+  })
+
+  const isListViewEnabled = computed(() => showEEFeatures.value)
+
+  const isShowEveryonePersonalViewsEnabled = computed({
+    get: () => {
+      if (!appInfo.value.ee || !isFeatureEnabled(FEATURE_FLAG.SHOW_EVERYONES_PERSONAL_VIEWS)) {
+        return true
+      }
+
+      return !!userLocalStorageInfoManager.get(user.value?.id, activeWorkspaceId.value, 'showOtherUserPersonalViews', true)
+    },
+    set: (value: boolean) => {
+      if (!appInfo.value.ee || !isFeatureEnabled(FEATURE_FLAG.SHOW_EVERYONES_PERSONAL_VIEWS)) {
+        return
+      }
+
+      userLocalStorageInfoManager.set(user.value?.id, activeWorkspaceId.value, 'showOtherUserPersonalViews', value)
+    },
+  })
 
   const refreshViewTabTitle = createEventHook<void>()
 
   const loadViews = async ({
     tableId,
+    baseId,
     ignoreLoading,
     force,
-  }: { tableId?: string; ignoreLoading?: boolean; force?: boolean } = {}) => {
+  }: { tableId?: string; baseId?: string; ignoreLoading?: boolean; force?: boolean } = {}) => {
+    const effectiveBaseId = baseId || activeProjectId.value
+
+    if (!effectiveBaseId) {
+      console.error('[loadViews] baseId is required but was not provided')
+      return
+    }
+
     tableId = tableId ?? tablesStore.activeTableId
 
     let response
     if (tableId) {
-      if (!force && viewsByTable.value.get(tableId)) {
+      // Wait for tables to be loaded if they're not available yet
+      await until(() => tablesStore.baseTables.get(effectiveBaseId)?.length).toBeTruthy({ timeout: 10000 })
+
+      const table = tablesStore.baseTables.get(effectiveBaseId)?.find((t) => t.id === tableId)
+      if (!table) {
+        console.warn('Could not find table:', tableId, 'in base:', effectiveBaseId)
+        return
+      }
+
+      // Use the table's actual base_id (handles cross-base scenarios)
+      const tableBaseId = table.base_id || effectiveBaseId
+
+      const key = getViewsKey(tableBaseId, tableId)
+
+      if (!force && viewsByTable.value.get(key)) {
         viewsByTable.value.set(
-          tableId,
-          (viewsByTable.value.get(tableId) ?? []).sort((a, b) => a.order! - b.order!),
+          key,
+          (viewsByTable.value.get(key) ?? []).sort((a, b) => a.order! - b.order!),
         )
         isViewsLoading.value = false
-        return viewsByTable.value.get(tableId)
+        return viewsByTable.value.get(key)
       }
       if (!ignoreLoading) isViewsLoading.value = true
 
-      response = (await $api.dbView.list(tableId)).list as ViewType[]
+      response = (
+        await $api.internal.getOperation(activeWorkspaceId.value!, tableBaseId, {
+          operation: 'viewList',
+          tableId,
+        })
+      ).list as ViewType[]
       if (response) {
         viewsByTable.value.set(
-          tableId,
+          key,
           response.sort((a, b) => a.order! - b.order!),
         )
       }
@@ -180,16 +317,20 @@ export const useViewsStore = defineStore('viewsStore', () => {
     view,
     baseId,
     tableId,
+    tableTitle,
     hardReload,
     doNotSwitchTab,
+    newTab,
   }: {
     view: ViewType
     baseId: string
     tableId: string
+    tableTitle?: string
     hardReload?: boolean
     doNotSwitchTab?: boolean
+    newTab?: boolean
   }) => {
-    const cmdOrCtrl = isMac() ? metaKey.value : control.value
+    const cmdOrCtrl = newTab || (isMac() ? metaKey.value : control.value)
 
     const routeName = 'index-typeOrId-baseId-index-index-viewId-viewTitle-slugs'
 
@@ -199,7 +340,11 @@ export const useViewsStore = defineStore('viewsStore', () => {
       baseIdOrBaseId = route.value.params.baseId as string
     }
 
-    const slugs = doNotSwitchTab ? router.currentRoute.value.params.slugs : undefined
+    const slugs = doNotSwitchTab ? router.currentRoute.value.params.slugs || [] : []
+
+    if (ncIsArray(slugs)) {
+      ;(slugs as string[])[0] = getViewReadableUrlSlug({ tableTitle, viewOrViewTitle: view })
+    }
 
     if (
       router.currentRoute.value.query &&
@@ -296,40 +441,192 @@ export const useViewsStore = defineStore('viewsStore', () => {
     try {
       let data: ViewType | null = null
 
+      const commonFields = {
+        title: form.title,
+        type: form.type,
+        description: form.description,
+        copy_from_id: form.copy_from_id,
+        ...(form.fk_view_section_id ? { fk_view_section_id: form.fk_view_section_id } : {}),
+      }
+
       switch (form.type) {
         case ViewTypes.GRID:
-          data = await $api.dbView.gridCreate(tableId, form)
+          data = await $api.internal.postOperation(
+            activeWorkspaceId.value!,
+            openedProject.value!.id!,
+            {
+              operation: 'gridViewCreate',
+              tableId,
+            },
+            commonFields,
+          )
           break
         case ViewTypes.GALLERY:
-          data = await $api.dbView.galleryCreate(tableId, form)
+          data = await $api.internal.postOperation(
+            activeWorkspaceId.value!,
+            openedProject.value!.id!,
+            {
+              operation: 'galleryViewCreate',
+              tableId,
+            },
+            {
+              ...commonFields,
+              fk_cover_image_col_id: form.fk_cover_image_col_id,
+            },
+          )
           break
         case ViewTypes.FORM:
-          data = await $api.dbView.formCreate(tableId, {
-            ...form,
-            ...getDefaultViewMetas(ViewTypes.FORM),
-          })
+          data = await $api.internal.postOperation(
+            activeWorkspaceId.value!,
+            openedProject.value!.id!,
+            {
+              operation: 'formViewCreate',
+              tableId,
+            },
+            {
+              ...commonFields,
+              // A duplicate keeps the source form's settings
+              ...(form.copy_from_id ? {} : getDefaultViewMetas(ViewTypes.FORM)),
+            },
+          )
           break
         case ViewTypes.KANBAN:
-          data = await $api.dbView.kanbanCreate(tableId, form)
+          data = await $api.internal.postOperation(
+            activeWorkspaceId.value!,
+            openedProject.value!.id!,
+            {
+              operation: 'kanbanViewCreate',
+              tableId,
+            },
+            {
+              ...commonFields,
+              fk_grp_col_id: form.fk_grp_col_id,
+              fk_cover_image_col_id: form.fk_cover_image_col_id,
+            },
+          )
           break
         case ViewTypes.MAP:
-          data = await $api.dbView.mapCreate(tableId, form)
+          data = await $api.internal.postOperation(
+            activeWorkspaceId.value!,
+            openedProject.value!.id!,
+            {
+              operation: 'mapViewCreate',
+              tableId,
+            },
+            {
+              ...commonFields,
+              fk_geo_data_col_id: form.fk_geo_data_col_id,
+            },
+          )
           break
         case ViewTypes.CALENDAR:
-          data = await $api.dbView.calendarCreate(tableId, {
-            ...form,
-            calendar_range: form.calendar_range.map((range) => ({
-              fk_from_column_id: range.fk_from_column_id,
-              fk_to_column_id: range.fk_to_column_id,
-            })),
-          })
+          data = await $api.internal.postOperation(
+            activeWorkspaceId.value!,
+            openedProject.value!.id!,
+            {
+              operation: 'calendarViewCreate',
+              tableId,
+            },
+            {
+              ...commonFields,
+              fk_cover_image_col_id: form.fk_cover_image_col_id,
+              calendar_range: form.calendar_range.map((range) => ({
+                fk_from_column_id: range.fk_from_column_id,
+                fk_to_column_id: range.fk_to_column_id,
+              })),
+            },
+          )
+          break
+        case ViewTypes.LIST:
+          data = await $api.internal.postOperation(
+            activeWorkspaceId.value!,
+            openedProject.value!.id!,
+            {
+              operation: 'listViewCreate',
+              tableId,
+            },
+            commonFields,
+          )
+          break
+        case ViewTypes.TIMELINE:
+          data = await $api.internal.postOperation(
+            activeWorkspaceId.value!,
+            openedProject.value!.id!,
+            {
+              operation: 'timelineViewCreate',
+              tableId,
+            },
+            {
+              ...commonFields,
+              fk_cover_image_col_id: form.fk_cover_image_col_id,
+              timeline_range: form.timeline_range.map((range) => ({
+                fk_from_column_id: range.fk_from_column_id,
+                fk_to_column_id: range.fk_to_column_id,
+              })),
+            },
+          )
+          break
+        case ViewTypes.GANTT:
+          // Gantt sends a `dependency` field alongside the standard view-create
+          // payload: a per-view DateDependency rule that the backend persists
+          // atomically with the view (fk_gantt_view_id = new view's id).
+          // The view-create form (dlg/View/Create.vue) populates `dependency`
+          // from the table-level rule if any, else from auto-detected date
+          // columns + first self-link. Each Gantt thus owns its own schedule.
+          data = await $api.internal.postOperation(
+            activeWorkspaceId.value!,
+            openedProject.value!.id!,
+            {
+              operation: 'ganttViewCreate',
+              tableId,
+            },
+            {
+              ...commonFields,
+              ...(form.dependency ? { dependency: form.dependency } : {}),
+            },
+          )
           break
       }
 
       if (data) {
+        // Mark fresh Gantt views for first-time setup — the Configure dialog
+        // will auto-open when the new view mounts, so users can review/edit
+        // the auto-picked dependency fields before they're locked in.
+        // Duplicates skip the wizard: the source's rule is cloned by the
+        // backend (View.ts GANTT case), so the duplicate lands already
+        // configured.
+        if (form.type === ViewTypes.GANTT && data.id && !form.copy_from_id) {
+          useGanttSetupDialog().enqueue(data.id)
+        }
+
+        // Get the base_id for the table
+        const table = tablesStore.baseTables.get(activeProjectId.value!)?.find((t) => t.id === tableId)
+        if (!table?.base_id) {
+          console.warn('Could not find base_id for table:', tableId)
+          return null
+        }
+
+        const key = getViewsKey(table.base_id, tableId)
+
         // Add the new view to the store
-        const tableViews = viewsByTable.value.get(tableId) || []
-        viewsByTable.value.set(tableId, [...tableViews, data])
+        const tableViews = viewsByTable.value.get(key) || []
+
+        // Get the first collaborative grid view before
+        const oldFirstCollabGridView = getFirstNonPersonalView(tableViews, {
+          includeViewType: ViewTypes.GRID,
+        })
+
+        viewsByTable.value.set(key, [...tableViews, data])
+
+        // Get the new first collaborative grid view after adding
+        const newFirstCollabGridView = getFirstNonPersonalView([...tableViews, data], {
+          includeViewType: ViewTypes.GRID,
+        })
+
+        // If the first collaborative grid view changed, trigger getMeta
+        if (newFirstCollabGridView?.id !== oldFirstCollabGridView?.id && tableId) {
+          await getMeta({ baseId: table.base_id, tableIdOrTitle: tableId, force: true })
+        }
 
         // Refresh command palette
         refreshCommandPalette()
@@ -349,10 +646,12 @@ export const useViewsStore = defineStore('viewsStore', () => {
   }
 
   const duplicateView = async (view: ViewType): Promise<ViewType | null> => {
-    if (!view?.id) return null
+    if (!view?.id || !view?.base_id) return null
 
-    const views = viewsByTable.value.get(view.fk_model_id) || []
-    const uniqueTitle = generateUniqueTitle(`${view.title} copy`, views, 'title', '_', true)
+    const key = getViewsKey(view.base_id, view.fk_model_id)
+    const views = viewsByTable.value.get(key) || []
+    let uniqueTitle = `${view.title} copy`
+    for (let n = 1; isViewTitleTaken(views, uniqueTitle); n++) uniqueTitle = `${view.title} copy_${n}`
 
     const getViewSpecificProps = (sourceView: ViewType) => {
       const baseProps = {
@@ -391,6 +690,19 @@ export const useViewsStore = defineStore('viewsStore', () => {
                 fk_to_column_id: range.fk_to_column_id as string,
               })) || [],
           }
+        case ViewTypes.TIMELINE:
+          return {
+            ...baseProps,
+            timeline_range:
+              (sourceView.view as TimelineType)?.timeline_range?.map((range) => ({
+                fk_from_column_id: range.fk_from_column_id as string,
+                fk_to_column_id: range.fk_to_column_id as string,
+              })) || [],
+          }
+        case ViewTypes.GANTT:
+          // Gantt duplicates don't need to carry per-view range props — the
+          // new view inherits the table-level DateDependency automatically.
+          return baseProps
         default:
           return baseProps
       }
@@ -398,13 +710,19 @@ export const useViewsStore = defineStore('viewsStore', () => {
 
     const viewSpecificProps = getViewSpecificProps(view)
 
+    // Carry the full source meta across — previously only rowColoringInfo
+    // was extracted, which silently dropped the view icon (meta.icon),
+    // initial-view setting, expanded-record mode, and any other
+    // view-meta knobs the user had configured. Parse once and forward
+    // the whole object; the backend uses it as-is.
+    const sourceMeta = parseProp(view.meta) ?? {}
     const duplicateForm: CreateViewForm = {
       title: uniqueTitle,
       type: view.type,
       description: view.description || '',
       copy_from_id: view.id!,
       row_coloring_mode: view.row_coloring_mode!,
-      meta: parseProp(view.meta)?.rowColoringInfo ? { rowColoringInfo: parseProp(view.meta).rowColoringInfo } : undefined,
+      meta: Object.keys(sourceMeta).length ? sourceMeta : undefined,
       ...viewSpecificProps,
     }
 
@@ -412,17 +730,43 @@ export const useViewsStore = defineStore('viewsStore', () => {
   }
 
   const deleteView = async (view: ViewType) => {
-    if (!view?.id) return
+    if (!view?.id || !view?.base_id) return
 
     const activeViewId = activeView.value?.id
 
     try {
-      await $api.dbView.delete(view.id)
+      await $api.internal.postOperation(
+        activeWorkspaceId.value!,
+        openedProject.value!.id!,
+        {
+          operation: 'viewDelete',
+          viewId: view.id,
+        },
+        {},
+      )
+
+      const key = getViewsKey(view.base_id, view.fk_model_id)
 
       // Remove view from the viewsByTable map
-      const tableViews = viewsByTable.value.get(view.fk_model_id) || []
+      const tableViews = viewsByTable.value.get(key) || []
+
+      // Get the first collaborative grid view before delete
+      const oldFirstCollabGridView = getFirstNonPersonalView(tableViews, {
+        includeViewType: ViewTypes.GRID,
+      })
+
       const updatedViews = tableViews.filter((v) => v.id !== view.id)
-      viewsByTable.value.set(view.fk_model_id, updatedViews)
+      viewsByTable.value.set(key, updatedViews)
+
+      // Get the new first collaborative grid view after delete
+      const newFirstCollabGridView = getFirstNonPersonalView(updatedViews, {
+        includeViewType: ViewTypes.GRID,
+      })
+
+      // If the first collaborative grid view changed after deletion, trigger getMeta
+      if (newFirstCollabGridView?.id !== oldFirstCollabGridView?.id && view.fk_model_id) {
+        await getMeta({ baseId: view.base_id, tableIdOrTitle: view.fk_model_id, force: true })
+      }
 
       // Remove from recent views
       removeFromRecentViews({
@@ -439,8 +783,10 @@ export const useViewsStore = defineStore('viewsStore', () => {
 
       // If we deleted the active view, navigate to default or first view
       if (activeViewId === view.id) {
-        const remainingViews = viewsByTable.value.get(view.fk_model_id) || []
-        const defaultView = remainingViews.find((v) => v.is_default) || remainingViews[0]
+        const key = getViewsKey(view.base_id, view.fk_model_id)
+        const remainingViews = viewsByTable.value.get(key) || []
+        // TODO: use getFirstNonPersonalView(remainingViews, { includeViewType: ViewTypes.GRID }) so we don't default to a personal or non-grid view
+        const defaultView = remainingViews[0]
 
         if (defaultView && activeTable.value) {
           await navigateToView({
@@ -464,20 +810,42 @@ export const useViewsStore = defineStore('viewsStore', () => {
     }
   }
 
-  const updateView = async (viewId: string, updates: Partial<ViewType>): Promise<ViewType | null> => {
+  const updateView = async (
+    viewId: string,
+    updates: Partial<ViewType>,
+    extra?: {
+      is_default_view?: boolean
+    },
+  ): Promise<ViewType | null> => {
     try {
-      const updatedView = await $api.dbView.update(viewId, updates)
+      const updatedView = await $api.internal.postOperation(
+        activeWorkspaceId.value!,
+        openedProject.value!.id!,
+        {
+          operation: 'viewUpdate',
+          viewId,
+        },
+        updates,
+      )
 
-      // Find the table and update the view in the store
-      const tableId = activeView.value?.fk_model_id
-      if (tableId) {
-        const tableViews = viewsByTable.value.get(tableId) || []
+      // Locate the updated view's own bucket. `activeView` is not it — the
+      // sidebar context menu updates views other than the open one, and often
+      // no view is open at all, which silently skipped the store update.
+      const tableId = updatedView?.fk_model_id ?? activeView.value?.fk_model_id
+      const baseId = updatedView?.base_id ?? activeView.value?.base_id
+      if (tableId && baseId) {
+        const key = getViewsKey(baseId, tableId)
+        const tableViews = viewsByTable.value.get(key) || []
         const viewIndex = tableViews.findIndex((v) => v.id === viewId)
 
         if (viewIndex !== -1) {
+          if (extra?.is_default_view && tableId) {
+            await getMeta({ baseId, tableIdOrTitle: tableId, force: true })
+          }
+
           // Replace with the response from API
           tableViews[viewIndex] = updatedView
-          viewsByTable.value.set(tableId, [...tableViews])
+          viewsByTable.value.set(key, [...tableViews])
 
           // Update recent views if title changed
           if (updatedView.title) {
@@ -516,22 +884,76 @@ export const useViewsStore = defineStore('viewsStore', () => {
       if (!args?.skipNetworkCall) {
         switch (viewType) {
           case ViewTypes.GRID:
-            updatedView = await $api.dbView.gridUpdate(viewId, updates)
+            updatedView = await $api.internal.postOperation(
+              activeView.value!.fk_workspace_id!,
+              activeView.value!.base_id!,
+              { operation: 'gridViewUpdate', viewId },
+              updates,
+            )
             break
           case ViewTypes.GALLERY:
-            updatedView = await $api.dbView.galleryUpdate(viewId, updates)
+            updatedView = await $api.internal.postOperation(
+              activeView.value!.fk_workspace_id!,
+              activeView.value!.base_id!,
+              { operation: 'galleryViewUpdate', viewId },
+              updates,
+            )
             break
           case ViewTypes.KANBAN:
-            updatedView = await $api.dbView.kanbanUpdate(viewId, updates)
+            updatedView = await $api.internal.postOperation(
+              activeView.value!.fk_workspace_id!,
+              activeView.value!.base_id!,
+              { operation: 'kanbanViewUpdate', viewId },
+              updates,
+            )
             break
           case ViewTypes.MAP:
-            updatedView = await $api.dbView.mapUpdate(viewId, updates)
+            updatedView = await $api.internal.postOperation(
+              activeView.value!.fk_workspace_id!,
+              activeView.value!.base_id!,
+              { operation: 'mapViewUpdate', viewId },
+              updates,
+            )
             break
           case ViewTypes.CALENDAR:
-            updatedView = await $api.dbView.calendarUpdate(viewId, updates)
+            updatedView = await $api.internal.postOperation(
+              activeView.value!.fk_workspace_id!,
+              activeView.value!.base_id!,
+              { operation: 'calendarViewUpdate', viewId },
+              updates,
+            )
+            break
+          case ViewTypes.TIMELINE:
+            updatedView = await $api.internal.postOperation(
+              activeView.value!.fk_workspace_id!,
+              activeView.value!.base_id!,
+              { operation: 'timelineViewUpdate', viewId },
+              updates,
+            )
+            break
+          case ViewTypes.GANTT:
+            updatedView = await $api.internal.postOperation(
+              activeView.value!.fk_workspace_id!,
+              activeView.value!.base_id!,
+              { operation: 'ganttViewUpdate', viewId },
+              updates,
+            )
             break
           case ViewTypes.FORM:
-            updatedView = await $api.dbView.formUpdate(viewId, updates)
+            updatedView = await $api.internal.postOperation(
+              activeView.value!.fk_workspace_id!,
+              activeView.value!.base_id!,
+              { operation: 'formViewUpdate', viewId },
+              updates,
+            )
+            break
+          case ViewTypes.LIST:
+            updatedView = await $api.internal.postOperation(
+              activeView.value!.fk_workspace_id!,
+              activeView.value!.base_id!,
+              { operation: 'listViewUpdate', viewId },
+              updates,
+            )
             break
           default:
             throw new Error(`Unsupported view type for meta update: ${viewType}`)
@@ -548,13 +970,15 @@ export const useViewsStore = defineStore('viewsStore', () => {
 
       // Find the table and update the view in the store
       const tableId = activeView.value?.fk_model_id
-      if (tableId) {
-        const tableViews = viewsByTable.value.get(tableId) || []
+      const baseId = activeView.value?.base_id
+      if (tableId && baseId) {
+        const key = getViewsKey(baseId, tableId)
+        const tableViews = viewsByTable.value.get(key) || []
         const viewIndex = tableViews.findIndex((v) => v.id === viewId)
 
         if (viewIndex !== -1) {
           tableViews[viewIndex] = updatedView
-          viewsByTable.value.set(tableId, [...tableViews])
+          viewsByTable.value.set(key, [...tableViews])
         }
       }
 
@@ -577,17 +1001,39 @@ export const useViewsStore = defineStore('viewsStore', () => {
     }
   }
 
-  const onViewsTabChange = (page: ViewPageType) => {
-    router.push({
+  const onViewsTabChange = async (page: ViewPageType) => {
+    // Both params below are built from state that is empty until the view
+    // store settles: `activeViewTitleOrId` falls back to
+    // getFirstNonPersonalView(views) — undefined while `views` is still
+    // loading — and `activeViewReadableUrlSlug` is '' until `activeView`
+    // resolves. Pushing then yields a route that mounts nothing and the click
+    // is silently lost: no error, no log, the panel just never opens. Wait for
+    // the state the route depends on, the way loadViews waits for tables.
+    await until(() => !!activeViewTitleOrId.value && !!activeView.value).toBeTruthy({ timeout: 10000 })
+
+    // `toBeTruthy` resolves rather than throws when the timeout elapses, so
+    // re-check instead of pushing a route with unresolved params anyway.
+    if (!activeViewTitleOrId.value || !activeView.value) return
+
+    const location = {
       name: 'index-typeOrId-baseId-index-index-viewId-viewTitle-slugs',
       params: {
         typeOrId: route.value.params.typeOrId,
         baseId: route.value.params.baseId,
         viewId: route.value.params.viewId,
         viewTitle: activeViewTitleOrId.value,
-        slugs: [page],
+        slugs: [activeViewReadableUrlSlug.value, ...(page !== 'view' ? [page] : [])],
       },
-    })
+    }
+
+    // Opening and closing the Tools shell are real history steps; switching
+    // tools inside it is not, or leaving costs one Back per tool visited.
+    if (page !== 'view' && openedViewsTab.value !== 'view') {
+      router.replace(location)
+      return
+    }
+
+    router.push(location)
   }
 
   const changeView = async ({ viewId, tableId, baseId }: { viewId: string | null; tableId: string; baseId: string }) => {
@@ -603,6 +1049,38 @@ export const useViewsStore = defineStore('viewsStore', () => {
     } else if (tableId && viewId) {
       allRecentViews.value = allRecentViews.value.filter((f) => f.viewId !== viewId || f.tableID !== tableId)
     }
+  }
+
+  // Saved recents outlive their views (deleted in another tab, access revoked). Drop the ones the
+  // loaded stores prove gone and refresh titles; a base whose tables or views aren't loaded is kept.
+  // Only a successful load of this workspace's base list counts; lanes are never in that list.
+  function pruneRecentViews() {
+    const wsBases = bases.workspaceBasesMap.get(activeWorkspaceId.value)
+    if (!wsBases) return
+
+    allRecentViews.value = allRecentViews.value.flatMap((rv) => {
+      if (rv.workspaceId !== activeWorkspaceId.value) return [rv]
+
+      const base = wsBases.get(rv.baseId) ?? bases.bases.get(rv.baseId)
+      if (!base && !rv.isLane) return []
+
+      const tables = tablesStore.baseTables.get(rv.baseId)
+      const table = tables?.find((t) => t.id === rv.tableID)
+      if (tables && !table) return []
+
+      const views = viewsByTable.value.get(getViewsKey(rv.baseId, rv.tableID))
+      const view = rv.viewId ? views?.find((v) => v.id === rv.viewId) : undefined
+      if (views && rv.viewId && !view) return []
+
+      return [
+        {
+          ...rv,
+          baseName: base?.title ?? rv.baseName,
+          tableName: table?.title ?? rv.tableName,
+          viewName: view?.title ?? rv.viewName,
+        },
+      ]
+    })
   }
 
   const updateTabTitle = () => {
@@ -624,18 +1102,26 @@ export const useViewsStore = defineStore('viewsStore', () => {
         viewName: activeView.value.title,
         tableName: tableName || '',
         baseName: baseName || '',
-        isDefaultView: !!activeView.value.is_default,
         isSharedView: !!sharedView.value?.id,
       }),
     )
   }
 
-  const updateViewCoverImageColumnId = ({ columnIds, metaId }: { columnIds: Set<string>; metaId: string }) => {
-    if (!viewsByTable.value.get(metaId)) return
+  const updateViewCoverImageColumnId = ({
+    columnIds,
+    metaId,
+    baseId,
+  }: {
+    columnIds: Set<string>
+    metaId: string
+    baseId: string
+  }) => {
+    const key = getViewsKey(baseId, metaId)
+    if (!viewsByTable.value.get(key)) return
 
     let isColumnUsedAsCoverImage = false
 
-    for (const view of viewsByTable.value.get(metaId) || []) {
+    for (const view of viewsByTable.value.get(key) || []) {
       if (
         [_ViewTypes.GALLERY, _ViewTypes.KANBAN].includes(view.type) &&
         view.view?.fk_cover_image_col_id &&
@@ -649,8 +1135,8 @@ export const useViewsStore = defineStore('viewsStore', () => {
     if (!isColumnUsedAsCoverImage) return
 
     viewsByTable.value.set(
-      metaId,
-      (viewsByTable.value.get(metaId) || [])
+      key,
+      (viewsByTable.value.get(key) || [])
         .map((view) => {
           if (
             [_ViewTypes.GALLERY, _ViewTypes.KANBAN].includes(view.type) &&
@@ -714,6 +1200,7 @@ export const useViewsStore = defineStore('viewsStore', () => {
     baseId,
     tableId,
     sourceId,
+    viewSectionId,
   }: {
     title?: string
     type: ViewTypes | 'AI'
@@ -727,6 +1214,7 @@ export const useViewsStore = defineStore('viewsStore', () => {
     baseId: string
     tableId: string
     sourceId?: string
+    viewSectionId?: string
   }) => {
     if (!baseId || !tableId) return
 
@@ -744,6 +1232,7 @@ export const useViewsStore = defineStore('viewsStore', () => {
       'onUpdate:modelValue': closeDialog,
       'baseId': baseId,
       'sourceId': sourceId,
+      viewSectionId,
       'onCreated': async (view?: ViewType) => {
         closeDialog()
 
@@ -769,14 +1258,226 @@ export const useViewsStore = defineStore('viewsStore', () => {
     }
   }
 
+  const isUserViewOwner = (view?: ViewType, _user: User | null = user.value) => {
+    if (!view || !_user) return false
+
+    return (
+      view?.owned_by === _user?.id ||
+      !!(view?.created_by && view.created_by === _user?.id) ||
+      !!(!view?.owned_by && (_user?.base_roles?.[ProjectRoles.OWNER] || _user?.workspace_roles?.[WorkspaceUserRoles.OWNER]))
+    )
+  }
+
+  const getCopyViewConfigBtnAccessStatus = (view: ViewType, from: 'view-action-menu' | 'toolbar' = 'view-action-menu') => {
+    const result = {
+      isDisabled: false,
+      tooltip: '',
+      isVisible: isUIAllowed('viewCreateOrEdit') && showEEFeatures.value,
+    }
+
+    if (!view) return result
+
+    if (view?.lock_type === LockType.Personal && !isUserViewOwner(view)) {
+      result.isDisabled = true
+      result.tooltip = t('tooltip.onlyViewOwnerCanCopyViewConfig')
+
+      if (from === 'toolbar') {
+        result.isVisible = false
+      }
+    } else if (view?.lock_type === LockType.Locked) {
+      result.isDisabled = true
+      result.tooltip = t('msg.info.disabledAsViewLocked')
+
+      if (from === 'toolbar') {
+        result.isVisible = false
+      }
+    } else if (view.base_id) {
+      const key = getViewsKey(view.base_id, view.fk_model_id)
+      if ((viewsByTable.value.get(key) || []).length < 2) {
+        result.isDisabled = true
+        result.tooltip = t('tooltip.youNeedAtLeastOneExistingViewToCopyConfigurations')
+
+        if (from === 'toolbar') {
+          result.isVisible = false
+        }
+      }
+    }
+
+    return result
+  }
+
+  const onOpenCopyViewConfigFromAnotherViewModal = ({
+    defaultOptions,
+    destView = activeView.value,
+    onCopy = (_: ViewSettingOverrideOptions[]) => undefined,
+  }: {
+    defaultOptions?: ViewSettingOverrideOptions[]
+    destView?: ViewType
+    onCopy?: (selectedCopyViewConfigTypes: ViewSettingOverrideOptions[]) => void
+  } = {}) => {
+    if (!destView || !isEeUI || !isUIAllowed('viewCreateOrEdit')) return
+
+    // If destination view is locked or if personal and user is not the owner or if table has only one view then return
+    if (getCopyViewConfigBtnAccessStatus(destView).isDisabled) {
+      return
+    }
+
+    const isOpen = ref(true)
+
+    const { close } = useDialog(DlgViewCopyViewConfigFromAnotherView, {
+      'modelValue': isOpen,
+      'onUpdate:modelValue': closeDialog,
+      'destView': destView,
+      'defaultSelectedCopyViewConfigTypes': defaultOptions,
+      'onCopy': onCopy,
+    })
+
+    function closeDialog() {
+      isOpen.value = false
+      close(1000)
+    }
+  }
+
+  const copyViewConfigurationFromAnotherView = async (
+    destView: ViewType,
+    sourceViewId: string,
+    settingToOverride: ViewSettingOverrideOptions[],
+  ) => {
+    if (!sourceViewId || settingToOverride.length === 0 || !destView) {
+      return
+    }
+
+    try {
+      const res = await $api.internal.postOperation(
+        activeWorkspaceId.value!,
+        destView.base_id!,
+        {
+          operation: 'viewSettingOverride',
+        },
+        {
+          destinationViewId: destView.id!,
+          sourceViewId,
+          settingToOverride,
+        },
+      )
+
+      const defaultView = getFirstNonPersonalView(views.value, {
+        includeViewType: ViewTypes.GRID,
+      })
+
+      if (
+        defaultView?.id === destView.id &&
+        [ViewSettingOverrideOptions.FIELD_ORDER, ViewSettingOverrideOptions.FIELD_VISIBILITY].some((type) =>
+          settingToOverride.includes(type),
+        )
+      ) {
+        // default view col order and visibility is stored in column meta so we have to load it again
+        await getMeta({ baseId: destView.base_id!, tableIdOrTitle: destView.fk_model_id!, force: true })
+      }
+
+      if (res?.view && destView.fk_model_id && destView.base_id) {
+        const key = getViewsKey(destView.base_id, destView.fk_model_id)
+        const tableViews = viewsByTable.value.get(key) || []
+        const viewIndex = tableViews.findIndex((v) => v.id === destView.id)
+
+        if (viewIndex !== -1) {
+          // Replace with the response from API
+          tableViews[viewIndex] = res.view
+          viewsByTable.value.set(key, [...tableViews])
+
+          refreshCommandPalette()
+        }
+      }
+
+      // Reload view meta as well as data if the destination view is the active view
+      if (destView.id === activeView.value?.id) {
+        $eventBus.smartsheetStoreEventBus.emit(SmartsheetStoreEvents.COPIED_VIEW_CONFIG, {
+          viewId: destView.id,
+          copiedOptions: settingToOverride,
+        })
+
+        $eventBus.smartsheetStoreEventBus.emit(SmartsheetStoreEvents.FIELD_RELOAD, {
+          callback: () => {
+            // Load data after fields reload
+            forcedNextTick(() => {
+              // In place; a new grouping falls back to the full reload
+              $eventBus.smartsheetStoreEventBus.emit(SmartsheetStoreEvents.DATA_RELOAD, {
+                tableId: destView.fk_model_id,
+                inPlace: true,
+              })
+            })
+          },
+        })
+      }
+
+      message.toast(t('objects.copyViewConfig.viewConfigurationCopied'))
+
+      return true
+    } catch (e: any) {
+      console.error(e)
+      const errorInfo = await extractSdkResponseErrorMsgv2(e)
+
+      if (errorInfo.error === NcErrorType.ERR_FEATURE_NOT_SUPPORTED) {
+        message.error(errorInfo.message)
+      } else {
+        message.error(t('objects.copyViewConfig.errorOccuredWhileCopyingViewConfiguration'), undefined, {
+          copyText: errorInfo.message,
+        })
+      }
+    }
+  }
+
+  function getViewReadableUrlSlug({ tableTitle, viewOrViewTitle }: { tableTitle?: string; viewOrViewTitle: ViewType | string }) {
+    const viewTitle = ncIsObject(viewOrViewTitle) ? viewOrViewTitle.title : viewOrViewTitle
+
+    return toPlainUrlSlug([tableTitle, viewTitle])
+  }
+
+  /**
+   * Returns true when converting/deleting `excludeViewId` would leave the table
+   * with zero collaborative (or locked) grid views. Used by the view action
+   * menu to block the last-collab-grid guardrail.
+   *
+   * Previous implementation used `grids.length === 1` which fired whenever
+   * the table had exactly one non-personal grid regardless of whether that
+   * grid was the view being edited — so it also blocked actions on unrelated
+   * views (including personal views that weren't changing anything). The
+   * correct semantic is "after removing this view, is there any non-personal
+   * grid left?", which is what the explicit self-exclusion below encodes.
+   */
+  async function hasOnlyOneGridViewInTable(tableId: string, excludeViewId?: string) {
+    await loadViews({
+      tableId,
+    })
+
+    // Find the key in viewsByTable that matches this tableId
+    let key: string | undefined
+    for (const [k] of viewsByTable.value) {
+      if (k.endsWith(`:${tableId}`)) {
+        key = k
+        break
+      }
+    }
+
+    if (!key) return false
+
+    const grids = viewsByTable.value
+      .get(key)
+      ?.filter((v) => v.id !== excludeViewId && v.type === ViewTypes.GRID && v.lock_type !== LockType.Personal)
+    return (grids?.length ?? 0) === 0
+  }
+
   watch(
-    () => tablesStore.activeTableId,
-    async (newId, oldId) => {
-      if (newId === oldId) return
+    [() => tablesStore.activeTableId, () => activeProjectId.value],
+    async ([newId, newProjectId], [oldId, oldProjectId]) => {
       if (isPublic.value) {
         isViewsLoading.value = false
         return
       }
+
+      if (!newId || !newProjectId) return
+
+      if (newId === oldId && newProjectId === oldProjectId) return
 
       isViewDataLoading.value = true
 
@@ -799,22 +1500,58 @@ export const useViewsStore = defineStore('viewsStore', () => {
 
     const tableName = tablesStore.baseTables.get(view.base_id)?.find((t) => t.id === view.fk_model_id)?.title
 
-    const baseName = bases.basesList.find((p) => p.id === view.base_id)?.title
+    const base = bases.basesList.find((p) => p.id === view.base_id)
     allRecentViews.value = [
       {
         viewId: view.id,
         baseId: view.base_id as string,
         tableID: view.fk_model_id,
-        isDefault: !!view.is_default,
-        viewName: view.is_default ? (tableName as string) : view.title,
+        viewName: view.title,
         viewType: view.type,
         workspaceId: activeWorkspaceId.value,
         tableName: tableName as string,
-        baseName: baseName as string,
+        baseName: base?.title as string,
+        managed_app_master: base?.managed_app_master,
+        managed_app_id: base?.managed_app_id,
+        iconColor: parseProp(base?.meta).iconColor,
+        isDefault: !!view.is_default,
+        viewedAt: new Date().toISOString(),
+        isLane: !!base?.is_lane_instance,
       },
       ...allRecentViews.value.filter((f) => f.viewId !== view.id || f.tableID !== view.fk_model_id),
     ]
   })
+
+  // Recent views survive reloads (Cmd+L), stored per user and workspace; loading merges so
+  // views opened this session stay on top.
+  watch(
+    () => [user.value?.id, activeWorkspaceId.value] as const,
+    ([userId, workspaceId], prev) => {
+      // Signed out, or someone else signed in: clear before loading, so only this user's list merges.
+      if (!userId || (prev && prev[0] !== userId)) allRecentViews.value = []
+      if (!userId || !workspaceId) return
+      const saved: RecentView[] = userLocalStorageInfoManager.get(userId, workspaceId, 'recentViews') ?? []
+      const seen = new Set(allRecentViews.value.map((v) => `${v.tableID}:${v.viewId}`))
+      allRecentViews.value = [...allRecentViews.value, ...saved.filter((v) => !seen.has(`${v.tableID}:${v.viewId}`))]
+    },
+    { immediate: true },
+  )
+
+  watch(
+    allRecentViews,
+    (views) => {
+      const userId = user.value?.id
+      const workspaceId = activeWorkspaceId.value
+      if (!userId || !workspaceId) return
+      userLocalStorageInfoManager.set(
+        userId,
+        workspaceId,
+        'recentViews',
+        views.filter((v) => v.workspaceId === workspaceId).slice(0, 50),
+      )
+    },
+    { deep: true },
+  )
 
   watch(
     () => [activeView.value?.title, activeView.value?.id],
@@ -822,6 +1559,50 @@ export const useViewsStore = defineStore('viewsStore', () => {
       updateTabTitle()
     },
     {
+      flush: 'post',
+    },
+  )
+
+  /**
+   * Keeps the browser URL slug in sync with the view's readable slug.
+   * Triggers only when:
+   * - The current browser URL slug is missing, OR
+   * - The browser URL slug does not match the view's readable slug.
+   */
+  watch(
+    [activeViewReadableUrlSlug, activeViewUrlSlug],
+    ([newactiveViewReadableUrlSlug, newActiveViewUrlSlug]) => {
+      if (!newactiveViewReadableUrlSlug) return
+
+      // Decode both sides before comparing to avoid encoded vs decoded mismatch
+      // (Nuxt auto-decodes route params; older URLs may carry encoded slugs)
+      try {
+        if (decodeURIComponent(newActiveViewUrlSlug) === decodeURIComponent(newactiveViewReadableUrlSlug)) return
+      } catch {
+        if (newActiveViewUrlSlug === newactiveViewReadableUrlSlug) return
+      }
+
+      const slugs = (route.value.params.slugs as string[]) || []
+
+      const newSlug = [newactiveViewReadableUrlSlug]
+
+      if (slugs.length > 1) {
+        newSlug.push(...slugs.slice(1))
+      }
+
+      router.replace({
+        name: 'index-typeOrId-baseId-index-index-viewId-viewTitle-slugs',
+        params: {
+          ...route.value.params,
+          viewTitle: route.value.params.viewTitle || activeView.value?.id,
+          slugs: newSlug,
+        },
+        query: route.value.query,
+        force: true,
+      })
+    },
+    {
+      immediate: true,
       flush: 'post',
     },
   )
@@ -850,6 +1631,8 @@ export const useViewsStore = defineStore('viewsStore', () => {
     lastOpenedViewId,
     activeViewRowColorInfo,
     sharedView,
+    isPublic,
+    isActiveViewFieldHeaderVisible,
 
     // Methods
     createView,
@@ -860,13 +1643,24 @@ export const useViewsStore = defineStore('viewsStore', () => {
     onViewsTabChange,
     navigateToView,
     changeView,
+    hasOnlyOneGridViewInTable,
     removeFromRecentViews,
+    pruneRecentViews,
     refreshViewTabTitle: refreshViewTabTitle.trigger,
     updateViewCoverImageColumnId,
     duplicateView,
     setCurrentViewExpandedFormMode,
     setCurrentViewExpandedFormAttachmentColumn,
     onOpenViewCreateModal,
+    getViewReadableUrlSlug,
+    onOpenCopyViewConfigFromAnotherViewModal,
+    copyViewConfigurationFromAnotherView,
+    isUserViewOwner,
+    getCopyViewConfigBtnAccessStatus,
+    isShowEveryonePersonalViewsEnabled,
+    isListViewEnabled,
+    blockListView,
+    showUpgradeToUseListView,
   }
 })
 

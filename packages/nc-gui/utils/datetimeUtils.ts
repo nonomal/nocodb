@@ -58,7 +58,21 @@ export const hookLogFormatter = (date: string) => {
 }
 
 export function parseFlexibleDate(dateString: string) {
-  const formats = ['YYYY-MM-DD', 'YYYY/MM/DD', 'DD/MM/YYYY', 'DD-MM-YYYY', 'MM/DD/YYYY', 'MM-DD-YYYY']
+  const formats = [
+    'YYYY-MM-DD',
+    'YYYY/MM/DD',
+    'YYYY MM DD',
+
+    'DD-MM-YYYY',
+    'DD/MM/YYYY',
+    'DD MM YYYY',
+    'DD.MM.YYYY',
+    'DD.MM.YY',
+
+    'MM-DD-YYYY',
+    'MM/DD/YYYY',
+    'MM DD YYYY',
+  ]
 
   for (const format of formats) {
     const date = dayjs(dateString, format, true)
@@ -68,8 +82,10 @@ export function parseFlexibleDate(dateString: string) {
   }
 }
 
-const timezones = getTimeZones({ includeUtc: true })
+let timezones: ReturnType<typeof getTimeZones> | undefined
 export function getTimeZoneFromName(name: string = Intl.DateTimeFormat().resolvedOptions().timeZone) {
+  // Built on first use: ~50ms, and most screens never need it.
+  timezones ??= getTimeZones({ includeUtc: true })
   let timezone = timezones.find((k) => isSameTimezone(k.name, name))
 
   if (!timezone) {
@@ -81,6 +97,23 @@ export function getTimeZoneFromName(name: string = Intl.DateTimeFormat().resolve
   }
 
   return timezone
+}
+
+// @vvo/tzdb holds one static abbreviation (NZST all year); Intl knows the DST name
+export function getTimezoneAbbreviation(name?: string, date: Date = new Date()) {
+  const timezone = getTimeZoneFromName(name)
+  if (!timezone) return undefined
+  try {
+    const abbr = new Intl.DateTimeFormat(`en-${timezone.countryCode}`, {
+      timeZone: name ?? timezone.name,
+      timeZoneName: 'short',
+    })
+      .formatToParts(date)
+      .find((p) => p.type === 'timeZoneName')?.value
+    // Intl has no name for many zones and falls back to "GMT+9"
+    if (abbr && !/^(GMT|UTC)[+-]/.test(abbr)) return abbr
+  } catch {}
+  return timezone.abbreviation
 }
 
 export function withTimezone(timezone?: string) {

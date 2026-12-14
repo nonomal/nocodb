@@ -1,6 +1,18 @@
 import moment from 'moment';
-import { AuditV1OperationTypes, SqlUiFactory, UITypes } from 'nocodb-sdk';
-import Airtable from 'airtable';
+import {
+  AirtableImportIssueCategory,
+  AirtableImportIssueKind,
+  AuditV1OperationTypes,
+  generateUniqueCopyName,
+  isCreatedOrLastModifiedTimeCol,
+  isSupportedDisplayValueColumn,
+  isSystemColumn,
+  OperationSource,
+  ROLLUP_FORMULA_FUNCTION,
+  SortOrderBy,
+  SqlUiFactory,
+  UITypes,
+} from 'nocodb-sdk';
 import hash from 'object-hash';
 import dayjs from 'dayjs';
 import utc from 'dayjs/plugin/utc';
@@ -11,23 +23,36 @@ import { Injectable, Logger } from '@nestjs/common';
 import PQueue from 'p-queue';
 import { JobsLogService } from '../jobs-log.service';
 import FetchAT from './helpers/fetchAT';
+import type { ATSession } from './helpers/fetchAT';
 import { importData } from './helpers/readAndProcessData';
+import {
+  buildSharedViewImport,
+  isSharedViewPayload,
+} from './helpers/sharedView';
 import EntityMap from './helpers/EntityMap';
+import { ATImportEngine } from './engine';
 import type {
   AirtableImportFailPayload,
   AirtableImportPayload,
   NcRequest,
 } from 'nocodb-sdk';
 import type { Job } from 'bull';
-import type { UserType } from 'nocodb-sdk';
+import type {
+  AirtableImportIssue,
+  AirtableImportReport,
+  UserType,
+} from 'nocodb-sdk';
 import type { AtImportJobData } from '~/interface/Jobs';
+import type { NcContext } from '~/interface/config';
+import type { SharedViewImport } from './helpers/sharedView';
 import {
   extractNonSystemProps,
   generateAuditV1Payload,
   transformToSnakeCase,
 } from '~/utils';
-import { type Base, Model, Source } from '~/models';
+import { type Base, Model, Source, SyncSource } from '~/models';
 import { sanitizeColumnName } from '~/helpers';
+import { getUniqueColumnAliasName } from '~/helpers/getUniqueName';
 import { AttachmentsService } from '~/services/attachments.service';
 import { ColumnsService } from '~/services/columns.service';
 import { BulkDataAliasService } from '~/services/bulk-data-alias.service';
@@ -100,6 +125,18 @@ const selectColors = {
   grayDarker: '#444',
 };
 
+// Jobs queued before the token left the payload still carry it.
+export const withSyncCredentials = async (
+  context: NcContext,
+  data: AtImportJobData,
+): Promise<AtImportJobData & { apiKey?: string }> => {
+  if ('apiKey' in data || !data.syncId) return data;
+
+  const syncSource = await SyncSource.get(context, data.syncId);
+
+  return { ...data, apiKey: syncSource?.details?.apiKey };
+};
+
 @Injectable()
 export class AtImportProcessor {
   private readonly debugLog = debug('nc:jobs:at-import');
@@ -130,7 +167,21 @@ export class AtImportProcessor {
 
     const context = job.data.context;
 
-    const syncDB = job.data;
+    const syncDB = await withSyncCredentials(context, job.data);
+
+    // Jobs queued by an older pod carry the token; keep it out of the stored job.
+    if ('apiKey' in job.data && typeof job.update === 'function') {
+      const { apiKey: _apiKey, ...data } = job.data as AtImportJobData & {
+        apiKey?: string;
+      };
+      try {
+        await job.update(data);
+      } catch (e) {
+        logger.warn(
+          `Could not drop the token from job ${job.id}: ${e?.message}`,
+        );
+      }
+    }
 
     const parentAuditId = await Noco.ncAudit.genNanoid(MetaTable.AUDIT);
     const req = {
@@ -144,20 +195,22 @@ export class AtImportProcessor {
       ncParentAuditId: parentAuditId,
     } as NcRequest;
 
-    await Audit.insert(
-      await generateAuditV1Payload<AirtableImportPayload>(
-        AuditV1OperationTypes.AIRTABLE_IMPORT,
-        {
-          context,
-          details: {
-            airtable_sync_id: syncDB.syncId,
-            ...transformToSnakeCase(extractNonSystemProps(syncDB.options)),
+    if (Noco.isEE()) {
+      await Audit.insert(
+        await generateAuditV1Payload<AirtableImportPayload>(
+          AuditV1OperationTypes.AIRTABLE_IMPORT,
+          {
+            context,
+            details: {
+              airtable_sync_id: syncDB.syncId,
+              ...transformToSnakeCase(extractNonSystemProps(syncDB.options)),
+            },
+            req,
+            id: parentAuditId,
           },
-          req,
-          id: parentAuditId,
-        },
-      ),
-    );
+        ),
+      );
+    }
 
     const sMapEM = new EntityMap('aTblId', 'ncId', 'ncName', 'ncParent');
     await sMapEM.init();
@@ -216,6 +269,9 @@ export class AtImportProcessor {
     };
 
     let atBase, atBaseId;
+    let atSession: ATSession;
+    // set when the link is a shared view rather than a shared base
+    let sharedView: SharedViewImport | undefined;
     const start = Date.now();
     const enableErrorLogs = false;
     const generate_migrationStats = true;
@@ -227,29 +283,50 @@ export class AtImportProcessor {
     const nestedRollupTbl: any[] = [];
     const ncSysFields = { id: 'ncRecordId', hash: 'ncRecordHash' };
     const storeLinks = false;
-    const ncLinkDataStore: any = {};
+    const ncLinkDataStore = new Map<
+      string,
+      Map<string, { id: string; fields: Map<string, unknown> }>
+    >();
     const insertedAssocRef: any = {};
 
-    const atNcAliasRef: {
-      [ncTableId: string]: {
-        [ncTitle: string]: string;
-      };
-    } = {};
+    // ncTableId -> ncTitle -> Airtable link name
+    const atNcAliasRef = new Map<string, Map<string, string>>();
 
-    const atFieldAliasToNcFieldAlias = {};
+    // ncTableTitle -> Airtable field alias -> nc field title
+    const atFieldAliasToNcFieldAlias = new Map<string, Map<string, string>>();
 
-    const addFieldAlias = (ncTableTitle, atFieldAlias, ncFieldAlias) => {
-      if (!atFieldAliasToNcFieldAlias[ncTableTitle]) {
-        atFieldAliasToNcFieldAlias[ncTableTitle] = {};
+    const addFieldAlias = (
+      ncTableTitle: string,
+      atFieldAlias: string,
+      ncFieldAlias: string,
+    ) => {
+      if (!atFieldAliasToNcFieldAlias.has(ncTableTitle)) {
+        atFieldAliasToNcFieldAlias.set(ncTableTitle, new Map());
       }
-      atFieldAliasToNcFieldAlias[ncTableTitle][atFieldAlias] = ncFieldAlias;
+      atFieldAliasToNcFieldAlias
+        .get(ncTableTitle)
+        .set(atFieldAlias, ncFieldAlias);
     };
-
-    const getNcFieldAlias = (ncTableTitle, atFieldAlias) => {
-      return atFieldAliasToNcFieldAlias[ncTableTitle][atFieldAlias];
-    };
-
+    const getUniqueNameGenerator = createUniqueNameGenerators();
     const uniqueTableNameGen = getUniqueNameGenerator('sheet');
+
+    const getNcFieldAlias = (ncTableTitle: string, atFieldAlias: string) => {
+      return atFieldAliasToNcFieldAlias.get(ncTableTitle)?.get(atFieldAlias);
+    };
+
+    // Track existing table names (populate at start with existing tables)
+    const existingTableTitles: string[] = [];
+
+    // Track view names per table (key: tableId, value: array of view names)
+    const viewNamesByTable = new Map<string, string[]>();
+
+    // Helper to get or initialize view names array for a table
+    const getViewNames = (tableId: string): string[] => {
+      if (!viewNamesByTable.has(tableId)) {
+        viewNamesByTable.set(tableId, []);
+      }
+      return viewNamesByTable.get(tableId)!;
+    };
 
     // run time counter (statistics)
     const rtc = {
@@ -265,26 +342,117 @@ export class AtImportProcessor {
         count: 0,
         time: 0,
       },
-      migrationSkipLog: {
-        count: 0,
-        log: [],
-      },
       data: {
         records: 0,
         nestedLinks: 0,
       },
     };
 
-    const updateMigrationSkipLog = (tbl, col, type, reason?) => {
-      rtc.migrationSkipLog.count++;
-      rtc.migrationSkipLog.log.push(
-        `tn[${tbl}] cn[${col}] type[${type}] :: ${reason}`,
-      );
+    // Everything that did not come across as-is; returned as the job result.
+    const issues: AirtableImportIssue[] = [];
+    const issueLabel: Record<AirtableImportIssueKind, string> = {
+      [AirtableImportIssueKind.SKIPPED]: 'Skipped',
+      [AirtableImportIssueKind.APPROXIMATED]: 'Approximated',
+      [AirtableImportIssueKind.FAILED]: 'Failed',
+    };
+
+    const recordIssue = (issue: AirtableImportIssue) => {
+      issues.push(issue);
+      const where = [issue.table, issue.view].filter(Boolean).join(' / ');
+      const field = issue.field
+        ? `${issue.field}${
+            issue.airtable_type ? ` (${issue.airtable_type})` : ''
+          }`
+        : '';
       logWarning(
-        `Skipped${tbl ? ` ${tbl} :: ` : ``}${col ? `${col}` : ``}${
-          type ? ` (${type})` : ``
-        } :: ${reason}`,
+        `${issueLabel[issue.kind]} ${[where, field, issue.reason]
+          .filter(Boolean)
+          .join(' :: ')}`,
       );
+    };
+
+    const updateMigrationSkipLog = (
+      tbl: string,
+      col: string,
+      type: string,
+      reason?: string,
+      extra?: Partial<AirtableImportIssue>,
+    ) => {
+      recordIssue({
+        kind: AirtableImportIssueKind.SKIPPED,
+        category: AirtableImportIssueCategory.COLUMN,
+        table: tbl,
+        field: col,
+        airtable_type: type,
+        reason,
+        ...extra,
+      });
+    };
+
+    const buildReport = (): AirtableImportReport => {
+      const counts = {
+        [AirtableImportIssueKind.SKIPPED]: 0,
+        [AirtableImportIssueKind.APPROXIMATED]: 0,
+        [AirtableImportIssueKind.FAILED]: 0,
+      };
+      const byCategory: AirtableImportReport['by_category'] = {};
+      for (const issue of issues) {
+        counts[issue.kind]++;
+        byCategory[issue.category] = (byCategory[issue.category] ?? 0) + 1;
+      }
+      return {
+        version: 1,
+        summary: {
+          tables: ncSchema.tables.length,
+          columns: ncSchema.tables.reduce(
+            (n, t) =>
+              n + (t.columns ?? []).filter((c) => !isSystemColumn(c)).length,
+            0,
+          ),
+          views: rtc.view.total,
+          filters: rtc.filter,
+          sorts: rtc.sort,
+          records: rtc.data.records,
+          nested_links: rtc.data.nestedLinks,
+          duration_ms: Date.now() - start,
+        },
+        counts,
+        by_category: byCategory,
+        ...fitIssues(),
+      };
+    };
+
+    // The report is stored in nc_jobs.result, a TEXT column (64KB on MySQL).
+    // Keep the issue list under that; counts above still cover every issue.
+    const MAX_REPORT_ISSUE_BYTES = 48 * 1024;
+    const fitIssues = () => {
+      const kept: AirtableImportIssue[] = [];
+      let size = 0;
+      for (const issue of issues) {
+        size += Buffer.byteLength(JSON.stringify(issue));
+        if (size > MAX_REPORT_ISSUE_BYTES) break;
+        kept.push(issue);
+      }
+      return kept.length < issues.length
+        ? { issues: kept, truncated: issues.length - kept.length }
+        : { issues: kept };
+    };
+
+    // One failing item must not take the whole import down with it.
+    const guard = async <T>(
+      issue: Omit<AirtableImportIssue, 'kind' | 'reason'>,
+      fn: () => Promise<T>,
+    ): Promise<T | undefined> => {
+      try {
+        return await fn();
+      } catch (e) {
+        recordIssue({
+          ...issue,
+          kind: AirtableImportIssueKind.FAILED,
+          reason: e?.message ?? `${e}`,
+        });
+        return undefined;
+      }
     };
 
     // mapping table
@@ -292,20 +460,21 @@ export class AtImportProcessor {
 
     const getAirtableSchema = async (sDB) => {
       const start = Date.now();
-
       if (!sDB.shareId)
         throw {
           message:
-            'Invalid Shared Base ID :: Ensure www.airtable.com/<SharedBaseID> is accessible. Refer https://bit.ly/3x0OdXI for details',
+            'Invalid Airtable link :: Use a shared base or shared view link (airtable.com/app.../shr...). Refer https://dub.sh/import-airtable-to-nocodb for details',
         };
 
       if (sDB.shareId.startsWith('exp')) {
         const template = await FetchAT.readTemplate(sDB.shareId);
-        await FetchAT.initialize(template.template.exploreApplication.shareId);
+        atSession = await FetchAT.initialize(
+          template.template.exploreApplication.shareId,
+        );
       } else {
-        await FetchAT.initialize(sDB.shareId, sDB.appId);
+        atSession = await FetchAT.initialize(sDB.shareId, sDB.appId);
       }
-      const ft = await FetchAT.read();
+      const ft = await FetchAT.read(atSession);
       const duration = Date.now() - start;
       rtc.fetchAt.count++;
       rtc.fetchAt.time += duration;
@@ -313,13 +482,37 @@ export class AtImportProcessor {
       if (!ft.baseId) {
         throw {
           message:
-            'Invalid Shared Base ID :: Ensure www.airtable.com/<SharedBaseID> is accessible. Refer https://bit.ly/3x0OdXI for details',
+            'Invalid Airtable link :: Use a shared base or shared view link (airtable.com/app.../shr...). Refer https://dub.sh/import-airtable-to-nocodb for details',
+        };
+      }
+
+      atBaseId = ft.baseId;
+
+      if (isSharedViewPayload(ft.schema)) {
+        sharedView = buildSharedViewImport(ft.schema);
+        atBase = sharedView.atBase;
+        g_aTblSchema = sharedView.tableSchemas;
+        logBasic(
+          `Shared view :: '${sharedView.tableSchemas[0].name}' / '${sharedView.view.name}' (${sharedView.rowCount} records)`,
+        );
+        return { tableSchemas: sharedView.tableSchemas };
+      }
+
+      if (!sDB.apiKey && sDB.options.syncData) {
+        throw {
+          message:
+            'A personal access token is required to import records from a shared base. Shared view links do not need one.',
         };
       }
 
       const file = ft.schema;
-      atBaseId = ft.baseId;
-      atBase = new Airtable({ apiKey: sDB.apiKey }).base(atBaseId);
+      // the Airtable SDK throws without a token, and only records need it
+      if (sDB.options.syncData) {
+        atBase = ATImportEngine.get().atBase({
+          apiKey: sDB.apiKey,
+          baseId: atBaseId,
+        });
+      }
       // store copy of airtable schema globally
       g_aTblSchema = file.tableSchemas;
 
@@ -327,8 +520,11 @@ export class AtImportProcessor {
     };
 
     const getViewData = async (viewId) => {
+      // a shared view carries its own config; readData is not allowed for it
+      if (sharedView) return sharedView.view;
+
       const start = Date.now();
-      const ft = await FetchAT.readView(viewId);
+      const ft = await FetchAT.readView(viewId, atSession);
       const duration = Date.now() - start;
       rtc.fetchAt.count++;
       rtc.fetchAt.time += duration;
@@ -344,7 +540,7 @@ export class AtImportProcessor {
 
     // base mapping table
     const aTblNcTypeMap = {
-      foreignKey: UITypes.Links,
+      foreignKey: UITypes.LinkToAnotherRecord,
       text: UITypes.SingleLineText,
       multilineText: UITypes.LongText,
       richText: UITypes.LongText,
@@ -403,6 +599,16 @@ export class AtImportProcessor {
             tn: sheetObj.name,
             cn: column.name,
           };
+      }
+    };
+
+    const aTbl_getColumn = (
+      colId,
+    ): { tn: string; cn: string; type: string } | undefined => {
+      for (const sheetObj of g_aTblSchema) {
+        const column = sheetObj.columns.find((col) => col.id === colId);
+        if (column)
+          return { tn: sheetObj.name, cn: column.name, type: column.type };
       }
     };
 
@@ -477,7 +683,10 @@ export class AtImportProcessor {
 
     // retrieve additional options associated with selected data types
     //
-    const getNocoTypeOptions = async (col: any): Promise<any> => {
+    const getNocoTypeOptions = async (
+      col: any,
+      tableName?: string,
+    ): Promise<any> => {
       switch (col.type) {
         case 'select':
         case 'multiSelect': {
@@ -486,10 +695,20 @@ export class AtImportProcessor {
           //
           const options = [];
           let order = 1;
-          for (const [, value] of Object.entries(col.typeOptions.choices)) {
+          // Follow Airtable's displayed option order (choiceOrder) so sorts
+          // migrated as option-order sorts match.
+          const choices = col.typeOptions.choices ?? {};
+          const choiceOrder: string[] = (
+            col.typeOptions.choiceOrder ?? []
+          ).filter((id: string) => choices[id]);
+          const orderedChoiceIds = [
+            ...choiceOrder,
+            ...Object.keys(choices).filter((id) => !choiceOrder.includes(id)),
+          ];
+          for (const value of orderedChoiceIds.map((id) => choices[id])) {
             // max length of option is 255 chars
             // truncate to 255 chars if character if exceeds above 255
-            (value as any).name = (value as any).name?.slice(0, 255);
+            (value as any).name = (value as any).name?.slice(0, 255).trim();
 
             // replace commas with dot for multiselect
             if (col.type === 'multiSelect') {
@@ -499,13 +718,37 @@ export class AtImportProcessor {
             if ((value as any).name === '') {
               (value as any).name = 'nc_empty';
             }
-            // skip duplicates (we don't allow them)
-            if (options.find((el) => el.title === (value as any).name)) {
-              logWarning(
-                `Duplicate select option found: ${col.name} :: ${
-                  (value as any).name
-                }`,
+            // nc option titles are unique (case-insensitively on MySQL, where
+            // they back an ENUM/SET), Airtable's are not: fold a duplicate into
+            // the option already created, and still map its choice id so view
+            // filters naming it resolve.
+            const caseInsensitive = ['mysql', 'mysql2'].includes(
+              getRootDbType(),
+            );
+            const sameTitle = (a: string, b: string) =>
+              caseInsensitive ? a?.toLowerCase() === b?.toLowerCase() : a === b;
+            const existing = options.find((el) =>
+              sameTitle(el.title, (value as any).name),
+            );
+            if (existing) {
+              await sMap.addToMappingTbl(
+                (value as any).id,
+                undefined,
+                existing.title,
               );
+              recordIssue({
+                kind: AirtableImportIssueKind.APPROXIMATED,
+                category: AirtableImportIssueCategory.SELECT_OPTION,
+                table: tableName,
+                field: col.name,
+                airtable_type: col.type,
+                reason:
+                  existing.title === (value as any).name
+                    ? `Airtable has more than one option named '${existing.title}'; kept as one`
+                    : `option '${(value as any).name}' merged into '${
+                        existing.title
+                      }', which differs only in case`,
+              });
               continue;
             }
             options.push({
@@ -547,20 +790,32 @@ export class AtImportProcessor {
           rtc.view.total = tblSchema.length;
         }
 
+        // set tblSchema[i].name to not be duplicated with existing tables
+        tblSchema[i].name = generateUniqueCopyName(
+          tblSchema[i].name,
+          existingTableTitles,
+          { prefix: null, separator: '_', counterFormat: '{counter}' },
+        );
         // Enable to use aTbl identifiers as is: table.id = tblSchema[i].id;
         table.title = tblSchema[i].name;
+        // Track this table name for subsequent imports in this session
+        existingTableTitles.push(table.title);
+
         let sanitizedName = sanitizeColumnName(
           tblSchema[i].name,
           getRootDbType(),
         );
 
-        // truncate to 50 chars if character if exceeds above 50
-        // upto 64 should be fine but we are keeping it to 50 since
-        // meta base adds prefix as well
-        sanitizedName = sanitizedName?.slice(0, 50);
+        // truncate to 47 chars to leave room for _XX suffix (e.g., _2, _10)
+        sanitizedName = sanitizedName?.slice(0, 47);
 
         // check for duplicate and populate a unique name if already exist
         table.table_name = uniqueTableNameGen(sanitizedName);
+
+        // add description to table
+        if (tblSchema[i].description) {
+          table.description = tblSchema[i].description;
+        }
 
         table.columns = [];
 
@@ -606,7 +861,12 @@ export class AtImportProcessor {
             table.table_name,
           );
 
-          addFieldAlias(table.title, col.name, ncName.title);
+          // keyed the way lookups normalize the Airtable name
+          addFieldAlias(
+            table.title,
+            col.name.trim().replace(/\./g, '_'),
+            ncName.title,
+          );
 
           const ncCol: any = {
             // Enable to use aTbl identifiers as is: id: col.id,
@@ -614,6 +874,11 @@ export class AtImportProcessor {
             column_name: ncName.column_name,
             uidt: getNocoType(col),
           };
+
+          // Add description to column
+          if (col?.description) {
+            ncCol.description = col.description;
+          }
 
           // not supported datatype: pure formula field
           // allow formula based computed fields (created time/ modified time to go through)
@@ -676,7 +941,7 @@ export class AtImportProcessor {
           }
 
           // additional column parameters when applicable
-          const colOptions = await getNocoTypeOptions(col);
+          const colOptions = await getNocoTypeOptions(col, tblSchema[i].name);
 
           switch (colOptions.type) {
             case 'select':
@@ -705,6 +970,61 @@ export class AtImportProcessor {
       return tables;
     };
 
+    // A table the server rejects in one step is recreated bare and filled in
+    // column by column, so one bad column costs that column, not the import.
+    // Only a table that cannot be created even bare is fatal.
+    const createTableResilient = async (tableDef: any) => {
+      const create = (table: any) =>
+        this.tablesService.tableCreate(context, {
+          sourceId: syncDB.sourceId,
+          baseId: ncCreatedProjectSchema.id,
+          table,
+          user: syncDB.user,
+          req,
+          operationSource: OperationSource.AT_IMPORT,
+          trimTableName: true,
+        });
+      const copyColumns = (columns: any[]) => columns.map((c) => ({ ...c }));
+
+      try {
+        return await create({
+          ...tableDef,
+          columns: copyColumns(tableDef.columns),
+        });
+      } catch (e) {
+        logWarning(
+          `${tableDef.title} :: could not be created in one step (${e.message}); retrying column by column`,
+        );
+      }
+
+      const isSystem = (c) => c.system || c.pk || c.column_name === 'id';
+      const bare: any = await create({
+        ...tableDef,
+        columns: copyColumns(tableDef.columns.filter(isSystem)),
+      });
+      for (const column of tableDef.columns.filter((c) => !isSystem(c))) {
+        await guard(
+          {
+            category: AirtableImportIssueCategory.COLUMN,
+            table: tableDef.title,
+            field: column.title,
+          },
+          () =>
+            this.columnsService.columnAdd(context, {
+              tableId: bare.id,
+              column: { ...column },
+              req,
+              user: syncDB.user,
+              operationSource: OperationSource.AT_IMPORT,
+            }),
+        );
+      }
+      return this.tablesService.getTableWithAccessibleViews(context, {
+        tableId: bare.id,
+        user: { ...syncDB.user, base_roles: { owner: true } },
+      });
+    };
+
     const nocoCreateBaseSchema = async (aTblSchema) => {
       // base schema preparation: exclude
       const tables: any[] = await tablesPrepare(aTblSchema);
@@ -716,13 +1036,7 @@ export class AtImportProcessor {
         logDetailed(`NC API: base.tableCreate ${tables[idx].title}`);
 
         let _perfStart = recordPerfStart();
-        const table = await this.tablesService.tableCreate(context, {
-          sourceId: syncDB.sourceId,
-          baseId: ncCreatedProjectSchema.id,
-          table: tables[idx],
-          user: syncDB.user,
-          req,
-        });
+        const table: any = await createTableResilient(tables[idx]);
         recordPerfStats(_perfStart, 'dbTable.create');
 
         updateNcTblSchema(table);
@@ -770,10 +1084,12 @@ export class AtImportProcessor {
         await this.viewsService.viewUpdate(context, {
           viewId: view.list[0].id,
           view: { title: aTbl_grid.name },
-          user: syncDB.user,
           req,
         });
         recordPerfStats(_perfStart, 'dbView.update');
+
+        // tracked under its final title: the pre-rename one is the table's
+        getViewNames(table.id).push(aTbl_grid.name);
 
         await updateNcTblSchemaById(table.id);
 
@@ -788,6 +1104,90 @@ export class AtImportProcessor {
       return tables;
     };
 
+    // Auto-created reverse link columns are titled after their parent table
+    // (`Projects`, `Projects1`, ...), so one may already hold the title an
+    // Airtable field needs. Move such an occupant aside on a placeholder (its
+    // own turn renames it properly); any other occupant keeps its title and
+    // the newcomer is suffixed instead.
+    const claimColumnTitle = async (
+      tbl: any,
+      title: string,
+      exceptColumnId?: string,
+    ): Promise<string> => {
+      const occupant = tbl.columns.find(
+        (c) => c.id !== exceptColumnId && c.title === title,
+      );
+      if (!occupant) return title;
+      if (!isLinksOrLTAR(occupant)) {
+        return getUniqueColumnAliasName(tbl.columns, title);
+      }
+      const placeholder = getUniqueColumnAliasName(tbl.columns, occupant.title);
+      logDetailed(
+        `NC API: dbTableColumn.update park symmetric column ${occupant.title} as ${placeholder}`,
+      );
+      const _perfStart = recordPerfStart();
+      const parked: any = await this.columnsService.columnUpdate(context, {
+        columnId: occupant.id,
+        column: { ...occupant, title: placeholder },
+        user: syncDB.user,
+        req,
+      });
+      recordPerfStats(_perfStart, 'dbTableColumn.update');
+      updateNcTblSchema(parked);
+      return title;
+    };
+
+    // A one-way Airtable link has no counterpart field, but an nc link always
+    // has two ends. Name the auto-created end after the relationship
+    // ("All teams (Dev Manager)") rather than leaving "All teams1", "All teams2".
+    const nameOneWayReverseColumn = async (
+      forwardColumnId: string,
+      srcTableId: string,
+      childTableId: string,
+      srcTitle: string,
+      forwardName: string,
+    ) => {
+      const owner = { ...syncDB.user, base_roles: { owner: true } };
+      const childTbl: any =
+        await this.tablesService.getTableWithAccessibleViews(context, {
+          tableId: childTableId,
+          user: owner,
+        });
+      const srcTbl: any =
+        childTableId === srcTableId
+          ? childTbl
+          : await this.tablesService.getTableWithAccessibleViews(context, {
+              tableId: srcTableId,
+              user: owner,
+            });
+      const mmModelId = srcTbl.columns.find((c) => c.id === forwardColumnId)
+        ?.colOptions?.fk_mm_model_id;
+      if (!mmModelId) return;
+
+      const reverse = childTbl.columns.find(
+        (c) =>
+          c.id !== forwardColumnId &&
+          isLinksOrLTAR(c) &&
+          c.colOptions?.fk_mm_model_id === mmModelId,
+      );
+      if (!reverse) return;
+
+      const desired = `${srcTitle} (${forwardName})`.slice(0, 255);
+      const title = getUniqueColumnAliasName(
+        childTbl.columns.filter((c) => c.id !== reverse.id),
+        nc_getSanitizedColumnName(desired, childTbl.table_name).title,
+      );
+      if (reverse.title === title) return;
+
+      const updated: any = await this.columnsService.columnUpdate(context, {
+        columnId: reverse.id,
+        column: { ...reverse, title },
+        user: syncDB.user,
+        req,
+      });
+      updateNcTblSchema(updated);
+    };
+
     const nocoCreateLinkToAnotherRecord = async (aTblSchema) => {
       // Link to another RECORD
       for (let idx = 0; idx < aTblSchema.length; idx++) {
@@ -799,229 +1199,372 @@ export class AtImportProcessor {
         //
         if (aTblLinkColumns.length) {
           for (let i = 0; i < aTblLinkColumns.length; i++) {
-            logDetailed(
-              `[${idx + 1}/${aTblSchema.length}] Configuring Links :: [${
-                i + 1
-              }/${aTblLinkColumns.length}] ${aTblSchema[idx].name}`,
-            );
-
-            // for self links, there is no symmetric column
-            {
-              const src = aTbl_getColumnName(aTblLinkColumns[i].id);
-              const dst = aTbl_getColumnName(
-                aTblLinkColumns[i].typeOptions?.symmetricColumnId,
-              );
-              logDetailed(
-                `LTAR ${src.tn}:${src.cn} <${aTblLinkColumns[i].typeOptions.relationship}> ${dst?.tn}:${dst?.cn}`,
-              );
-            }
-
-            // check if link already established?
-            if (!nc_isLinkExists(aTblLinkColumns[i].id)) {
-              // parent table ID
-              const srcTableId = await sMap.getNcIdFromAtId(aTblSchema[idx].id);
-
-              // find child table name from symmetric column ID specified
-              // self link, symmetricColumnId field will be undefined
-              const childTable = aTbl_getColumnName(
-                aTblLinkColumns[i].typeOptions?.symmetricColumnId,
-              );
-
-              // retrieve child table ID (nc) from table name
-              let childTableId = srcTableId;
-              if (childTable) {
-                childTableId = (await nc_getTableSchema(childTable.tn)).id;
-              }
-
-              // check if already a column exists with this name?
-              let _perfStart = recordPerfStart();
-              const srcTbl: any =
-                await this.tablesService.getTableWithAccessibleViews(context, {
-                  tableId: srcTableId,
-                  user: { ...syncDB.user, base_roles: { owner: true } },
-                });
-              recordPerfStats(_perfStart, 'dbTable.read');
-
-              // create link
-              const ncName = nc_getSanitizedColumnName(
-                aTblLinkColumns[i].name,
-                srcTbl.table_name,
-              );
-
-              // LTAR alias ref to AT
-              atNcAliasRef[srcTbl.id] = atNcAliasRef[srcTbl.id] || {};
-              atNcAliasRef[srcTbl.id][ncName.title] = aTblLinkColumns[i].name;
-
-              logDetailed(
-                `NC API: dbTableColumn.create LinkToAnotherRecord ${ncName.title}`,
-              );
-              _perfStart = recordPerfStart();
-              const ncTbl: any = await this.columnsService.columnAdd(context, {
-                tableId: srcTableId,
-                column: {
-                  uidt: UITypes.Links,
-                  title: ncName.title,
-                  column_name: ncName.column_name,
-                  parentId: srcTableId,
-                  childId: childTableId,
-                  type: 'mm',
-                },
-                req,
-                user: syncDB.user,
-              });
-              recordPerfStats(_perfStart, 'dbTableColumn.create');
-
-              updateNcTblSchema(ncTbl);
-
-              const ncId = ncTbl.columns.find(
-                (x) => x.title === ncName.title,
-              )?.id;
-              await sMap.addToMappingTbl(
-                aTblLinkColumns[i].id,
-                ncId,
-                ncName.title,
-                ncTbl.id,
-              );
-
-              // store link information in separate table
-              // this information will be helpful in identifying relation pair
-              const link = {
-                nc: {
-                  title: ncName.title,
-                  parentId: srcTableId,
-                  childId: childTableId,
-                  type: 'mm',
-                },
-                aTbl: {
-                  tblId: aTblSchema[idx].id,
-                  ...aTblLinkColumns[i],
-                },
-              };
-
-              ncLinkMappingTable.push(link);
-            } else {
-              // if link already exists, we need to change name of linked column
-              // to what is represented in airtable
-
-              // 1. extract associated link information from link table
-              // 2. retrieve parent table information (source)
-              // 3. using foreign parent & child column ID, find associated mapping in child table
-              // 4. update column name
-              const x = ncLinkMappingTable.findIndex(
-                (x) =>
-                  x.aTbl.tblId ===
-                    aTblLinkColumns[i].typeOptions.foreignTableId &&
-                  x.aTbl.id ===
-                    aTblLinkColumns[i].typeOptions.symmetricColumnId,
-              );
-
-              let _perfStart = recordPerfStart();
-              const childTblSchema: any =
-                await this.tablesService.getTableWithAccessibleViews(context, {
-                  tableId: ncLinkMappingTable[x].nc.childId,
-                  user: { ...syncDB.user, base_roles: { owner: true } },
-                });
-              recordPerfStats(_perfStart, 'dbTable.read');
-
-              _perfStart = recordPerfStart();
-              const parentTblSchema: any =
-                await this.tablesService.getTableWithAccessibleViews(context, {
-                  tableId: ncLinkMappingTable[x].nc.parentId,
-                  user: { ...syncDB.user, base_roles: { owner: true } },
-                });
-              recordPerfStats(_perfStart, 'dbTable.read');
-
-              let parentLinkColumn = parentTblSchema.columns.find(
-                (col) => col.title === ncLinkMappingTable[x].nc.title,
-              );
-
-              if (parentLinkColumn === undefined) {
-                updateMigrationSkipLog(
-                  parentTblSchema?.title,
-                  ncLinkMappingTable[x].nc.title,
-                  UITypes.Links,
-                  'Link error',
+            await guard(
+              {
+                category: AirtableImportIssueCategory.LINK,
+                table: aTblSchema[idx].name,
+                field: aTblLinkColumns[i].name,
+                airtable_type: aTblLinkColumns[i].type,
+              },
+              async () => {
+                logDetailed(
+                  `[${idx + 1}/${aTblSchema.length}] Configuring Links :: [${
+                    i + 1
+                  }/${aTblLinkColumns.length}] ${aTblSchema[idx].name}`,
                 );
-                continue;
-              }
 
-              // hack // fix me
-              if (!isLinksOrLTAR(parentLinkColumn)) {
-                parentLinkColumn = parentTblSchema.columns.find(
-                  (col) => col.title === ncLinkMappingTable[x].nc.title + '_2',
-                );
-              }
-
-              let childLinkColumn: any = {};
-
-              if (parentLinkColumn.colOptions.type == 'hm') {
-                // for hm:
-                // mapping between child & parent column id is direct
-                //
-                childLinkColumn = childTblSchema.columns.find(
-                  (col) =>
-                    isLinksOrLTAR(col) &&
-                    col.colOptions.fk_child_column_id ===
-                      parentLinkColumn.colOptions.fk_child_column_id &&
-                    col.colOptions.fk_parent_column_id ===
-                      parentLinkColumn.colOptions.fk_parent_column_id,
-                );
-              } else {
-                // for mm:
-                // mapping between child & parent column id is inverted
-                //
-                childLinkColumn = childTblSchema.columns.find(
-                  (col) =>
-                    isLinksOrLTAR(col) &&
-                    col.colOptions.fk_child_column_id ===
-                      parentLinkColumn.colOptions.fk_parent_column_id &&
-                    col.colOptions.fk_parent_column_id ===
-                      parentLinkColumn.colOptions.fk_child_column_id &&
-                    col.colOptions.fk_mm_model_id ===
-                      parentLinkColumn.colOptions.fk_mm_model_id,
-                );
-              }
-
-              // rename
-              // note that: current rename API requires us to send all parameters,
-              // not just title being renamed
-              const ncName = nc_getSanitizedColumnName(
-                aTblLinkColumns[i].name,
-                childTblSchema.table_name,
-              );
-
-              logDetailed(
-                `NC API: dbTableColumn.update rename symmetric column ${ncName.title}`,
-              );
-              _perfStart = recordPerfStart();
-              const ncTbl: any = await this.columnsService.columnUpdate(
-                context,
+                // for self links, there is no symmetric column
                 {
-                  columnId: childLinkColumn.id,
-                  column: {
-                    ...childLinkColumn,
-                    title: ncName.title,
-                    column_name: ncName.column_name,
-                  },
-                  user: syncDB.user,
-                  req,
-                },
-              );
-              recordPerfStats(_perfStart, 'dbTableColumn.update');
+                  const src = aTbl_getColumnName(aTblLinkColumns[i].id);
+                  const dst = aTbl_getColumnName(
+                    aTblLinkColumns[i].typeOptions?.symmetricColumnId,
+                  );
+                  logDetailed(
+                    `LTAR ${src.tn}:${src.cn} <${aTblLinkColumns[i].typeOptions.relationship}> ${dst?.tn}:${dst?.cn}`,
+                  );
+                }
 
-              updateNcTblSchema(ncTbl);
+                // check if link already established?
+                if (!nc_isLinkExists(aTblLinkColumns[i].id)) {
+                  // parent table ID
+                  const srcTableId = await sMap.getNcIdFromAtId(
+                    aTblSchema[idx].id,
+                  );
 
-              const ncId = ncTbl.columns.find(
-                (x) => x.title === ncName.title,
-              )?.id;
-              await sMap.addToMappingTbl(
-                aTblLinkColumns[i].id,
-                ncId,
-                ncName.title,
-                ncTbl.id,
-              );
-            }
+                  // find child table name from symmetric column ID specified
+                  // self link, symmetricColumnId field will be undefined
+                  const childTable = aTbl_getColumnName(
+                    aTblLinkColumns[i].typeOptions?.symmetricColumnId,
+                  );
+
+                  // retrieve child table ID (nc) from table name
+                  let childTableId = srcTableId;
+                  if (childTable) {
+                    childTableId = (await nc_getTableSchema(childTable.tn)).id;
+                  } else if (aTblLinkColumns[i].typeOptions?.foreignTableId) {
+                    // One-way Airtable link: no symmetric column to read the target
+                    // from, but the link still names its foreign table. Without
+                    // this it would fall through to srcTableId and import as a
+                    // self link.
+                    childTableId =
+                      (await sMap.getNcIdFromAtId(
+                        aTblLinkColumns[i].typeOptions.foreignTableId,
+                      )) || srcTableId;
+                  }
+
+                  // check if already a column exists with this name?
+                  let _perfStart = recordPerfStart();
+                  const srcTbl: any =
+                    await this.tablesService.getTableWithAccessibleViews(
+                      context,
+                      {
+                        tableId: srcTableId,
+                        user: { ...syncDB.user, base_roles: { owner: true } },
+                      },
+                    );
+                  recordPerfStats(_perfStart, 'dbTable.read');
+
+                  // create link
+                  const ncName = nc_getSanitizedColumnName(
+                    aTblLinkColumns[i].name,
+                    srcTbl.table_name,
+                  );
+                  // reached for the second side of a link whose first side
+                  // failed, where an auto-named reverse column may sit on it
+                  ncName.title = await claimColumnTitle(srcTbl, ncName.title);
+
+                  // LTAR alias ref to AT
+                  if (!atNcAliasRef.has(srcTbl.id)) {
+                    atNcAliasRef.set(srcTbl.id, new Map());
+                  }
+                  atNcAliasRef
+                    .get(srcTbl.id)
+                    .set(ncName.title, aTblLinkColumns[i].name);
+
+                  logDetailed(
+                    `NC API: dbTableColumn.create LinkToAnotherRecord ${ncName.title}`,
+                  );
+                  _perfStart = recordPerfStart();
+                  const ncTbl: any = await this.columnsService.columnAdd(
+                    context,
+                    {
+                      tableId: srcTableId,
+                      column: {
+                        uidt: UITypes.LinkToAnotherRecord,
+                        title: ncName.title,
+                        column_name: ncName.column_name,
+                        parentId: srcTableId,
+                        childId: childTableId,
+                        type: 'mm',
+                      },
+                      req,
+                      user: syncDB.user,
+                      operationSource: OperationSource.AT_IMPORT,
+                    },
+                  );
+                  recordPerfStats(_perfStart, 'dbTableColumn.create');
+
+                  updateNcTblSchema(ncTbl);
+
+                  const ncId = ncTbl.columns.find(
+                    (x) => x.title === ncName.title,
+                  )?.id;
+                  await sMap.addToMappingTbl(
+                    aTblLinkColumns[i].id,
+                    ncId,
+                    ncName.title,
+                    ncTbl.id,
+                  );
+
+                  if (!aTblLinkColumns[i].typeOptions?.symmetricColumnId) {
+                    await nameOneWayReverseColumn(
+                      ncId,
+                      srcTableId,
+                      childTableId,
+                      srcTbl.title,
+                      aTblLinkColumns[i].name,
+                    );
+                  }
+
+                  // store link information in separate table
+                  // this information will be helpful in identifying relation pair
+                  const link = {
+                    nc: {
+                      title: ncName.title,
+                      parentId: srcTableId,
+                      childId: childTableId,
+                      type: 'mm',
+                    },
+                    aTbl: {
+                      tblId: aTblSchema[idx].id,
+                      ...aTblLinkColumns[i],
+                    },
+                  };
+
+                  ncLinkMappingTable.push(link);
+                } else {
+                  // if link already exists, we need to change name of linked column
+                  // to what is represented in airtable
+
+                  // 1. extract associated link information from link table
+                  // 2. retrieve parent table information (source)
+                  // 3. using foreign parent & child column ID, find associated mapping in child table
+                  // 4. update column name
+                  const x = ncLinkMappingTable.findIndex(
+                    (x) =>
+                      x.aTbl.tblId ===
+                        aTblLinkColumns[i].typeOptions.foreignTableId &&
+                      x.aTbl.id ===
+                        aTblLinkColumns[i].typeOptions.symmetricColumnId,
+                  );
+
+                  let _perfStart = recordPerfStart();
+                  const childTblSchema: any =
+                    await this.tablesService.getTableWithAccessibleViews(
+                      context,
+                      {
+                        tableId: ncLinkMappingTable[x].nc.childId,
+                        user: { ...syncDB.user, base_roles: { owner: true } },
+                      },
+                    );
+                  recordPerfStats(_perfStart, 'dbTable.read');
+
+                  _perfStart = recordPerfStart();
+                  const parentTblSchema: any =
+                    await this.tablesService.getTableWithAccessibleViews(
+                      context,
+                      {
+                        tableId: ncLinkMappingTable[x].nc.parentId,
+                        user: { ...syncDB.user, base_roles: { owner: true } },
+                      },
+                    );
+                  recordPerfStats(_perfStart, 'dbTable.read');
+
+                  let parentLinkColumn = parentTblSchema.columns.find(
+                    (col) => col.title === ncLinkMappingTable[x].nc.title,
+                  );
+
+                  if (parentLinkColumn === undefined) {
+                    updateMigrationSkipLog(
+                      parentTblSchema?.title,
+                      ncLinkMappingTable[x].nc.title,
+                      UITypes.LinkToAnotherRecord,
+                      'Link error',
+                      {
+                        category: AirtableImportIssueCategory.LINK,
+                      },
+                    );
+                    return;
+                  }
+
+                  // hack // fix me
+                  if (!isLinksOrLTAR(parentLinkColumn)) {
+                    parentLinkColumn = parentTblSchema.columns.find(
+                      (col) =>
+                        col.title === ncLinkMappingTable[x].nc.title + '_2',
+                    );
+                  }
+
+                  let childLinkColumn: any = {};
+
+                  if (parentLinkColumn.colOptions.type == 'hm') {
+                    // for hm:
+                    // mapping between child & parent column id is direct
+                    //
+                    childLinkColumn = childTblSchema.columns.find(
+                      (col) =>
+                        isLinksOrLTAR(col) &&
+                        col.colOptions.fk_child_column_id ===
+                          parentLinkColumn.colOptions.fk_child_column_id &&
+                        col.colOptions.fk_parent_column_id ===
+                          parentLinkColumn.colOptions.fk_parent_column_id,
+                    );
+                  } else {
+                    // for mm:
+                    // mapping between child & parent column id is inverted
+                    //
+                    childLinkColumn = childTblSchema.columns.find(
+                      (col) =>
+                        isLinksOrLTAR(col) &&
+                        col.colOptions.fk_child_column_id ===
+                          parentLinkColumn.colOptions.fk_parent_column_id &&
+                        col.colOptions.fk_parent_column_id ===
+                          parentLinkColumn.colOptions.fk_child_column_id &&
+                        col.colOptions.fk_mm_model_id ===
+                          parentLinkColumn.colOptions.fk_mm_model_id,
+                    );
+                  }
+
+                  // rename
+                  // note that: current rename API requires us to send all parameters,
+                  // not just title being renamed
+                  const ncName = nc_getSanitizedColumnName(
+                    aTblLinkColumns[i].name,
+                    childTblSchema.table_name,
+                  );
+
+                  ncName.title = await claimColumnTitle(
+                    childTblSchema,
+                    ncName.title,
+                    childLinkColumn.id,
+                  );
+
+                  logDetailed(
+                    `NC API: dbTableColumn.update rename symmetric column ${ncName.title}`,
+                  );
+                  _perfStart = recordPerfStart();
+                  const ncTbl: any = await this.columnsService.columnUpdate(
+                    context,
+                    {
+                      columnId: childLinkColumn.id,
+                      column: {
+                        ...childLinkColumn,
+                        title: ncName.title,
+                        column_name: ncName.column_name,
+                      },
+                      user: syncDB.user,
+                      req,
+                    },
+                  );
+                  recordPerfStats(_perfStart, 'dbTableColumn.update');
+
+                  updateNcTblSchema(ncTbl);
+
+                  const ncId = ncTbl.columns.find(
+                    (x) => x.title === ncName.title,
+                  )?.id;
+                  await sMap.addToMappingTbl(
+                    aTblLinkColumns[i].id,
+                    ncId,
+                    ncName.title,
+                    ncTbl.id,
+                  );
+                }
+              },
+            );
           }
+        }
+      }
+    };
+
+    // Why a lookup or rollup could not resolve its link or target.
+    const reportUnresolvedField = async (
+      col: any,
+      category: AirtableImportIssueCategory,
+    ) => {
+      const isRollup = (t?: { type: string }) =>
+        ['rollup', 'count'].includes(t?.type);
+      const link = aTbl_getColumn(col.typeOptions?.relationColumnId);
+      const target = aTbl_getColumn(
+        col.typeOptions?.foreignTableRollupColumnId,
+      );
+      const targetName = target ? `${target.tn}/${target.cn}` : undefined;
+
+      let reason: string;
+      if (
+        link &&
+        !(await sMap.getNcIdFromAtId(col.typeOptions.relationColumnId))
+      ) {
+        reason = `its link field '${link.cn}' was not imported`;
+      } else if (isRollup(target) && !syncDB.options.syncRollup) {
+        reason = `its target field ${targetName} is a rollup, and 'Import rollup columns' was off`;
+      } else if (
+        isRollup(target) &&
+        category === AirtableImportIssueCategory.ROLLUP
+      ) {
+        reason = `rollup over another rollup (${targetName}) not supported yet`;
+      } else if (target) {
+        reason = `its target field ${targetName} (${target.type}) was not imported`;
+      } else {
+        reason = 'its target field was not found';
+      }
+      updateMigrationSkipLog(
+        ncSchema.tablesById[col.srcTableId]?.title,
+        col.name,
+        col.type,
+        reason,
+        { category },
+      );
+    };
+
+    // What a shared view import could only bring across as values.
+    const reportSharedViewApproximations = (tableName: string) => {
+      for (const a of sharedView.approximations) {
+        recordIssue({
+          kind: AirtableImportIssueKind.APPROXIMATED,
+          table: tableName,
+          ...a,
+        });
+      }
+      if (sharedView.missingRowCount) {
+        recordIssue({
+          kind: AirtableImportIssueKind.SKIPPED,
+          category: AirtableImportIssueCategory.DATA,
+          table: tableName,
+          reason: `Airtable sent ${sharedView.rowCount} of ${
+            sharedView.rowCount + sharedView.missingRowCount
+          } records in the shared view`,
+        });
+      }
+    };
+
+    // Fields an import option switched off still belong in the report.
+    const reportNotImported = (
+      aTblSchema: any[],
+      types: string[],
+      category: AirtableImportIssueCategory,
+      option: string,
+    ) => {
+      for (const table of aTblSchema) {
+        for (const col of table.columns) {
+          if (!types.includes(col.type)) continue;
+          updateMigrationSkipLog(
+            table.name,
+            col.name,
+            col.type,
+            `not imported: '${option}' was off`,
+            { category },
+          );
         }
       }
     };
@@ -1059,6 +1602,9 @@ export class AtImportProcessor {
                 aTblColumns[i].name,
                 aTblColumns[i].type,
                 'invalid column ID in dependency list',
+                {
+                  category: AirtableImportIssueCategory.LOOKUP,
+                },
               );
               continue;
             }
@@ -1083,18 +1629,31 @@ export class AtImportProcessor {
 
             logDetailed(`NC API: dbTableColumn.create LOOKUP ${ncName.title}`);
             const _perfStart = recordPerfStart();
-            const ncTbl: any = await this.columnsService.columnAdd(context, {
-              tableId: srcTableId,
-              column: {
-                uidt: UITypes.Lookup,
-                title: ncName.title,
-                column_name: ncName.column_name,
-                fk_relation_column_id: ncRelationColumnId,
-                fk_lookup_column_id: ncLookupColumnId,
+            const ncTbl: any = await guard(
+              {
+                category: AirtableImportIssueCategory.LOOKUP,
+                table: srcTableSchema?.title,
+                field: aTblColumns[i].name,
+                airtable_type: aTblColumns[i].type,
               },
-              req,
-              user: syncDB.user,
-            });
+              () =>
+                this.columnsService.columnAdd(context, {
+                  tableId: srcTableId,
+                  column: {
+                    uidt: UITypes.Lookup,
+                    title: ncName.title,
+                    column_name: ncName.column_name,
+                    fk_relation_column_id: ncRelationColumnId,
+                    fk_lookup_column_id: ncLookupColumnId,
+                  },
+                  req,
+                  user: syncDB.user,
+                  operationSource: OperationSource.AT_IMPORT,
+                }),
+            );
+            if (!ncTbl) {
+              continue;
+            }
             recordPerfStats(_perfStart, 'dbTableColumn.create');
 
             updateNcTblSchema(ncTbl);
@@ -1117,16 +1676,15 @@ export class AtImportProcessor {
       while (nestedLookupTbl.length) {
         // if nothing has changed from previous iteration, skip rest
         if (nestedCnt === nestedLookupTbl.length) {
-          for (let i = 0; i < nestedLookupTbl.length; i++) {
-            const fTblField =
-              nestedLookupTbl[i].typeOptions.foreignTableRollupColumnId;
-            const name = aTbl_getColumnName(fTblField);
-            updateMigrationSkipLog(
-              ncSchema.tablesById[nestedLookupTbl[i].srcTableId]?.title,
-              nestedLookupTbl[i].name,
-              nestedLookupTbl[i].type,
-              `foreign table field not found [${name.tn}/${name.cn}]`,
-            );
+          // With rollups on, what is left may target a rollup: it gets a
+          // second pass once rollups exist, which reports what still fails.
+          if (!syncDB.options.syncRollup) {
+            for (const lookup of nestedLookupTbl.splice(0)) {
+              await reportUnresolvedField(
+                lookup,
+                AirtableImportIssueCategory.LOOKUP,
+              );
+            }
           }
           if (enableErrorLogs)
             logger.log(
@@ -1166,21 +1724,35 @@ export class AtImportProcessor {
 
           logDetailed(`NC API: dbTableColumn.create LOOKUP ${ncName.title}`);
           const _perfStart = recordPerfStart();
-          const ncTbl: any = await this.columnsService.columnAdd(context, {
-            tableId: srcTableId,
-            column: {
-              uidt: UITypes.Lookup,
-              title: ncName.title,
-              column_name: ncName.column_name,
-              fk_relation_column_id: ncRelationColumnId,
-              fk_lookup_column_id: ncLookupColumnId,
+          const ncTbl: any = await guard(
+            {
+              category: AirtableImportIssueCategory.LOOKUP,
+              table: srcTableSchema?.title,
+              field: nestedLookupTbl[0].name,
+              airtable_type: nestedLookupTbl[0].type,
             },
-            req: {
-              user: syncDB.user.email,
-              clientIp: '',
-            } as any,
-            user: syncDB.user,
-          });
+            () =>
+              this.columnsService.columnAdd(context, {
+                tableId: srcTableId,
+                column: {
+                  uidt: UITypes.Lookup,
+                  title: ncName.title,
+                  column_name: ncName.column_name,
+                  fk_relation_column_id: ncRelationColumnId,
+                  fk_lookup_column_id: ncLookupColumnId,
+                },
+                req: {
+                  user: syncDB.user.email,
+                  clientIp: '',
+                } as any,
+                user: syncDB.user,
+                operationSource: OperationSource.AT_IMPORT,
+              }),
+          );
+          if (!ncTbl) {
+            nestedLookupTbl.splice(0, 1);
+            continue;
+          }
           recordPerfStats(_perfStart, 'dbTableColumn.create');
 
           updateNcTblSchema(ncTbl);
@@ -1213,7 +1785,7 @@ export class AtImportProcessor {
         CONCATENATE: '',
         COUNT: 'count',
         COUNTA: '',
-        COUNTALL: 'count',
+        COUNTALL: 'countAll',
         MAX: 'max',
         MIN: 'min',
         OR: '',
@@ -1243,14 +1815,23 @@ export class AtImportProcessor {
               }/${aTblColumns.length}] ${aTblSchema[idx].name}`,
             );
 
-            // fetch associated rollup function
-            // skip column creation if supported rollup function does not exist
-            const ncRollupFn =
+            // a plain `FN(values)` keeps the matching rollup function; any other
+            // Airtable aggregation imports as a rollup formula
+            const formulaText: string | undefined =
+              aTblColumns[i].typeOptions?.formulaTextParsed?.trim();
+            let ncRollupFn =
               aTblColumns[i].type === 'count'
                 ? 'count'
-                : getRollupNcFunction(
-                    aTblColumns[i].typeOptions.formulaTextParsed,
-                  );
+                : /^\w+\(\s*values\s*\)$/i.test(formulaText ?? '')
+                ? getRollupNcFunction(formulaText)
+                : '';
+            if (
+              !ncRollupFn &&
+              aTblColumns[i].type === 'rollup' &&
+              formulaText
+            ) {
+              ncRollupFn = ROLLUP_FORMULA_FUNCTION;
+            }
 
             if (ncRollupFn === '' || ncRollupFn === undefined) {
               updateMigrationSkipLog(
@@ -1258,6 +1839,9 @@ export class AtImportProcessor {
                 aTblColumns[i].name,
                 aTblColumns[i].type,
                 `rollup function ${aTblColumns[i].typeOptions.formulaTextParsed} not supported yet`,
+                {
+                  category: AirtableImportIssueCategory.ROLLUP,
+                },
               );
               continue;
             }
@@ -1275,6 +1859,9 @@ export class AtImportProcessor {
                 aTblColumns[i].name,
                 aTblColumns[i].type,
                 'invalid column ID in dependency list',
+                {
+                  category: AirtableImportIssueCategory.ROLLUP,
+                },
               );
               continue;
             }
@@ -1305,21 +1892,39 @@ export class AtImportProcessor {
               continue;
             }
 
-            // skip, if rollup column was pointing to another virtual column
+            // the rollup functions can't aggregate these; a rollup formula can
             const ncColSchema = await nc_getColumnSchema(
               aTblColumns[i].typeOptions.foreignTableRollupColumnId,
             );
             if (
-              ncColSchema?.uidt === UITypes.Formula ||
-              ncColSchema?.uidt === UITypes.Lookup ||
-              ncColSchema?.uidt === UITypes.Rollup ||
-              ncColSchema?.uidt === UITypes.Checkbox
+              ncRollupFn !== 'count' &&
+              formulaText &&
+              [
+                UITypes.Formula,
+                UITypes.Rollup,
+                UITypes.Checkbox,
+                UITypes.Lookup,
+              ].includes(ncColSchema?.uidt)
+            ) {
+              ncRollupFn = ROLLUP_FORMULA_FUNCTION;
+            }
+            if (
+              ncRollupFn !== ROLLUP_FORMULA_FUNCTION &&
+              [
+                UITypes.Formula,
+                UITypes.Rollup,
+                UITypes.Checkbox,
+                UITypes.Lookup,
+              ].includes(ncColSchema?.uidt)
             ) {
               updateMigrationSkipLog(
                 srcTableSchema.title,
                 aTblColumns[i].name,
                 aTblColumns[i].type,
                 'rollup referring to a column type not supported yet',
+                {
+                  category: AirtableImportIssueCategory.ROLLUP,
+                },
               );
               continue;
             }
@@ -1341,9 +1946,13 @@ export class AtImportProcessor {
                   fk_relation_column_id: ncRelationColumnId,
                   fk_rollup_column_id: ncRollupColumnId,
                   rollup_function: ncRollupFn,
+                  ...(ncRollupFn === ROLLUP_FORMULA_FUNCTION
+                    ? { rollup_formula: formulaText }
+                    : {}),
                 },
                 req,
                 user: syncDB.user,
+                operationSource: OperationSource.AT_IMPORT,
               });
               recordPerfStats(_perfStart, 'dbTableColumn.create');
 
@@ -1359,77 +1968,108 @@ export class AtImportProcessor {
                 ncTbl.id,
               );
             } catch (e) {
-              logWarning(
-                `Skipped creating rollup column ${aTblColumns[i].name} :: ${e.message}`,
-              );
+              recordIssue({
+                kind: AirtableImportIssueKind.FAILED,
+                category: AirtableImportIssueCategory.ROLLUP,
+                table: srcTableSchema?.title,
+                field: aTblColumns[i].name,
+                airtable_type: aTblColumns[i].type,
+                reason: e.message,
+              });
             }
           }
         }
       }
       logDetailed(`Nested rollup: ${nestedRollupTbl.length}`);
+      for (const rollup of nestedRollupTbl) {
+        await reportUnresolvedField(rollup, AirtableImportIssueCategory.ROLLUP);
+      }
     };
 
     const nocoLookupForRollup = async () => {
-      const nestedCnt = nestedLookupTbl.length;
-      for (let i = 0; i < nestedLookupTbl.length; i++) {
-        const srcTableId = nestedLookupTbl[0].srcTableId;
-
+      // lookups nocoCreateLookups could not resolve before rollups existed
+      const pending = nestedLookupTbl.splice(0);
+      for (let i = 0; i < pending.length; i++) {
+        const lookup = pending[i];
+        const srcTableId = lookup.srcTableId;
         const srcTableSchema = ncSchema.tablesById[srcTableId];
 
         const ncRelationColumnId = await sMap.getNcIdFromAtId(
-          nestedLookupTbl[0].typeOptions.relationColumnId,
+          lookup.typeOptions.relationColumnId,
         );
         const ncLookupColumnId = await sMap.getNcIdFromAtId(
-          nestedLookupTbl[0].typeOptions.foreignTableRollupColumnId,
+          lookup.typeOptions.foreignTableRollupColumnId,
         );
 
         if (!ncLookupColumnId || !ncRelationColumnId) {
+          await reportUnresolvedField(
+            lookup,
+            AirtableImportIssueCategory.LOOKUP,
+          );
           continue;
         }
 
         const ncName = nc_getSanitizedColumnName(
-          nestedLookupTbl[0].name,
+          lookup.name,
           srcTableSchema.table_name,
         );
 
         logDetailed(
-          `Configuring Lookup over Rollup :: [${i + 1}/${nestedCnt}] ${
+          `Configuring Lookup over Rollup :: [${i + 1}/${pending.length}] ${
             ncName.title
           }`,
         );
 
         logDetailed(`NC API: dbTableColumn.create LOOKUP ${ncName.title}`);
         const _perfStart = recordPerfStart();
-        const ncTbl: any = await this.columnsService.columnAdd(context, {
-          tableId: srcTableId,
-          column: {
-            uidt: UITypes.Lookup,
-            title: ncName.title,
-            column_name: ncName.column_name,
-            fk_relation_column_id: ncRelationColumnId,
-            fk_lookup_column_id: ncLookupColumnId,
+        const ncTbl: any = await guard(
+          {
+            category: AirtableImportIssueCategory.LOOKUP,
+            table: srcTableSchema?.title,
+            field: lookup.name,
+            airtable_type: lookup.type,
           },
-          req,
-          user: syncDB.user,
-        });
+          () =>
+            this.columnsService.columnAdd(context, {
+              tableId: srcTableId,
+              column: {
+                uidt: UITypes.Lookup,
+                title: ncName.title,
+                column_name: ncName.column_name,
+                fk_relation_column_id: ncRelationColumnId,
+                fk_lookup_column_id: ncLookupColumnId,
+              },
+              req,
+              user: syncDB.user,
+              operationSource: OperationSource.AT_IMPORT,
+            }),
+        );
         recordPerfStats(_perfStart, 'dbTableColumn.create');
+        if (!ncTbl) continue;
 
         updateNcTblSchema(ncTbl);
 
-        const ncId = ncTbl.columns.find(
-          (x) => x.title === nestedLookupTbl[0].name,
-        )?.id;
-        await sMap.addToMappingTbl(
-          nestedLookupTbl[0].id,
-          ncId,
-          nestedLookupTbl[0].name,
-          ncTbl.id,
-        );
-
-        // remove entry
-        nestedLookupTbl.splice(0, 1);
+        const ncId = ncTbl.columns.find((x) => x.title === lookup.name)?.id;
+        await sMap.addToMappingTbl(lookup.id, ncId, lookup.name, ncTbl.id);
       }
     };
+
+    // Airtable allows primary field types NocoDB cannot use as a display value
+    // (long text), and every imported formula lands as a `""` placeholder - the
+    // real expression survives only in the field description - so a formula
+    // display value would render blank on every record. Mirrors
+    // mapDefaultDisplayValue's checks, which already ran at tableCreate.
+    const isEligibleDisplayValue = (col) =>
+      !!col &&
+      !col.pk &&
+      !isSystemColumn(col) &&
+      isSupportedDisplayValueColumn(col) &&
+      !isCreatedOrLastModifiedTimeCol(col) &&
+      !(
+        col.uidt === UITypes.Formula &&
+        (col.colOptions?.formula === '""' ||
+          col.colOptions?.formula_raw === '""')
+      );
 
     const nocoSetPrimary = async (aTblSchema) => {
       for (let idx = 0; idx < aTblSchema.length; idx++) {
@@ -1439,22 +2079,107 @@ export class AtImportProcessor {
           }`,
         );
 
-        const pColId = aTblSchema[idx].primaryColumnId;
-        const ncColId = await sMap.getNcIdFromAtId(pColId);
+        const aTbl = aTblSchema[idx];
+        const ncTblId = await sMap.getNcIdFromAtId(aTbl.id);
+        if (!ncTblId) continue;
 
-        // skip primary column configuration if we field not migrated
-        if (ncColId) {
+        // a display value is a nice-to-have: a throw here reaches the job's
+        // outer catch, which drops every table created so far
+        try {
+          // refresh - link/lookup/rollup columns were added after tableCreate
+          await updateNcTblSchemaById(ncTblId);
+          const table = ncSchema.tablesById[ncTblId];
+
+          const aTblPCol = aTbl.columns?.find(
+            (x) => x.id === aTbl.primaryColumnId,
+          );
+          const ncPColId = await sMap.getNcIdFromAtId(aTbl.primaryColumnId);
+          const aTblPrimary = table.columns.find((x) => x.id === ncPColId);
+
+          let displayValue = isEligibleDisplayValue(aTblPrimary)
+            ? aTblPrimary
+            : null;
+
+          if (!displayValue) {
+            const label = aTblPCol
+              ? `'${aTblPCol.name}' (${aTblPCol.type})`
+              : 'the Airtable primary field';
+            const reason = aTblPrimary
+              ? `${label} cannot be used as display value`
+              : `${label} was not imported`;
+
+            displayValue = table.columns.find(isEligibleDisplayValue);
+
+            if (displayValue) {
+              recordIssue({
+                kind: AirtableImportIssueKind.APPROXIMATED,
+                category: AirtableImportIssueCategory.DISPLAY_VALUE,
+                table: aTbl.name,
+                reason: `${reason} :: using '${displayValue.title}' as display value`,
+              });
+            } else {
+              // no field in the table qualifies - add one to label records
+              // with. nc_getSanitizedColumnName is no use here: its name
+              // generator is keyed by the pre-create table name, and
+              // tableCreate prefixes table_name, so it would hand back a title
+              // the table already has. 'Title' needs no sanitizing.
+              const taken = new Set(
+                table.columns
+                  .flatMap((x) => [x.title, x.column_name])
+                  .filter(Boolean)
+                  .map((name) => name.toLowerCase()),
+              );
+              let title = 'Title';
+              for (let i = 1; taken.has(title.toLowerCase()); i++) {
+                title = `Title_${i}`;
+              }
+
+              recordIssue({
+                kind: AirtableImportIssueKind.APPROXIMATED,
+                category: AirtableImportIssueCategory.DISPLAY_VALUE,
+                table: aTbl.name,
+                reason: `${reason} and no other field can be used :: adding '${title}' as display value`,
+              });
+
+              const _perfStart = recordPerfStart();
+              const ncTbl: any = await this.columnsService.columnAdd(context, {
+                tableId: ncTblId,
+                column: {
+                  uidt: UITypes.SingleLineText,
+                  title,
+                  column_name: title,
+                },
+                req,
+                user: syncDB.user,
+                operationSource: OperationSource.AT_IMPORT,
+              });
+              recordPerfStats(_perfStart, 'dbTableColumn.create');
+
+              updateNcTblSchema(ncTbl);
+              displayValue = ncTbl.columns.find((x) => x.title === title);
+            }
+          }
+
+          // mapDefaultDisplayValue may already have picked this one at create
+          if (!displayValue || displayValue.pv) continue;
+
           logDetailed(`NC API: dbTableColumn.primaryColumnSet`);
           const _perfStart = recordPerfStart();
           await this.columnsService.columnSetAsPrimary(context, {
-            columnId: ncColId,
+            columnId: displayValue.id,
             req,
           });
           recordPerfStats(_perfStart, 'dbTableColumn.primaryColumnSet');
 
           // update schema
-          const ncTblId = await sMap.getNcIdFromAtId(aTblSchema[idx].id);
           await updateNcTblSchemaById(ncTblId);
+        } catch (e) {
+          recordIssue({
+            kind: AirtableImportIssueKind.FAILED,
+            category: AirtableImportIssueCategory.DISPLAY_VALUE,
+            table: aTbl.name,
+            reason: `Failed to configure display value: ${e.message}`,
+          });
         }
       }
     };
@@ -1515,8 +2240,9 @@ export class AtImportProcessor {
         const dt = table.columns.find((x) => x.title === key)?.uidt;
 
         // always process LTAR, Lookup, Formula and Rollup columns as we delete the key after processing
+        // 0 and false are values, not blanks
         if (
-          !value &&
+          (value === null || value === undefined || value === '') &&
           !isLinksOrLTAR(dt) &&
           dt !== UITypes.Lookup &&
           dt !== UITypes.Rollup &&
@@ -1539,12 +2265,14 @@ export class AtImportProcessor {
           case UITypes.LinkToAnotherRecord:
           case UITypes.Links:
             if (storeLinks) {
-              if (ncLinkDataStore[table.title][record.id] === undefined)
-                ncLinkDataStore[table.title][record.id] = {
-                  id: record.id,
-                  fields: {},
-                };
-              ncLinkDataStore[table.title][record.id]['fields'][key] = value;
+              if (!ncLinkDataStore.has(table.title)) {
+                ncLinkDataStore.set(table.title, new Map());
+              }
+              const tableLinks = ncLinkDataStore.get(table.title);
+              if (!tableLinks.has(record.id)) {
+                tableLinks.set(record.id, { id: record.id, fields: new Map() });
+              }
+              tableLinks.get(record.id).fields.set(key, value);
             }
             delete rec[key];
             break;
@@ -1555,16 +2283,20 @@ export class AtImportProcessor {
             delete rec[key];
             break;
 
-          case UITypes.Collaborator:
+          case UITypes.Collaborator: {
+            // a shared view may not expose emails
+            const label = (u) =>
+              u?.email ? `${u?.name} <${u.email}>` : u?.name;
             // in case of multi-collaborator, this will be an array
             if (Array.isArray(value)) {
               let collaborators = '';
               for (let i = 0; i < value.length; i++) {
-                collaborators += `${value[i]?.name} <${value[i]?.email}>, `;
+                collaborators += `${label(value[i])}, `;
                 rec[key] = collaborators;
               }
-            } else rec[key] = `${value?.name} <${value?.email}>`;
+            } else rec[key] = label(value);
             break;
+          }
 
           case UITypes.Button:
             rec[key] = `${value?.label} <${value?.url}>`;
@@ -1573,7 +2305,7 @@ export class AtImportProcessor {
           case UITypes.DateTime:
           case UITypes.CreatedTime:
           case UITypes.LastModifiedTime:
-            rec[key] = dayjs(value).format('YYYY-MM-DD HH:mm');
+            rec[key] = dayjs(value).format('YYYY-MM-DD HH:mm:ss');
             break;
 
           case UITypes.Date:
@@ -1590,7 +2322,7 @@ export class AtImportProcessor {
             if (value === '') {
               rec[key] = 'nc_empty';
             }
-            rec[key] = value;
+            rec[key] = value?.trim();
             break;
 
           case UITypes.MultiSelect:
@@ -1599,7 +2331,7 @@ export class AtImportProcessor {
                 if (v === '') {
                   return 'nc_empty';
                 }
-                return `${v.replace(/,/g, '.')}`;
+                return `${v.replace(/,/g, '.').trim()}`;
               })
               .join(',');
             break;
@@ -1654,9 +2386,16 @@ export class AtImportProcessor {
             break;
 
           case UITypes.SingleLineText:
-            // Barcode data
             if (value?.text) {
+              // Barcode data
               rec[key] = value.text;
+            } else if (value?.value) {
+              // AI generated text
+              rec[key] = value.value;
+            } else if (value && typeof value === 'object') {
+              // AI field with no generated text (empty/error state): drop the
+              // object, it would be stored as "[object Object]"
+              delete rec[key];
             }
             break;
 
@@ -1694,7 +2433,7 @@ export class AtImportProcessor {
       const _perfStart = recordPerfStart();
 
       ncCreatedProjectSchema = await this.basesService.baseCreate({
-        base: { title: projName },
+        base: { title: projName, fk_workspace_id: context.workspace_id },
         user: { id: syncDB.user.id },
         req,
       });
@@ -1728,33 +2467,52 @@ export class AtImportProcessor {
         rtc.view.gallery += galleryViews.length;
 
         for (let i = 0; i < galleryViews.length; i++) {
-          logDetailed(`   Axios fetch view-data`);
-
-          // create view
-          await getViewData(galleryViews[i].id);
-          const viewName = aTblSchema[idx].views.find(
-            (x) => x.id === galleryViews[i].id,
-          )?.name;
-
-          logBasic(
-            `:: [${configuredViews + i + 1}/${rtc.view.total}] Gallery : ${
-              aTblSchema[idx].name
-            } / ${viewName}`,
-          );
-
-          logDetailed(`NC API dbView.galleryCreate :: ${viewName}`);
-          const _perfStart = recordPerfStart();
-          await this.galleriesService.galleryViewCreate(context, {
-            tableId: tblId,
-            gallery: {
-              title: viewName,
+          await guard(
+            {
+              category: AirtableImportIssueCategory.VIEW,
+              table: aTblSchema[idx].name,
+              view: galleryViews[i]?.name,
             },
-            user: syncDB.user,
-            req,
-          });
-          recordPerfStats(_perfStart, 'dbView.galleryCreate');
+            async () => {
+              logDetailed(`   Axios fetch view-data`);
 
-          await updateNcTblSchemaById(tblId);
+              // create view
+              await getViewData(galleryViews[i].id);
+              const aView = aTblSchema[idx].views.find(
+                (x) => x.id === galleryViews[i].id,
+              );
+
+              const viewNames = getViewNames(tblId);
+              const viewName = generateUniqueCopyName(
+                aView?.name || 'Gallery',
+                viewNames,
+                { prefix: null, separator: '_', counterFormat: '{counter}' },
+              );
+              viewNames.push(viewName); // Add to tracking
+              const viewDescription = aView?.description;
+
+              logBasic(
+                `:: [${configuredViews + i + 1}/${rtc.view.total}] Gallery : ${
+                  aTblSchema[idx].name
+                } / ${viewName}`,
+              );
+
+              logDetailed(`NC API dbView.galleryCreate :: ${viewName}`);
+              const _perfStart = recordPerfStart();
+              await this.galleriesService.galleryViewCreate(context, {
+                tableId: tblId,
+                gallery: {
+                  title: viewName,
+                  description: viewDescription,
+                },
+                user: syncDB.user,
+                req,
+              });
+              recordPerfStats(_perfStart, 'dbView.galleryCreate');
+
+              await updateNcTblSchemaById(tblId);
+            },
+          );
         }
       }
     };
@@ -1771,71 +2529,89 @@ export class AtImportProcessor {
           rtc.view.grid + rtc.view.gallery + rtc.view.form;
         rtc.view.form += formViews.length;
         for (let i = 0; i < formViews.length; i++) {
-          logDetailed(`   Axios fetch view-data`);
+          await guard(
+            {
+              category: AirtableImportIssueCategory.VIEW,
+              table: aTblSchema[idx].name,
+              view: formViews[i]?.name,
+            },
+            async () => {
+              logDetailed(`   Axios fetch view-data`);
 
-          // create view
-          const vData = await getViewData(formViews[i].id);
-          const viewName = aTblSchema[idx].views.find(
-            (x) => x.id === formViews[i].id,
-          )?.name;
+              // create view
+              const vData = await getViewData(formViews[i].id);
+              const aView = aTblSchema[idx].views.find(
+                (x) => x.id === formViews[i].id,
+              );
 
-          logBasic(
-            `:: [${configuredViews + i + 1}/${rtc.view.total}] Form : ${
-              aTblSchema[idx].name
-            } / ${viewName}`,
-          );
+              const viewNames = getViewNames(tblId);
+              const viewName = generateUniqueCopyName(
+                aView?.name || 'Form',
+                viewNames,
+                { prefix: null, separator: '_', counterFormat: '{counter}' },
+              );
+              viewNames.push(viewName); // Add to tracking
+              const viewDescription = aView?.description;
 
-          // everything is default
-          let refreshMode = 'NO_REFRESH';
-          let msg = 'Thank you for submitting the form!';
-          let desc = '';
+              logBasic(
+                `:: [${configuredViews + i + 1}/${rtc.view.total}] Form : ${
+                  aTblSchema[idx].name
+                } / ${viewName}`,
+              );
 
-          // response will not include form object if everything is default
-          //
-          if (vData.metadata?.form) {
-            if (vData.metadata.form?.refreshAfterSubmit)
-              refreshMode = vData.metadata.form.refreshAfterSubmit;
-            if (vData.metadata.form?.afterSubmitMessage)
-              msg = vData.metadata.form.afterSubmitMessage;
-            if (vData.metadata.form?.description)
-              desc = vData.metadata.form.description;
-          }
+              // everything is default
+              let refreshMode = 'NO_REFRESH';
+              let msg = 'Thank you for submitting the form!';
+              let desc = '';
 
-          const formData = {
-            title: viewName,
-            heading: viewName,
-            subheading: desc,
-            success_msg: msg,
-            submit_another_form: refreshMode.includes('REFRESH_BUTTON'),
-            show_blank_form: refreshMode.includes('AUTO_REFRESH'),
-          };
+              // response will not include form object if everything is default
+              //
+              if (vData.metadata?.form) {
+                if (vData.metadata.form?.refreshAfterSubmit)
+                  refreshMode = vData.metadata.form.refreshAfterSubmit;
+                if (vData.metadata.form?.afterSubmitMessage)
+                  msg = vData.metadata.form.afterSubmitMessage;
+                if (vData.metadata.form?.description)
+                  desc = vData.metadata.form.description;
+              }
 
-          logDetailed(`NC API dbView.formCreate :: ${viewName}`);
-          const _perfStart = recordPerfStart();
-          // const f = await api.dbView.formCreate(tblId, formData);
-          const f = await this.formsService.formViewCreate(context, {
-            tableId: tblId,
-            body: formData,
-            user: syncDB.user,
-            req,
-          });
-          recordPerfStats(_perfStart, 'dbView.formCreate');
+              const formData = {
+                title: viewName,
+                heading: viewName,
+                description: viewDescription,
+                subheading: desc,
+                success_msg: msg,
+                submit_another_form: refreshMode.includes('REFRESH_BUTTON'),
+                show_blank_form: refreshMode.includes('AUTO_REFRESH'),
+              };
 
-          logDetailed(
-            `[${idx + 1}/${aTblSchema.length}][Form View][${i + 1}/${
-              formViews.length
-            }] Create ${viewName}`,
-          );
+              logDetailed(`NC API dbView.formCreate :: ${viewName}`);
+              const _perfStart = recordPerfStart();
+              // const f = await api.dbView.formCreate(tblId, formData);
+              const f = await this.formsService.formViewCreate(context, {
+                tableId: tblId,
+                body: formData,
+                user: syncDB.user,
+                req,
+              });
+              recordPerfStats(_perfStart, 'dbView.formCreate');
 
-          await updateNcTblSchemaById(tblId);
+              logDetailed(
+                `[${idx + 1}/${aTblSchema.length}][Form View][${i + 1}/${
+                  formViews.length
+                }] Create ${viewName}`,
+              );
 
-          logDetailed(`   Configure show/hide columns`);
-          await nc_configureFields(
-            f.id,
-            vData,
-            aTblSchema[idx].name,
-            viewName,
-            'form',
+              await updateNcTblSchemaById(tblId);
+
+              logDetailed(`   Configure show/hide columns`);
+              await nc_configureFields(
+                f.id,
+                vData,
+                aTblSchema[idx].name,
+                'form',
+              );
+            },
           );
         }
       }
@@ -1858,93 +2634,133 @@ export class AtImportProcessor {
           i < (sDB.options.syncViews ? gridViews.length : 1);
           i++
         ) {
-          logDetailed(`   Axios fetch view-data`);
-          // fetch viewData JSON
-          const vData = await getViewData(gridViews[i].id);
-
-          // retrieve view name & associated NC-ID
-          const viewName = aTblSchema[idx].views.find(
-            (x) => x.id === gridViews[i].id,
-          )?.name;
-          const _perfStart = recordPerfStart();
-          // const viewList: any = await api.dbView.list(tblId);
-          const viewList = { list: [] };
-          viewList['list'] = await this.viewsService.viewList(context, {
-            tableId: tblId,
-            user: {
-              roles: userRole,
-              base_roles: {
-                owner: true,
-              },
-            } as any,
-          });
-          recordPerfStats(_perfStart, 'dbView.list');
-
-          let ncViewId = viewList?.list?.find((x) => x.tn === viewName)?.id;
-
-          logBasic(
-            `:: [${viewCnt + i + 1}/${rtc.view.total}] Grid : ${
-              aTblSchema[idx].name
-            } / ${viewName}`,
+          await guard(
+            {
+              category: AirtableImportIssueCategory.VIEW,
+              table: aTblSchema[idx].name,
+              view: gridViews[i]?.name,
+            },
+            () =>
+              nocoConfigureOneGridView(
+                aTblSchema,
+                idx,
+                i,
+                gridViews,
+                tblId,
+                viewCnt,
+              ),
           );
-
-          // create view (default already created)
-          if (i > 0) {
-            logDetailed(`NC API dbView.gridCreate :: ${viewName}`);
-            const _perfStart = recordPerfStart();
-            const viewCreated = await this.gridsService.gridViewCreate(
-              context,
-              {
-                tableId: tblId,
-                grid: {
-                  title: viewName,
-                },
-                req,
-              },
-            );
-            recordPerfStats(_perfStart, 'dbView.gridCreate');
-
-            await updateNcTblSchemaById(tblId);
-            await sMap.addToMappingTbl(
-              gridViews[i].id,
-              viewCreated.id,
-              viewName,
-              tblId,
-            );
-            ncViewId = viewCreated.id;
-          }
-
-          logDetailed(`   Configure show/hide columns`);
-          await nc_configureFields(
-            ncViewId,
-            vData,
-            aTblSchema[idx].name,
-            viewName,
-            'grid',
-          );
-
-          // configure filters
-          if (vData?.filters) {
-            logDetailed(`   Configure filter set`);
-
-            // skip filters if nested
-            if (!vData.filters.filterSet.find((x) => x?.type === 'nested')) {
-              await nc_configureFilters(ncViewId, vData.filters);
-            }
-          }
-
-          // configure sort
-          if (vData?.lastSortsApplied?.sortSet.length) {
-            logDetailed(`   Configure sort set`);
-            await nc_configureSort(ncViewId, vData.lastSortsApplied);
-          }
-
-          // configure group
-          if (vData?.groupLevels) {
-            logDetailed(`   Configure group set`);
-            await nc_configureGroup(ncViewId, vData.groupLevels);
-          }
         }
+      }
+    };
+
+    const nocoConfigureOneGridView = async (
+      aTblSchema: any[],
+      idx: number,
+      i: number,
+      gridViews: any[],
+      tblId: string,
+      viewCnt: number,
+    ) => {
+      logDetailed(`   Axios fetch view-data`);
+      // fetch viewData JSON
+      const vData = await getViewData(gridViews[i].id);
+
+      // retrieve view name & associated NC-ID
+      const aView = aTblSchema[idx].views.find((x) => x.id === gridViews[i].id);
+
+      // the first grid view is the table's default view, already renamed
+      const viewNames = getViewNames(tblId);
+      const viewName =
+        i === 0
+          ? aView?.name || 'Grid'
+          : generateUniqueCopyName(aView?.name || 'Grid', viewNames, {
+              prefix: null,
+              separator: '_',
+              counterFormat: '{counter}',
+            });
+      if (i > 0) viewNames.push(viewName);
+      const viewDescription = aView?.description;
+
+      const _perfStart = recordPerfStart();
+      // const viewList: any = await api.dbView.list(tblId);
+      const viewList = { list: [] };
+      viewList['list'] = await this.viewsService.viewList(context, {
+        tableId: tblId,
+        user: {
+          roles: userRole,
+          base_roles: {
+            owner: true,
+          },
+        } as any,
+      });
+      recordPerfStats(_perfStart, 'dbView.list');
+
+      let ncViewId =
+        (i === 0 && (await sMap.getNcIdFromAtId(gridViews[i].id))) ||
+        viewList?.list?.find((x) => x.tn === viewName)?.id;
+
+      logBasic(
+        `:: [${viewCnt + i + 1}/${rtc.view.total}] Grid : ${
+          aTblSchema[idx].name
+        } / ${viewName}`,
+      );
+
+      // create view (default already created)
+      if (i > 0) {
+        logDetailed(`NC API dbView.gridCreate :: ${viewName}`);
+        const _perfStart = recordPerfStart();
+        const viewCreated = await this.gridsService.gridViewCreate(context, {
+          tableId: tblId,
+          grid: {
+            title: viewName,
+            description: viewDescription,
+          },
+          req,
+        });
+        recordPerfStats(_perfStart, 'dbView.gridCreate');
+
+        await updateNcTblSchemaById(tblId);
+        await sMap.addToMappingTbl(
+          gridViews[i].id,
+          viewCreated.id,
+          viewName,
+          tblId,
+        );
+        ncViewId = viewCreated.id;
+      }
+
+      const vctx: ViewCtx = { table: aTblSchema[idx].name, view: viewName };
+
+      // each step on its own, so one failing does not cost the others
+      logDetailed(`   Configure show/hide columns`);
+      await guard(
+        { category: AirtableImportIssueCategory.FIELD_VISIBILITY, ...vctx },
+        () => nc_configureFields(ncViewId, vData, aTblSchema[idx].name, 'grid'),
+      );
+
+      if (vData?.filters) {
+        logDetailed(`   Configure filter set`);
+        await guard(
+          { category: AirtableImportIssueCategory.FILTER, ...vctx },
+          () => nc_configureFilters(ncViewId, vData.filters, vctx),
+        );
+      }
+
+      if (vData?.lastSortsApplied?.sortSet.length) {
+        logDetailed(`   Configure sort set`);
+        await guard(
+          { category: AirtableImportIssueCategory.SORT, ...vctx },
+          () => nc_configureSort(ncViewId, vData.lastSortsApplied, vctx),
+        );
+      }
+
+      if (vData?.groupLevels) {
+        logDetailed(`   Configure group set`);
+        await guard(
+          { category: AirtableImportIssueCategory.GROUP, ...vctx },
+          () => nc_configureGroup(ncViewId, vData.groupLevels, vctx),
+        );
       }
     };
 
@@ -2182,37 +2998,216 @@ export class AtImportProcessor {
       '&': 'allof',
     };
 
-    const nc_configureFilters = async (viewId, f) => {
+    type ViewCtx = { table: string; view: string };
+
+    // Airtable `isWithin` modes -> nc `comparison_sub_op`.
+    const isWithinMap = {
+      pastWeek: 'pastWeek',
+      pastMonth: 'pastMonth',
+      pastYear: 'pastYear',
+      nextWeek: 'nextWeek',
+      nextMonth: 'nextMonth',
+      nextYear: 'nextYear',
+      pastNumberOfDays: 'pastNumberOfDays',
+      nextNumberOfDays: 'nextNumberOfDays',
+      thisCalendarWeek: 'thisCalendarWeek',
+      thisCalendarMonth: 'thisCalendarMonth',
+      thisCalendarYear: 'thisCalendarYear',
+    };
+
+    // The shared-view payload carries no week start, so the report says so.
+    const isWithinApprox: Record<string, string> = {
+      thisCalendarWeek:
+        "'this calendar week' imported as a Monday-Sunday week: Airtable's starts on Sunday in some locales, so rows on the week's edges can differ",
+    };
+
+    // Airtable modes for the comparison operators (=, <, >, ...). Both
+    // spellings of the day-offset modes map to the nc one.
+    const dateModeMap: Record<string, string> = {
+      today: 'today',
+      tomorrow: 'tomorrow',
+      yesterday: 'yesterday',
+      oneWeekAgo: 'oneWeekAgo',
+      oneWeekFromNow: 'oneWeekFromNow',
+      oneMonthAgo: 'oneMonthAgo',
+      oneMonthFromNow: 'oneMonthFromNow',
+      daysAgo: 'daysAgo',
+      numberOfDaysAgo: 'daysAgo',
+      daysFromNow: 'daysFromNow',
+      numberOfDaysFromNow: 'daysFromNow',
+      exactDate: 'exactDate',
+    };
+
+    const dateTypes = [
+      UITypes.Date,
+      UITypes.DateTime,
+      UITypes.CreatedTime,
+      UITypes.LastModifiedTime,
+    ];
+
+    const isAtRecordId = (v: unknown) =>
+      typeof v === 'string' && /^rec[A-Za-z0-9]{14}$/.test(v);
+
+    // Airtable link operators over record ids -> nc link filters on the
+    // related record's display value.
+    const linkFilterOps: Record<
+      string,
+      { op: 'eq' | 'neq'; join: 'or' | 'and'; approx?: string }
+    > = {
+      '|': { op: 'eq', join: 'or' },
+      isAnyOf: { op: 'eq', join: 'or' },
+      '&': { op: 'eq', join: 'and' },
+      '=': {
+        op: 'eq',
+        join: 'and',
+        approx:
+          "'is exactly' imported as 'has all of': records linked to further records also match",
+      },
+      isNoneOf: { op: 'neq', join: 'and' },
+      '!=': { op: 'neq', join: 'and' },
+    };
+
+    // Record-id link filters, created once records exist to resolve them.
+    const deferredLinkFilters: {
+      viewId: string;
+      vctx: ViewCtx;
+      parentId?: string;
+      conjunction: string;
+      operator: string;
+      recordIds: string[];
+      column: any;
+    }[] = [];
+
+    const createFilter = async (
+      viewId: string,
+      vctx: ViewCtx,
+      field: string | undefined,
+      filter: Record<string, any>,
+    ) => {
+      const _perfStart = recordPerfStart();
+      const created = await guard(
+        { category: AirtableImportIssueCategory.FILTER, ...vctx, field },
+        () =>
+          this.filtersService.filterCreate(context, {
+            viewId,
+            filter,
+            user: syncDB.user,
+            req,
+          }),
+      );
+      recordPerfStats(_perfStart, 'dbTableFilter.create');
+      if (created) rtc.filter++;
+      return created as any;
+    };
+
+    const skipFilter = (
+      vctx: ViewCtx,
+      field: string | undefined,
+      type: string | undefined,
+      reason: string,
+    ) =>
+      updateMigrationSkipLog(vctx.table, field, type, reason, {
+        category: AirtableImportIssueCategory.FILTER,
+        view: vctx.view,
+      });
+
+    const nc_configureFilters = async (
+      viewId: string,
+      f,
+      vctx: ViewCtx,
+      parentId?: string,
+    ) => {
       for (let i = 0; i < f.filterSet.length; i++) {
         const filter = f.filterSet[i];
+
+        // nested filter group — create the group row, then recurse under it
+        if (Array.isArray(filter.filterSet)) {
+          const group = await createFilter(viewId, vctx, undefined, {
+            is_group: true,
+            logical_op: f.conjunction,
+            ...(parentId ? { fk_parent_id: parentId } : {}),
+          });
+          if (group?.id) {
+            await nc_configureFilters(viewId, filter, vctx, group.id);
+          }
+          continue;
+        }
+
         const colSchema = await nc_getColumnSchema(filter.columnId);
 
-        // column not available;
-        // one of not migrated column;
+        // column not available; one of not migrated column
         if (!colSchema) {
-          updateMigrationSkipLog(
-            await sMap.getNcNameFromAtId(viewId),
-            colSchema.title,
-            colSchema.uidt,
-            `filter config skipped; column not migrated`,
+          skipFilter(
+            vctx,
+            aTbl_getColumnName(filter.columnId)?.cn,
+            undefined,
+            'filter config skipped; column not migrated',
           );
           continue;
         }
         const columnId = colSchema.id;
         const datatype = colSchema.uidt;
         const ncFilters = [];
+        const hasValue =
+          filter.value !== null &&
+          filter.value !== undefined &&
+          filter.value !== '';
 
-        // logger.log(filter)
-        if (datatype === UITypes.Links) {
-          // skip filters for links; Link filters in NocoDB are only rollup counts
-          // where-as in airtable, filter can be textual
-          updateMigrationSkipLog(
-            await sMap.getNcNameFromAtId(viewId),
-            colSchema.title,
-            colSchema.uidt,
-            `filter config skipped; filter over date datatype not supported yet`,
-          );
-          continue;
+        if (['isEmpty', 'isNotEmpty'].includes(filter.operator)) {
+          ncFilters.push({
+            fk_column_id: columnId,
+            logical_op: f.conjunction,
+            comparison_op: filterMap[filter.operator],
+            value: '',
+          });
+        } else if (datatype === UITypes.LinkToAnotherRecord) {
+          if (
+            ['contains', 'doesNotContain'].includes(filter.operator) &&
+            typeof filter.value === 'string'
+          ) {
+            ncFilters.push({
+              fk_column_id: columnId,
+              logical_op: f.conjunction,
+              comparison_op: filterMap[filter.operator],
+              value: filter.value,
+            });
+          } else {
+            // Airtable stores these as record ids; views are configured before
+            // records exist, so resolve them after the data import.
+            const values = (
+              Array.isArray(filter.value) ? filter.value : [filter.value]
+            ).filter((v) => v !== null && v !== undefined && v !== '');
+            if (!values.length) continue; // incomplete in Airtable too
+            const recordIds = values.filter(isAtRecordId);
+            if (!recordIds.length) {
+              skipFilter(
+                vctx,
+                colSchema.title,
+                colSchema.uidt,
+                'filter config skipped; its value is not a list of linked records',
+              );
+              continue;
+            }
+            if (!linkFilterOps[filter.operator]) {
+              skipFilter(
+                vctx,
+                colSchema.title,
+                colSchema.uidt,
+                `filter config skipped; link operator '${filter.operator}' not supported yet`,
+              );
+              continue;
+            }
+            deferredLinkFilters.push({
+              viewId,
+              vctx,
+              parentId,
+              conjunction: f.conjunction,
+              operator: filter.operator,
+              recordIds,
+              column: colSchema,
+            });
+            continue;
+          }
         }
 
         // single-select & multi-select
@@ -2239,7 +3234,7 @@ export class AtImportProcessor {
             ncFilters.push(fx);
           }
           // not array - add as is
-          else if (filter.value) {
+          else if (hasValue) {
             const fx = {
               fk_column_id: columnId,
               logical_op: f.conjunction,
@@ -2248,55 +3243,248 @@ export class AtImportProcessor {
             };
             ncFilters.push(fx);
           }
-        } else if (datatype === UITypes.Date || datatype === UITypes.DateTime) {
+        } else if (dateTypes.includes(datatype)) {
+          const mode = filter.value?.mode;
+          if (!mode) continue; // incomplete in Airtable too
+          // relative dates resolve in the filter's own timezone
+          const meta = filter.value?.timeZone
+            ? { timezone: filter.value.timeZone }
+            : undefined;
           if (filter.operator === 'isWithin') {
-            const fx = {
+            const subOp = isWithinMap[mode];
+            if (!subOp) {
+              skipFilter(
+                vctx,
+                colSchema.title,
+                colSchema.uidt,
+                `filter config skipped; '${mode}' date range not supported yet`,
+              );
+              continue;
+            }
+            ncFilters.push({
               fk_column_id: columnId,
               logical_op: f.conjunction,
               comparison_op: filter.operator,
-              comparison_sub_op: filter.value?.mode,
+              comparison_sub_op: subOp,
               value: filter.value?.numberOfDays,
-            };
-            ncFilters.push(fx);
+              meta,
+            });
+            if (isWithinApprox[mode]) {
+              recordIssue({
+                kind: AirtableImportIssueKind.APPROXIMATED,
+                category: AirtableImportIssueCategory.FILTER,
+                ...vctx,
+                field: colSchema.title,
+                airtable_type: colSchema.uidt,
+                reason: isWithinApprox[mode],
+              });
+            }
           } else {
-            const fx = {
+            const subOp = dateModeMap[mode];
+            if (!subOp) {
+              skipFilter(
+                vctx,
+                colSchema.title,
+                colSchema.uidt,
+                `filter config skipped; '${mode}' date mode not supported yet`,
+              );
+              continue;
+            }
+            ncFilters.push({
               fk_column_id: columnId,
               logical_op: f.conjunction,
               comparison_op: filterMap[filter.operator],
-              comparison_sub_op: filter.value?.mode,
-              value: filter.value?.exactDate,
-            };
-            ncFilters.push(fx);
+              comparison_sub_op: subOp,
+              // day offsets carry a count, exactDate an absolute date
+              value: ['daysAgo', 'daysFromNow'].includes(subOp)
+                ? filter.value?.numberOfDays
+                : subOp === 'exactDate'
+                ? filter.value?.exactDate
+                : undefined,
+              meta,
+            });
           }
         }
 
         // other data types (number/ text/ long text/ ..)
-        else if (filter.value) {
-          const fx = {
+        else if (hasValue) {
+          if (Array.isArray(filter.value) && filter.value.some(isAtRecordId)) {
+            skipFilter(
+              vctx,
+              colSchema.title,
+              colSchema.uidt,
+              'filter config skipped; filter on a lookup of linked records not supported yet',
+            );
+            continue;
+          }
+          if (typeof filter.value === 'object' && filter.value?.mode) {
+            skipFilter(
+              vctx,
+              colSchema.title,
+              colSchema.uidt,
+              'filter config skipped; date filter on a column that was not imported as a date',
+            );
+            continue;
+          }
+          ncFilters.push({
             fk_column_id: columnId,
             logical_op: f.conjunction,
             comparison_op: filterMap[filter.operator],
             value: filter.value,
-          };
-          ncFilters.push(fx);
+          });
         }
 
-        // insert filters
-        for (let i = 0; i < ncFilters.length; i++) {
-          const _perfStart = recordPerfStart();
-          try {
-            await this.filtersService.filterCreate(context, {
-              viewId: viewId,
-              filter: ncFilters[i],
-              user: syncDB.user,
-              req,
-            });
-          } catch (e) {
-            logWarning(`Skipped creating filter for ${viewId} :: ${e.message}`);
+        for (const ncFilter of ncFilters) {
+          if (!ncFilter.comparison_op) {
+            skipFilter(
+              vctx,
+              colSchema.title,
+              colSchema.uidt,
+              `filter config skipped; operator '${filter.operator}' not supported yet`,
+            );
+            continue;
           }
-          recordPerfStats(_perfStart, 'dbTableFilter.create');
+          await createFilter(viewId, vctx, colSchema.title, {
+            ...ncFilter,
+            ...(parentId ? { fk_parent_id: parentId } : {}),
+          });
+        }
+      }
+    };
 
-          rtc.filter++;
+    // Resolve deferred link filters: Airtable record id -> nc row id (idMap)
+    // -> the related record's display value, which is what an nc link filter
+    // compares against.
+    const nocoResolveDeferredLinkFilters = async (
+      idMap: Map<string, number> | null,
+    ) => {
+      if (!deferredLinkFilters.length) return;
+      logBasic('Resolving linked-record filters');
+
+      const relatedOf = (col) => col.colOptions?.fk_related_model_id;
+
+      const idsByTable = new Map<string, Set<number>>();
+      for (const d of deferredLinkFilters) {
+        const rel = relatedOf(d.column);
+        if (!rel || !idMap) continue;
+        const ids = idsByTable.get(rel) ?? new Set<number>();
+        for (const rid of d.recordIds) {
+          const ncId = idMap.get(rid);
+          if (ncId !== undefined) ids.add(ncId);
+        }
+        idsByTable.set(rel, ids);
+      }
+
+      const displayByTable = new Map<string, Map<number, string>>();
+      const source = idsByTable.size
+        ? await Source.get(context, syncDB.sourceId)
+        : null;
+      for (const [tableId, ids] of idsByTable) {
+        if (!ids.size) continue;
+        const tbl = ncSchema.tablesById[tableId];
+        await guard(
+          { category: AirtableImportIssueCategory.FILTER, table: tbl?.title },
+          async () => {
+            const pv = tbl?.columns?.find((c) => c.pv);
+            const pk = tbl?.columns?.find((c) => c.pk);
+            if (!pv || !pk) return;
+            const baseModel = await Model.getBaseModelSQL(context, {
+              id: tableId,
+              viewId: null,
+              dbDriver: await NcConnectionMgrv2.get(source),
+            });
+            const rows = await baseModel.chunkList({
+              pks: [...ids].map(String),
+              extractOnlyPrimaries: true,
+              ignoreRls: true,
+            });
+            const byId = new Map<number, string>();
+            for (const row of rows) {
+              const v = row[pv.title];
+              if (v !== null && v !== undefined && `${v}` !== '') {
+                byId.set(Number(row[pk.title]), `${v}`);
+              }
+            }
+            displayByTable.set(tableId, byId);
+          },
+        );
+      }
+
+      for (const d of deferredLinkFilters) {
+        const shape = linkFilterOps[d.operator];
+        const field = d.column.title;
+        const values: string[] = [];
+        let unresolved = 0;
+        for (const rid of d.recordIds) {
+          const ncId = idMap?.get(rid);
+          const v =
+            ncId !== undefined
+              ? displayByTable.get(relatedOf(d.column))?.get(ncId)
+              : undefined;
+          if (v === undefined) unresolved++;
+          else values.push(v);
+        }
+        const unique = [...new Set(values)];
+
+        if (!unique.length) {
+          skipFilter(
+            d.vctx,
+            field,
+            d.column.uidt,
+            syncDB.options.syncData
+              ? `filter config skipped; none of the ${d.recordIds.length} linked record(s) it names were imported`
+              : 'filter config skipped; it names linked records and records were not imported',
+          );
+          continue;
+        }
+
+        const leaf = (value: string, logical_op: string, fk_parent_id?) => ({
+          fk_column_id: d.column.id,
+          logical_op,
+          comparison_op: shape.op,
+          value,
+          ...(fk_parent_id ? { fk_parent_id } : {}),
+        });
+
+        if (unique.length === 1) {
+          await createFilter(
+            d.viewId,
+            d.vctx,
+            field,
+            leaf(unique[0], d.conjunction, d.parentId),
+          );
+        } else {
+          const group = await createFilter(d.viewId, d.vctx, field, {
+            is_group: true,
+            logical_op: d.conjunction,
+            ...(d.parentId ? { fk_parent_id: d.parentId } : {}),
+          });
+          if (!group?.id) continue;
+          for (const value of unique) {
+            await createFilter(
+              d.viewId,
+              d.vctx,
+              field,
+              leaf(value, shape.join, group.id),
+            );
+          }
+        }
+
+        const notes = [
+          shape.approx,
+          unresolved
+            ? `${unresolved} of ${d.recordIds.length} linked record(s) were not imported and were dropped from the filter`
+            : null,
+        ].filter(Boolean);
+        if (notes.length) {
+          recordIssue({
+            kind: AirtableImportIssueKind.APPROXIMATED,
+            category: AirtableImportIssueCategory.FILTER,
+            ...d.vctx,
+            field,
+            airtable_type: d.column.uidt,
+            reason: notes.join('; '),
+          });
         }
       }
     };
@@ -2304,21 +3492,21 @@ export class AtImportProcessor {
     //////////////////////////////
     // group
 
-    const nc_configureGroup = async (viewId, g) => {
+    const nc_configureGroup = async (viewId, g, vctx: ViewCtx) => {
       const ncGroup = [];
 
       for (let i = 0; i < g.length; i++) {
         const group = g[i];
         const colSchema = await nc_getColumnSchema(group.columnId);
 
-        // column not available;
-        // one of not migrated column;
+        // column not available; one of not migrated column
         if (!colSchema) {
           updateMigrationSkipLog(
-            await sMap.getNcNameFromAtId(viewId),
-            colSchema.title,
-            colSchema.uidt,
-            `group config skipped; column not migrated`,
+            vctx.table,
+            aTbl_getColumnName(group.columnId)?.cn,
+            undefined,
+            'group config skipped; column not migrated',
+            { category: AirtableImportIssueCategory.GROUP, view: vctx.view },
           );
           continue;
         }
@@ -2329,7 +3517,7 @@ export class AtImportProcessor {
         if (
           datatype === UITypes.Date ||
           datatype === UITypes.DateTime ||
-          datatype === UITypes.Links ||
+          datatype === UITypes.LinkToAnotherRecord ||
           datatype === UITypes.MultiSelect ||
           datatype === UITypes.SingleSelect ||
           datatype === UITypes.SingleLineText ||
@@ -2340,15 +3528,17 @@ export class AtImportProcessor {
         ) {
           ncGroup.push({
             group_column_id: columnId,
+            group_title: colSchema.title,
             direction: group.order,
           });
         } else {
           // skip group by over other data types
           updateMigrationSkipLog(
-            await sMap.getNcNameFromAtId(viewId),
+            vctx.table,
             colSchema.title,
             colSchema.uidt,
-            `group config skipped; group over ${datatype}  not supported yet`,
+            `group config skipped; group over ${datatype} not supported yet`,
+            { category: AirtableImportIssueCategory.GROUP, view: vctx.view },
           );
           continue;
         }
@@ -2362,52 +3552,71 @@ export class AtImportProcessor {
         const ncViewColumnId = viewDetails.find(
           (x) => x.fk_column_id === ncGroup[i].group_column_id,
         )?.id;
-        try {
-          await this.gridColumnService.gridColumnUpdate(context, {
-            gridViewColumnId: ncViewColumnId,
-            grid: {
-              group_by: true,
-              group_by_order: i + 1,
-              group_by_sort:
-                ncGroup[i].direction === 'ascending' ? 'asc' : 'desc',
-            },
-            req,
-          });
-        } catch (e) {
-          // ignore
-        }
+        await guard(
+          {
+            category: AirtableImportIssueCategory.GROUP,
+            ...vctx,
+            field: ncGroup[i].group_title,
+          },
+          () =>
+            this.gridColumnService.gridColumnUpdate(context, {
+              gridViewColumnId: ncViewColumnId,
+              grid: {
+                group_by: true,
+                group_by_order: i + 1,
+                group_by_sort:
+                  ncGroup[i].direction === 'ascending' ? 'asc' : 'desc',
+              },
+              req,
+            }),
+        );
       }
     };
 
     //////////////////////////////
 
-    const nc_configureSort = async (viewId, s) => {
+    const nc_configureSort = async (viewId, s, vctx: ViewCtx) => {
       for (let i = 0; i < s.sortSet.length; i++) {
-        const columnId = (await nc_getColumnSchema(s.sortSet[i].columnId))?.id;
+        const colSchema = await nc_getColumnSchema(s.sortSet[i].columnId);
 
-        if (columnId) {
-          const _perfStart = recordPerfStart();
-          await this.sortsService.sortCreate(context, {
-            viewId: viewId,
-            sort: {
-              fk_column_id: columnId,
-              direction: s.sortSet[i].ascending ? 'asc' : 'desc',
-            },
-            req,
-          });
-          recordPerfStats(_perfStart, 'dbTableSort.create');
+        if (!colSchema) {
+          updateMigrationSkipLog(
+            vctx.table,
+            aTbl_getColumnName(s.sortSet[i].columnId)?.cn,
+            undefined,
+            'sort config skipped; column not migrated',
+            { category: AirtableImportIssueCategory.SORT, view: vctx.view },
+          );
+          continue;
         }
-        rtc.sort++;
+
+        const _perfStart = recordPerfStart();
+        const created = await guard(
+          {
+            category: AirtableImportIssueCategory.SORT,
+            ...vctx,
+            field: colSchema.title,
+          },
+          () =>
+            this.sortsService.sortCreate(context, {
+              viewId: viewId,
+              sort: {
+                fk_column_id: colSchema.id,
+                direction: s.sortSet[i].ascending ? 'asc' : 'desc',
+                // Airtable sorts selects by option order, not by text.
+                ...(colSchema.uidt === UITypes.SingleSelect
+                  ? { order_by: SortOrderBy.OPTION_ORDER }
+                  : {}),
+              },
+              req,
+            }),
+        );
+        recordPerfStats(_perfStart, 'dbTableSort.create');
+        if (created !== undefined) rtc.sort++;
       }
     };
 
-    const nc_configureFields = async (
-      _viewId,
-      _c,
-      tblName,
-      viewName,
-      viewType?,
-    ) => {
+    const nc_configureFields = async (viewId, _c, tblName, viewType?) => {
       // force hide PK column
       const hiddenColumns = [ncSysFields.id, ncSysFields.hash];
       const c = _c.columnOrder;
@@ -2415,8 +3624,7 @@ export class AtImportProcessor {
       // column order corrections
       // retrieve table schema
       const ncTbl = await nc_getTableSchema(tblName);
-      // retrieve view ID
-      const viewId = ncTbl.views.find((x) => x.title === viewName).id;
+
       let viewDetails;
 
       const _perfStart = recordPerfStart();
@@ -2513,12 +3721,13 @@ export class AtImportProcessor {
           baseId: syncDB.baseId,
           sourceId: syncDB.sourceId,
           roles: { ...userRole, owner: true },
+          user: { ...req?.user, base_roles: { owner: true } },
         });
         for (const table of tables) {
           await this.tablesService.tableDelete(context, {
             tableId: table.id,
-            user: syncDB.user,
             forceDeleteRelations: true,
+            req,
           });
         }
       }
@@ -2544,12 +3753,29 @@ export class AtImportProcessor {
         syncDB.sourceId =
           syncDB.sourceId || ncCreatedProjectSchema.sources[0].id;
         logDetailed('Getting existing base meta');
+
+        // Fetch existing table names to prevent duplicates
+        const existingModels = await Model.list(context, {
+          base_id: syncDB.baseId,
+          source_id: syncDB.sourceId,
+        });
+
+        // Populate unique table names array
+        for (const existingModel of existingModels) {
+          uniqueTableNameGen(existingModel.table_name);
+        }
+
+        // Populate existingTableTitles array
+        existingTableTitles.push(...existingModels.map((model) => model.title));
+        logDetailed(`Found ${existingTableTitles.length} existing tables`);
       }
 
       logBasic('Importing Tables...');
       // prepare table schema (source)
       await nocoCreateBaseSchema(aTblSchema);
       logDetailed('Table creation completed');
+
+      if (sharedView) reportSharedViewApproximations(aTblSchema[0].name);
 
       logDetailed('Configuring Links');
       // add LTAR
@@ -2561,6 +3787,22 @@ export class AtImportProcessor {
         // add look-ups
         await nocoCreateLookups(aTblSchema);
         logDetailed('Migrating Lookup columns completed');
+      } else {
+        reportNotImported(
+          aTblSchema,
+          ['lookup'],
+          AirtableImportIssueCategory.LOOKUP,
+          'Import lookup columns',
+        );
+      }
+
+      if (!syncDB.options.syncRollup) {
+        reportNotImported(
+          aTblSchema,
+          ['rollup', 'count'],
+          AirtableImportIssueCategory.ROLLUP,
+          'Import rollup columns',
+        );
       }
 
       if (syncDB.options.syncRollup) {
@@ -2599,6 +3841,10 @@ export class AtImportProcessor {
       await nocoConfigureGalleryView(syncDB, aTblSchema);
       logDetailed('Syncing views completed');
 
+      // Airtable record id -> nc row id, filled by the data import.
+      const idMap = new Map<string, number>();
+      const idCounter: Record<string, number> = {};
+
       if (syncDB.options.syncData) {
         try {
           const _perfStart = recordPerfStart();
@@ -2609,6 +3855,7 @@ export class AtImportProcessor {
               baseId: ncCreatedProjectSchema.id,
               sourceId: syncDB.sourceId,
               roles: { ...userRole, owner: true },
+              user: { ...req?.user, base_roles: { owner: true } },
             },
           );
 
@@ -2617,9 +3864,6 @@ export class AtImportProcessor {
           recordPerfStats(_perfStart, 'base.tableList');
 
           logBasic('Reading Records...');
-
-          const idMap = new Map();
-          const idCounter: Record<string, number> = {};
 
           for (let i = 0; i < ncTblList.list.length; i++) {
             // not a migrated table, skip
@@ -2685,37 +3929,56 @@ export class AtImportProcessor {
           }
         } catch (error) {
           logBasic(
-            `There was an error while migrating data! Please make sure your API key is correct.`,
+            sharedView
+              ? 'There was an error while migrating data!'
+              : 'There was an error while migrating data! Please make sure your API key is correct.',
           );
           logBasic(`Data migration failed: ${error}`);
+          recordIssue({
+            kind: AirtableImportIssueKind.FAILED,
+            category: AirtableImportIssueCategory.DATA,
+            reason: `data import failed: ${error?.message ?? error}`,
+          });
         }
       }
+
+      await guard({ category: AirtableImportIssueCategory.FILTER }, () =>
+        nocoResolveDeferredLinkFilters(syncDB.options.syncData ? idMap : null),
+      );
+
       if (generate_migrationStats) {
         await generateMigrationStats(aTblSchema);
       }
     } catch (e) {
-      await Audit.insert(
-        await generateAuditV1Payload<AirtableImportFailPayload>(
-          AuditV1OperationTypes.AIRTABLE_IMPORT_ERROR,
-          {
-            context,
-            details: {
-              airtable_sync_id: syncDB.syncId,
-              error: e?.message,
+      if (Noco.isEE()) {
+        await Audit.insert(
+          await generateAuditV1Payload<AirtableImportFailPayload>(
+            AuditV1OperationTypes.AIRTABLE_IMPORT_ERROR,
+            {
+              context,
+              details: {
+                airtable_sync_id: syncDB.syncId,
+                error: e?.message,
+              },
+              req,
+              id: parentAuditId,
             },
-            req,
-            id: parentAuditId,
-          },
-        ),
-      );
+          ),
+        );
+      }
 
       // delete tables that were created
       for (const table of ncSchema.tables) {
         await this.tablesService.tableDelete(context, {
           tableId: table.id,
-          user: syncDB.user,
           forceDeleteRelations: true,
+          req,
         });
+      }
+      try {
+        e.data = { ...(e.data ?? {}), report: buildReport() };
+      } catch {
+        // a non-extensible error just goes without the report
       }
       if (e.message) {
         this.telemetryService.sendEvent({
@@ -2730,22 +3993,27 @@ export class AtImportProcessor {
     }
 
     this.debugLog(`job completed for ${job.id}`);
+    return { report: buildReport() };
   }
 }
 
-const namesRef = {};
+// Names taken so far, per job.
+const createUniqueNameGenerators = () => {
+  const namesRef = new Map<string, Set<string>>();
 
-const getUniqueNameGenerator = (defaultName = 'name', context = 'default') => {
-  const finalContext = `${context}_${defaultName}}`;
-  if (!namesRef[finalContext]) namesRef[finalContext] = {};
-  return (initName: string = defaultName): string => {
-    let name = initName === '_' ? defaultName : initName;
-    let c = 0;
-    while (name.toLowerCase() in namesRef[finalContext]) {
-      name = `${initName}_${++c}`;
-    }
-    namesRef[finalContext][name.toLowerCase()] = true;
-    return name;
+  return (defaultName = 'name', context = 'default') => {
+    const finalContext = `${context}_${defaultName}}`;
+    if (!namesRef.has(finalContext)) namesRef.set(finalContext, new Set());
+    const taken = namesRef.get(finalContext);
+    return (initName: string = defaultName): string => {
+      let name = initName === '_' ? defaultName : initName;
+      let c = 0;
+      while (taken.has(name.toLowerCase())) {
+        name = `${initName}_${++c}`;
+      }
+      taken.add(name.toLowerCase());
+      return name;
+    };
   };
 };
 

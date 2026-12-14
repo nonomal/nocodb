@@ -69,7 +69,9 @@ const handleOpenUrl = (url: string) => {
 </script>
 
 <template>
-  <div class="bg-white recent-card border-gray-200 border-1 rounded-2xl max-w-[540px] xl:max-w-[640px]">
+  <div
+    class="bg-nc-bg-default recent-card border-nc-border-gray-medium border-1 rounded-2xl max-w-[540px] xl:max-w-[640px] xs:w-full"
+  >
     <div class="flex items-center justify-between px-5 py-4">
       <div class="flex items-center gap-3">
         <component :is="feedIcon[source]" class="w-4 h-4 stroke-transparent" />
@@ -83,12 +85,12 @@ const handleOpenUrl = (url: string) => {
     </div>
     <template v-if="['Github', 'Cloud'].includes(source)">
       <div class="pb-5">
-        <img v-if="Image" :src="Image" class="cursor-pointer" @click="handleOpenUrl(Url)" />
-        <div class="prose px-5 mt-5" v-html="renderedText"></div>
+        <img v-if="Image" :src="Image" class="cursor-pointer xs:w-full" @click="handleOpenUrl(Url)" />
+        <div class="prose dark:prose-invert px-5 mt-5" v-html="renderedText"></div>
 
         <NcButton v-if="truncate" size="small" class="w-29 mx-5" type="text" @click="expand">
           <div class="gap-2 flex items-center">
-            Show more
+            {{ $t('general.showMore') }}
             <GeneralIcon icon="arrowDown" />
           </div>
         </NcButton>
@@ -121,7 +123,7 @@ const handleOpenUrl = (url: string) => {
   box-shadow: 0px 4px 8px -2px rgba(0, 0, 0, 0.08), 0px 2px 4px -2px rgba(0, 0, 0, 0.04);
   :deep(.prose) {
     a {
-      @apply text-gray-900;
+      @apply text-nc-content-gray-emphasis;
     }
     h1 {
       @apply text-3xl text-nc-content-gray-emphasis truncate leading-9 mb-0;
